@@ -35,23 +35,9 @@ config files to write.
 - **Yours:** open source and self-hosted, with no telemetry. It only talks to the
   servers you configure.
 
-## What's new in 0.14.0
+## What's new
 
-- **Monitor page** in the dashboard: processor, each core, memory, swap, disk speed and space,
-  network and the top processes, live or over 24 hours, 7 days or 30 days, for every server.
-  [Dashboard guide](docs/dashboard.md)
-- **Tunnels page**: search, filters, start/stop/restart/delete several tunnels at once, and copy a
-  tunnel into a new one.
-- **Change the tunnel port** of an existing tunnel from the manager or the dashboard; the dashboard
-  changes both ends together.
-- **Failover: use all transports at once** shares users across every healthy transport, for when a
-  filter slows one of them.
-- **Joining servers** falls back to TCP or UDP when HTTPS is blocked, and a server with several
-  addresses can choose the one other servers use.
-- **Less overhead** on KCP, FEC-UDP and Parallax packet mode: packets that were not lost are no
-  longer resent by default.
-
-Earlier releases are listed in the [changelog](CHANGELOG.md).
+See the full list of changes in every release in the [changelog](CHANGELOG.md).
 
 ## How it works
 
