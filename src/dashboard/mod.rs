@@ -55,6 +55,114 @@ struct Settings {
     /// A Let's Encrypt certificate for this address instead of the self-signed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acme: Option<acme::AcmeSettings>,
+    /// The address other servers use to reach this one, when it was chosen (a server with
+    /// several addresses may be reachable from abroad on one of them only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+}
+
+/// The address join codes and new tunnels use for this server: the one chosen, else the
+/// certificate's, else the address this server's traffic leaves from.
+fn reach_address(settings: &Settings) -> String {
+    settings
+        .address
+        .clone()
+        .or_else(|| settings.acme.as_ref().map(|a| a.address.clone()))
+        .unwrap_or_else(shown_address)
+}
+
+/// The address used when none is chosen: the certificate's, else the one found by itself.
+pub(crate) fn automatic_address(state_dir: &Path) -> String {
+    load_settings(state_dir).ok().and_then(|s| s.acme.map(|a| a.address)).unwrap_or_else(shown_address)
+}
+
+/// The address chosen in Settings, if any.
+pub(crate) fn chosen_address(state_dir: &Path) -> Option<String> {
+    load_settings(state_dir).ok()?.address
+}
+
+/// An address other servers can be given: an IP address or a host name.
+fn valid_address(address: &str) -> Result<String> {
+    let address = address.trim().trim_matches(['[', ']']);
+    ensure!(!address.is_empty() && address.len() <= 253, "give an IP address or a host name");
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(address.to_string());
+    }
+    ensure!(
+        address.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) && !address.starts_with(['.', '-']),
+        "{address} is not an IP address or a host name"
+    );
+    Ok(address.to_ascii_lowercase())
+}
+
+/// Saves the address other servers use to reach this one (`None`: found by itself again) and
+/// returns the address now in use.
+pub(crate) fn save_address(state_dir: &Path, address: Option<&str>) -> Result<String> {
+    let address = address.map(valid_address).transpose()?;
+    update_settings(state_dir, |settings| {
+        settings.address = address;
+        Ok(reach_address(settings))
+    })
+}
+
+/// For a server with several IPv4 addresses: which one other servers are given, and how to choose
+/// another (some providers route only one of them abroad).
+fn several_addresses_note(using: &str, addresses: &[String]) -> Option<String> {
+    let v4: Vec<&String> = addresses.iter().filter(|a| !a.contains(':')).collect();
+    (v4.len() > 1).then(|| {
+        let list: Vec<&str> = v4.iter().map(|a| a.as_str()).collect();
+        format!(
+            "This server has several addresses ({}). Other servers are told to reach it at {using}; \
+             if they cannot, choose the one they can reach: eztunnel dashboard address IP",
+            list.join(", ")
+        )
+    })
+}
+
+/// Shows or sets the address other servers use to reach this dashboard (`auto`: found by
+/// itself again). A running dashboard uses a new address after a restart.
+pub fn address(state_dir: &Path, wanted: Option<&str>) -> Result<()> {
+    let settings = load_settings(state_dir)?;
+    let addresses = server_addresses();
+    match wanted {
+        None => {
+            let how = if settings.address.is_some() { "chosen" } else { "found by itself" };
+            println!("Other servers reach this dashboard at {} ({how}).", reach_address(&settings));
+            if !addresses.is_empty() {
+                println!("This server's addresses: {}", addresses.join(", "));
+            }
+        }
+        Some(wanted) => {
+            require_root()?;
+            let chosen = (!wanted.eq_ignore_ascii_case("auto")).then_some(wanted);
+            let now = save_address(state_dir, chosen)?;
+            println!("Other servers are now told to reach this dashboard at {now}.");
+            service::apply("the new address")?;
+        }
+    }
+    Ok(())
+}
+
+/// This server's own global addresses, IPv4 first, without those of containers and tunnels.
+/// Read again at most once a minute: the page and every snapshot ask for them.
+pub(crate) fn server_addresses() -> Vec<String> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = cache.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return list.clone();
+    }
+    let text = std::process::Command::new("ip")
+        .args(["-o", "addr", "show", "scope", "global"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let (v4, v6) = tools::global_addresses(&text);
+    let list: Vec<String> = v4.into_iter().chain(v6).collect();
+    *cache = Some((std::time::Instant::now(), list.clone()));
+    list
 }
 
 fn settings_path(state_dir: &Path) -> PathBuf {
@@ -229,6 +337,7 @@ pub fn setup(state_dir: &Path, port: Option<u16>, service: bool) -> Result<()> {
         password_hash: auth::hash_password(&password)?,
         created: now(),
         acme: None,
+        address: None,
     };
     let address = shown_address();
     tls::load_or_create(state_dir, &address)?;
@@ -240,6 +349,9 @@ pub fn setup(state_dir: &Path, port: Option<u16>, service: bool) -> Result<()> {
     println!();
     println!("The password is shown only this once. Keep it somewhere safe.");
     println!("The certificate is self-signed, so the browser warns once before it opens the page.");
+    if let Some(note) = several_addresses_note(&address, &server_addresses()) {
+        println!("{note}");
+    }
     if service {
         service::install(state_dir)?;
         println!("The dashboard runs now and starts with the server ({}).", service::UNIT);
@@ -351,6 +463,27 @@ pub fn summary(state_dir: &Path) -> Summary {
     }
 }
 
+/// Why the last Let's Encrypt order or renewal failed; removed when one succeeds.
+const CERTIFICATE_ERROR: &str = "certificate-error.txt";
+
+/// For the health check: the dashboard's Let's Encrypt certificate on this server, when it uses
+/// one. `bad` when there is none or it has expired (the dashboard then serves its self-signed
+/// certificate), `warn` when the last renewal failed or it ends within a day.
+pub fn certificate_check(state_dir: &Path) -> Option<(&'static str, serde_json::Value)> {
+    let wanted = load_settings(state_dir).ok()?.acme?;
+    let until = acme::load(state_dir).and_then(|issued| issued.validity().ok()).map(|(_, until)| until);
+    let error = std::fs::read_to_string(state_dir.join(CERTIFICATE_ERROR)).ok().map(|text| text.trim().chars().take(300).collect::<String>());
+    Some((certificate_level(until, error.is_some(), now()), serde_json::json!({"address": wanted.address, "until": until, "error": error})))
+}
+
+fn certificate_level(until: Option<u64>, failed: bool, now: u64) -> &'static str {
+    match until {
+        Some(until) if until > now + 86_400 && !failed => "ok",
+        Some(until) if until > now => "warn",
+        _ => "bad",
+    }
+}
+
 /// `eztunnel dashboard status`.
 pub fn status(state_dir: &Path) -> Result<()> {
     let s = summary(state_dir);
@@ -367,7 +500,12 @@ pub fn status(state_dir: &Path) -> Result<()> {
         println!("Dashboard:    not set up on this server");
     }
     match &s.joined_to {
-        Some(hub) => println!("Agent:        joined to the dashboard at {hub} ({})", if s.agent_running { "running" } else { "stopped" }),
+        Some(hub) => {
+            println!("Agent:        joined to the dashboard at {hub} ({})", if s.agent_running { "running" } else { "stopped" });
+            for line in agent::state_lines(Path::new(agent::CONFIG_DIR)) {
+                println!("              {line}");
+            }
+        }
         None => println!("Agent:        not joined to a dashboard"),
     }
     Ok(())
@@ -398,6 +536,7 @@ pub async fn serve(state_dir: &Path, listen: Option<IpAddr>) -> Result<()> {
         &state_dir.join("history"),
     )?)));
     let live = data::Live::start(Box::new(data::LocalSource::new()?), Some(history.clone()));
+    let reach = (reach_address(&settings), settings.port);
     let state = Arc::new(http::AppState {
         history,
         auth: auth::Auth::new(settings.password_hash),
@@ -407,10 +546,7 @@ pub async fn serve(state_dir: &Path, listen: Option<IpAddr>) -> Result<()> {
         busy: Default::default(),
         followers: Arc::new(tokio::sync::Semaphore::new(http::MAX_FOLLOWERS)),
         fleet: Some(fleet::Fleet::open(state_dir)?),
-        public: (
-            settings.acme.as_ref().map_or_else(shown_address, |a| a.address.clone()),
-            settings.port,
-        ),
+        public: std::sync::RwLock::new(reach),
         agent_slots: Arc::new(tokio::sync::Semaphore::new(256)),
         cert: Some(swap.clone()),
         demo: false,
@@ -429,14 +565,19 @@ pub async fn serve(state_dir: &Path, listen: Option<IpAddr>) -> Result<()> {
             acme_settings,
             swap,
             move |result| match result {
-                Ok(next) => reporter.audit.record(
-                    None,
-                    "certificate",
-                    &format!("Let's Encrypt certificate in use; next renewal {}", acme::utc_text(next)),
-                ),
+                Ok(next) => {
+                    let _ = std::fs::remove_file(reporter.state_dir.join(CERTIFICATE_ERROR));
+                    reporter.audit.record(
+                        None,
+                        "certificate",
+                        &format!("Let's Encrypt certificate in use; next renewal {}", acme::utc_text(next)),
+                    )
+                }
                 Err(error) => {
                     eprintln!("Let's Encrypt certificate: {error}");
                     reporter.audit.record(None, "certificate_failed", &error);
+                    // For the health check, which runs in another process.
+                    let _ = std::fs::write(reporter.state_dir.join(CERTIFICATE_ERROR), &error);
                 }
             },
         ));
@@ -489,19 +630,21 @@ pub async fn demo(port: u16, empty: bool) -> Result<()> {
     };
     let names: Vec<&str> = demo_tunnels.iter().map(|t| t.0).collect();
     let demo_ops = ops::DemoOps::new(&names);
+    // The sample history writes nothing; fed the demo's snapshots, it also has a live view.
+    let demo_history = Arc::new(history::History::new(Box::new(history::DemoStore {
+        tunnels: demo_tunnels,
+        started_minute: now_minute,
+    })));
     let state = Arc::new(http::AppState {
-        history: Arc::new(history::History::new(Box::new(history::DemoStore {
-            tunnels: demo_tunnels,
-            started_minute: now_minute,
-        }))),
+        history: demo_history.clone(),
         auth: auth::Auth::new(auth::hash_password(&password)?),
         audit: audit::Audit::disabled().with_samples(),
-        live: data::Live::start(Box::new(data::DemoSource::with_ops(!empty, demo_ops.clone())), None),
+        live: data::Live::start(Box::new(data::DemoSource::with_ops(!empty, demo_ops.clone())), Some(demo_history)),
         ops: Arc::new(demo_ops),
         busy: Default::default(),
         followers: Arc::new(tokio::sync::Semaphore::new(http::MAX_FOLLOWERS)),
         fleet: None,
-        public: ("203.0.113.10".into(), port),
+        public: std::sync::RwLock::new(("203.0.113.10".into(), port)),
         agent_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         cert: None,
         demo: true,
@@ -517,13 +660,23 @@ pub async fn demo(port: u16, empty: bool) -> Result<()> {
 }
 
 /// `eztunnel agent join CODE`: admits this server to a dashboard and installs the agent service.
-pub async fn agent_join(code: &str) -> Result<()> {
-    agent::join(code, Path::new(agent::CONFIG_DIR), true).await
+pub async fn agent_join(code: &str, config_dir: &Path, service: bool) -> Result<()> {
+    agent::join(code, config_dir, service).await
 }
 
 /// `eztunnel agent run`: the agent service.
 pub async fn agent_run(config_dir: &Path) -> Result<()> {
     agent::run(config_dir).await
+}
+
+/// The agent's connection in words: how it reaches the dashboard and which ways did not work.
+pub fn agent_link_lines() -> Vec<String> {
+    agent::state_lines(Path::new(agent::CONFIG_DIR))
+}
+
+/// `eztunnel agent status`: whether this server reaches its dashboard, and which ways did not work.
+pub fn agent_status(config_dir: &Path) -> Result<()> {
+    agent::status(config_dir)
 }
 
 /// `eztunnel agent leave`: stops the agent and forgets the dashboard.
@@ -542,11 +695,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_certificate_check_tells_expired_failing_and_healthy_apart() {
+        let now = 1_800_000_000;
+        assert_eq!(certificate_level(Some(now + 5 * 86_400), false, now), "ok");
+        assert_eq!(certificate_level(Some(now + 5 * 86_400), true, now), "warn", "valid, but the last renewal failed");
+        assert_eq!(certificate_level(Some(now + 3_600), false, now), "warn", "ends within a day");
+        assert_eq!(certificate_level(Some(now - 1), true, now), "bad", "expired");
+        assert_eq!(certificate_level(None, false, now), "bad", "never issued");
+    }
+
+    #[test]
     fn passwords_are_long_and_use_only_unambiguous_letters() {
         let password = random_password().unwrap();
         assert_eq!(password.len(), PASSWORD_LENGTH);
         assert!(password.bytes().all(|b| PASSWORD_ALPHABET.contains(&b)));
         assert_ne!(password, random_password().unwrap());
+    }
+
+    #[test]
+    fn the_address_for_other_servers_can_be_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings { version: 1, port: 31_000, password_hash: "x".into(), created: 1, acme: None, address: None };
+        save_settings(dir.path(), &settings).unwrap();
+        assert_eq!(chosen_address(dir.path()), None);
+        // Chosen beats the certificate's, which beats the one found by itself.
+        settings.acme = Some(acme::AcmeSettings { address: "198.51.100.7".into(), staging: false });
+        assert_eq!(reach_address(&settings), "198.51.100.7");
+        save_settings(dir.path(), &settings).unwrap();
+        assert_eq!(save_address(dir.path(), Some(" 198.51.100.8 ")).unwrap(), "198.51.100.8");
+        assert_eq!(chosen_address(dir.path()).as_deref(), Some("198.51.100.8"));
+        assert_eq!(reach_address(&load_settings(dir.path()).unwrap()), "198.51.100.8");
+        assert_eq!(load_settings(dir.path()).unwrap().port, 31_000, "nothing else changes");
+        assert_eq!(save_address(dir.path(), Some("[2001:db8::5]")).unwrap(), "2001:db8::5");
+        assert_eq!(save_address(dir.path(), Some("Edge.Example.com")).unwrap(), "edge.example.com");
+        // Back to automatic: the certificate's address again.
+        assert_eq!(save_address(dir.path(), None).unwrap(), "198.51.100.7");
+        assert_eq!(chosen_address(dir.path()), None);
+        for bad in ["", "a b", "x;rm", "-x.example", "http://x", &"a".repeat(254)] {
+            assert!(save_address(dir.path(), Some(bad)).is_err(), "{bad}");
+        }
+        // Settings written before the address existed still load.
+        write_private(&settings_path(dir.path()), br#"{"version":1,"port":1,"password_hash":"x","created":1}"#).unwrap();
+        assert_eq!(chosen_address(dir.path()), None);
+    }
+
+    #[test]
+    fn setup_tells_a_server_with_several_addresses_which_one_is_used() {
+        let several = ["203.0.113.20".to_string(), "198.51.100.7".to_string(), "2001:db8::1".to_string()];
+        let note = several_addresses_note("203.0.113.20", &several).unwrap();
+        assert!(note.contains("203.0.113.20, 198.51.100.7") && note.contains("eztunnel dashboard address"), "{note}");
+        // One IPv4 address (an IPv6 one beside it) needs no choice.
+        assert!(several_addresses_note("198.51.100.1", &["198.51.100.1".into(), "2001:db8::1".into()]).is_none());
     }
 
     #[test]
@@ -558,6 +757,7 @@ mod tests {
             password_hash: "x".into(),
             created: 1,
             acme: Some(acme::AcmeSettings { address: "203.0.113.10".into(), staging: true }),
+            address: None,
         };
         save_settings(dir.path(), &settings).unwrap();
         let back = load_settings(dir.path()).unwrap();

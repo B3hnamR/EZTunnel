@@ -2,6 +2,7 @@
   // Simple stroke icons, each tied to its meaning. Shapes are data, so no HTML is injected.
   const I = {
     overview: [["rect", { x: 4, y: 4, width: 7, height: 7, rx: 1 }], ["rect", { x: 13, y: 4, width: 7, height: 4, rx: 1 }], ["rect", { x: 13, y: 10, width: 7, height: 10, rx: 1 }], ["rect", { x: 4, y: 13, width: 7, height: 7, rx: 1 }]],
+    monitor: [["path", { d: "M5 20v-6M10 20V8M15 20v-9M20 20V4M3 20h18" }]],
     tunnels: [["path", { d: "M3 17V11a9 9 0 0 1 18 0v6" }], ["path", { d: "M7 17v-6a5 5 0 0 1 10 0v6" }]],
     servers: [["rect", { x: 4, y: 4, width: 16, height: 7, rx: 1.5 }], ["rect", { x: 4, y: 13, width: 16, height: 7, rx: 1.5 }], ["path", { d: "M8 7.5h.01M8 16.5h.01" }]],
     conntest: [["path", { d: "M4 18 9 9l4 6 3-4 4 7" }]],

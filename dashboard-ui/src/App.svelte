@@ -1,5 +1,5 @@
 <script>
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import Logo from "./lib/Logo.svelte";
   import Footer from "./lib/Footer.svelte";
   import Icon from "./lib/Icon.svelte";
@@ -16,7 +16,9 @@
   import Maintenance from "./pages/Maintenance.svelte";
   import Alerts from "./pages/Alerts.svelte";
   import Settings from "./pages/Settings.svelte";
-  import { startFleet, stopFleet } from "./lib/servers.svelte.js";
+  import Monitor from "./pages/Monitor.svelte";
+  import { startFleet, stopFleet, fleet, LOCAL } from "./lib/servers.svelte.js";
+  import { recordHost } from "./lib/monitor.svelte.js";
   import Confirm from "./lib/Confirm.svelte";
   import { toast } from "./lib/actions.svelte.js";
   import { t, ui, num, setLang, setTheme, clock } from "./lib/i18n.svelte.js";
@@ -26,6 +28,7 @@
   // Screens with their title, subtitle and, for those not built yet, the phase they arrive in.
   const ROUTES = {
     "": { title: "overview", sub: "ovSub", icon: "overview" },
+    monitor: { title: "monitor", sub: "monSub", icon: "monitor" },
     tunnels: { title: "tunnels", sub: "tunSub", icon: "tunnels" },
     tunnel: { title: "tunnels", sub: "tunSub", icon: "tunnels", hidden: true },
     logs: { title: "logs", sub: "logsSub", icon: "logs" },
@@ -142,6 +145,17 @@
     if (session === "in") document.title = `${t(page.title)} · EZTunnel`;
   });
 
+  // The monitor's live history grows from the moment the dashboard opens, for every server, so
+  // the Monitor page starts with the last minutes instead of an empty row.
+  $effect(() => {
+    const local = live.snapshot;
+    const remote = fleet.list.map((s) => [s.id, s.snapshot]);
+    untrack(() => {
+      recordHost(LOCAL, local?.at, local?.host);
+      for (const [id, snap] of remote) recordHost(id, snap?.at, snap?.host);
+    });
+  });
+
   check();
 </script>
 
@@ -238,6 +252,8 @@
         {#key routeServer}<Tunnels server={routeServer} />{/key}
       {:else if route === "tunnel"}
         {#key routeTunnel + routeServer}<Tunnel name={routeTunnel} server={routeServer} />{/key}
+      {:else if route === "monitor"}
+        {#key routeServer}<Monitor server={routeServer} />{/key}
       {:else if route === "health"}
         {#key routeServer}<Health server={routeServer} />{/key}
       {:else if route === "conntest"}

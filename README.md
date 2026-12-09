@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.svg?v=0.13.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
+  <img src="docs/assets/banner.svg?v=0.14.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.13.0-00afff?style=for-the-badge" alt="Release v0.13.0"></a>
+  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.14.0-00afff?style=for-the-badge" alt="Release v0.14.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-875fff?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/built_with-Rust-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-0087ff?style=for-the-badge&logo=linux&logoColor=white" alt="Linux x86_64 and ARM64">
@@ -35,20 +35,21 @@ config files to write.
 - **Yours:** open source and self-hosted, with no telemetry. It only talks to the
   servers you configure.
 
-## What's new in 0.13.0
+## What's new in 0.14.0
 
-- **Failover**: one tunnel with 2 to 4 transports behind the same user ports, for example TCP,
-  then WSS, then XHTTPS. All of them stay connected; if the one in use goes down or works badly,
-  new users move to the next one within about 20 seconds, and back once the first one has worked
-  for 5 minutes. Pick **Failover** in the transport list of the manager or the dashboard, or create
-  one from the best results of a connection test. [Failover](docs/configuration.md#failover)
-- **Alerts and status** show which transport a failover tunnel uses and when one goes down, also
-  on Telegram.
-- **One-step updates**: **Update** in the manager's main menu, or `sudo eztunnel upgrade`, gets the
-  newest release from GitHub, checks it and installs it. The dashboard and the agent now restart
-  after every update, so they show and run the new version.
-- **Free ports everywhere**: every port the manager and the dashboard suggest is free, and a port
-  already in use is named with a free one to take instead.
+- **Monitor page** in the dashboard: processor, each core, memory, swap, disk speed and space,
+  network and the top processes, live or over 24 hours, 7 days or 30 days, for every server.
+  [Dashboard guide](docs/dashboard.md)
+- **Tunnels page**: search, filters, start/stop/restart/delete several tunnels at once, and copy a
+  tunnel into a new one.
+- **Change the tunnel port** of an existing tunnel from the manager or the dashboard; the dashboard
+  changes both ends together.
+- **Failover: use all transports at once** shares users across every healthy transport, for when a
+  filter slows one of them.
+- **Joining servers** falls back to TCP or UDP when HTTPS is blocked, and a server with several
+  addresses can choose the one other servers use.
+- **Less overhead** on KCP, FEC-UDP and Parallax packet mode: packets that were not lost are no
+  longer resent by default.
 
 Earlier releases are listed in the [changelog](CHANGELOG.md).
 
@@ -90,7 +91,7 @@ never starts, stops or changes existing tunnels.
 curl -fsSLo install-eztunnel.sh https://raw.githubusercontent.com/B3hnamR/EZTunnel/main/scripts/install-latest.sh
 less install-eztunnel.sh
 sudo bash install-eztunnel.sh                      # latest release
-sudo bash install-eztunnel.sh --version v0.13.0    # a specific release
+sudo bash install-eztunnel.sh --version v0.14.0    # a specific release
 sudo bash install-eztunnel.sh --no-menu            # install only, do not open the manager
 ```
 

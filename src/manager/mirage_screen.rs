@@ -48,13 +48,13 @@ fn lines(report:Option<&Report>,state:&mut Screen,size:(u16,u16),elapsed:u64,tot
     let observed=report.map_or(0,|r|r.iran_bound.len()+r.foreign_bound.len());let total=totals.0+totals.1;
     let final_rows=report.map_or(0,|r|r.iran_bound.iter().chain(&r.foreign_bound).filter(|row|row.stage=="authenticated-interface-admission").count());
     out.push(format!("  {observed}/{total} cases observed; {final_rows} final RTT reports. {}",if state.reverse{"Iran -> Foreign"}else{"Foreign -> Iran"}));
-    out.push(format!("  {}",style("Source IP        Profile  Recv   Loss   Return  p95 RTT   Result").bold()));
+    out.push(format!("  {}",style("  #  Source IP        Profile  Recv   Loss   Return  p95 RTT   Result").bold()));
     let room=usize::from(size.0).saturating_sub(if state.details||state.log{15}else{9}).clamp(1,20);
     if let Some(report)=report{
         let list=rows(report,state.reverse);let indices=indices(report,state);state.selected=state.selected.min(indices.len().saturating_sub(1));
         let first=state.selected.saturating_sub(room/2).min(indices.len().saturating_sub(room));
         for(position,index)in indices.iter().enumerate().skip(first).take(room){let row=&list[*index];let(status,color)=label(row);
-            out.push(format!(" {} {:<15} {:<8} {:>2}/{:<2} {:>4.0}% {:>2}/{:<2} {:>8}  {}",if position==state.selected{style("›").cyan().bold().to_string()}else{" ".into()},row.source,format!("{:?}",row.profile).to_lowercase(),row.received,row.sent,row.loss_percent,row.raw_reply_received,row.sent,row.rtt_p95_ms.map(|n|format!("{n:.1}ms")).unwrap_or_else(||"-".into()),style(status).fg(color)));
+            out.push(format!(" {} {} {:<15} {:<8} {:>2}/{:<2} {:>4.0}% {:>2}/{:<2} {:>8}  {}",if position==state.selected{style("›").cyan().bold().to_string()}else{" ".into()},style(format!("{:>3}",position+1)).cyan().bold(),row.source,format!("{:?}",row.profile).to_lowercase(),row.received,row.sent,row.loss_percent,row.raw_reply_received,row.sent,row.rtt_p95_ms.map(|n|format!("{n:.1}ms")).unwrap_or_else(||"-".into()),style(status).fg(color)));
         }
         if indices.is_empty(){out.push("  No rows in this direction/filter yet.".into());}
         out.push(format!("  Rows {}-{} / {}   Filter: {}",if indices.is_empty(){0}else{first+1},(first+room).min(indices.len()),indices.len(),if state.working{"received only"}else{"all results"}));
@@ -130,8 +130,20 @@ pub(super) fn watch(child:&mut Child,path:&Path,log:&Path,invite:&Invitation,hos
 /// display/filter index, so actions cannot target the wrong source IP.
 pub(super) fn select(report:&Report)->Result<Option<(bool,usize)>>{
     let terminal=Terminal::open();let mut state=Screen::default();let totals=(report.iran_bound.len(),report.foreign_bound.len());
-    loop{terminal.draw(&lines(Some(report),&mut state,terminal.term.size(),0,totals,false,&[]));
-        match terminal.key()?{
+    // A row is picked by its number (the # column): digits, then Enter.
+    let mut typed=String::new();
+    loop{let mut display=lines(Some(report),&mut state,terminal.term.size(),0,totals,false,&[]);
+        display.push(format!("  {} {}  {}",style("›").cyan().bold(),if typed.is_empty(){style("_".to_string()).dim().to_string()}else{style(typed.clone()).cyan().bold().to_string()},style("type a row number and press Enter; Tab: other direction, w: received only, q: back").dim()));
+        terminal.draw(&display);
+        let key=terminal.key()?;
+        if let Some(Key::Char(digit))=key&&digit.is_ascii_digit(){
+            typed.push(digit);
+            if let Ok(n)=typed.parse::<usize>()&&n>=1&&n<=indices(report,&state).len(){state.selected=n-1;}else{typed=digit.to_string();}
+            continue;
+        }
+        if matches!(key,Some(Key::Backspace)){typed.pop();continue;}
+        if !matches!(key,Some(Key::Enter)){typed.clear();}
+        match key{
             Some(Key::ArrowDown)=>state.selected=state.selected.saturating_add(1),Some(Key::ArrowUp)=>state.selected=state.selected.saturating_sub(1),
             Some(Key::Tab)=>{state.reverse=!state.reverse;state.selected=0;},Some(Key::Char('w'))=>{state.working=!state.working;state.selected=0;},Some(Key::Char('d'))=>state.details=!state.details,
             Some(Key::Enter)=>{if let Some(index)=indices(report,&state).get(state.selected){return Ok(Some((state.reverse,*index)));}},

@@ -688,6 +688,8 @@ impl Source for DemoSource {
                 } else {
                     "working"
                 },
+                // The same fingerprint as the sample's other end on the demo's joined server.
+                pair: Some(format!("de{index:014x}")),
                 ..Tunnel::default()
             };
             if running {
@@ -758,7 +760,14 @@ impl Source for DemoSource {
             at: millis_now(),
             version: env!("CARGO_PKG_VERSION"),
             demo: true,
-            host: Host {
+            host: {
+                let cpu = 18.0 + 10.0 * wave(30.0, 0.0).abs() + 4.0 * self.noise();
+                // Now and then a short burst on one core, as a busy server shows.
+                let burst = wave(23.0, 0.4) > 0.85;
+                let mem_total: u64 = 4 * 1024 * 1024 * 1024;
+                let mem_pct = 41.0 + 2.0 * self.noise();
+                let proc = |pid: u32, name: &str, cpu_pct: f64, mem: u64| super::host::Proc { pid, name: name.into(), cpu_pct: cpu_pct as f32, mem };
+                Host {
                 hostname: "tehran-1".into(),
                 address: Some("203.0.113.10".into()),
                 address6: Some("2001:db8:10::1".into()),
@@ -767,13 +776,34 @@ impl Source for DemoSource {
                 cores: 4,
                 uptime_sec: Some(21 * 86_400 + elapsed as u64),
                 congestion: Some("bbr".into()),
-                cpu_pct: Some(18.0 + 10.0 * wave(30.0, 0.0).abs() + 4.0 * self.noise()),
-                mem_pct: Some(41.0 + 2.0 * self.noise()),
-                mem_total: Some(4 * 1024 * 1024 * 1024),
+                cpu_pct: Some(if burst { cpu + 22.0 } else { cpu }),
+                mem_pct: Some(mem_pct),
+                mem_total: Some(mem_total),
                 disk_pct: Some(38.0),
                 disk_total: Some(80_000_000_000),
                 rx_bps: Some(16.0e6 * (0.9 + 0.2 * self.noise())),
                 tx_bps: Some(15.0e6 * (0.9 + 0.2 * self.noise())),
+                addresses: vec!["203.0.113.10".into(), "203.0.113.11".into(), "2001:db8:10::1".into()],
+                load: Some([0.6 + cpu / 40.0, 0.55 + cpu / 60.0, 0.5]),
+                core_pct: (0..4).map(|i| ((cpu * (0.6 + 0.25 * i as f64) + 6.0 * self.noise()) + if burst && i == 1 { 70.0 } else { 0.0 }).min(100.0) as f32).collect(),
+                iowait_pct: Some(0.4 + 0.6 * self.noise()),
+                steal_pct: Some(0.1 * self.noise()),
+                mem_used: Some((mem_total as f64 * mem_pct / 100.0) as u64),
+                swap_total: Some(1024 * 1024 * 1024),
+                swap_used: Some(12 * 1024 * 1024),
+                disk_used: Some(30_400_000_000),
+                disk_read_bps: Some(if wave(17.0, 0.2) > 0.7 { 9.0e6 } else { 120_000.0 * self.noise() }),
+                disk_write_bps: Some(380_000.0 + 400_000.0 * self.noise()),
+                procs: vec![
+                    proc(812, "eztunnel", cpu * 0.55, 96 * 1024 * 1024),
+                    proc(820, "eztunnel", cpu * 0.2, 71 * 1024 * 1024),
+                    proc(640, "caddy", 0.6, 44 * 1024 * 1024),
+                    proc(1, "systemd", 0.1, 12 * 1024 * 1024),
+                    proc(431, "systemd-journal", 0.2, 38 * 1024 * 1024),
+                    proc(902, "sshd", 0.0, 9 * 1024 * 1024),
+                    proc(1204, "python3", if burst { 24.0 } else { 0.0 }, 210 * 1024 * 1024),
+                ],
+                }
             },
             issues: issues(&tunnels),
             tunnels,

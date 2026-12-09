@@ -11,11 +11,13 @@
   import { t, num, pct, amount, duration, rate } from "../lib/i18n.svelte.js";
   import { tunnelState, transportLabel, shownTransport, isUp, linkState, own } from "../lib/view.js";
   import LinkLine from "../lib/LinkLine.svelte";
-  import { pending, pendingKey, confirmAction, confirmRestartAll } from "../lib/actions.svelte.js";
+  import { pending, pendingKey, confirmAction, confirmRestartAll, say } from "../lib/actions.svelte.js";
+  import { copyForm } from "../lib/copytunnel.js";
   import LogPanel from "../lib/LogPanel.svelte";
   import EditPanel from "../lib/EditPanel.svelte";
   import DeletePanel from "../lib/DeletePanel.svelte";
   import NewTunnelPanel from "../lib/NewTunnelPanel.svelte";
+  import BulkPanel from "../lib/BulkPanel.svelte";
   import ServerPicker from "../lib/ServerPicker.svelte";
   import { fleet, fleetSeries, serverById, LOCAL } from "../lib/servers.svelte.js";
 
@@ -86,6 +88,57 @@
     return null;
   }
 
+  // Search and filters: what the page lists. Persian digits match too.
+  let query = $state("");
+  let show = $state("all");
+  const FILTERS = ["all", "problems", "stopped", "failover", "limit", "game"];
+  const plainText = (s) => String(s ?? "").toLowerCase().replace(/[۰-۹]/g, (d) => d.charCodeAt(0) - 0x06f0).replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 0x0660);
+  function passes(x, filter) {
+    const [mark] = tunnelState(x);
+    switch (filter) {
+      case "problems": return mark === "bad" || mark === "warn" || Boolean(x.error);
+      case "stopped": return !isUp(x);
+      case "failover": return Boolean(x.failover);
+      case "limit": return Boolean(x.quota) && x.quota.used >= x.quota.limit * 0.8;
+      case "game": return Boolean(x.game);
+      default: return true;
+    }
+  }
+  function found(x) {
+    const words = plainText(query).split(/\s+/).filter(Boolean);
+    if (!words.length) return true;
+    const text = plainText([x.name, x.transport, shownTransport(x), x.link, x.direction, ...(x.carry?.ports ?? []), ...(x.carry?.exits ?? [])].join(" "));
+    return words.every((w) => text.includes(w));
+  }
+  const counts = $derived(Object.fromEntries(FILTERS.map((f) => [f, tunnels.filter((x) => passes(x, f)).length])));
+  const shown = $derived(tunnels.filter((x) => passes(x, show) && found(x)));
+
+  // Selection for actions on several tunnels at once.
+  let selected = $state({});
+  const chosen = $derived(tunnels.filter((x) => selected[x.name]).map((x) => ({ name: x.name, pair: x.pair ?? null })));
+  const allShownChosen = $derived(shown.length > 0 && shown.every((x) => selected[x.name]));
+  function chooseShown(on) {
+    const next = { ...selected };
+    for (const x of shown) if (on) next[x.name] = true; else delete next[x.name];
+    selected = next;
+  }
+  let bulk = $state("");
+
+  // Copying a tunnel: the new-tunnel form, filled in with its settings.
+  let copyPrefill = $state(null);
+  let copying = $state("");
+  async function copyTunnel(x) {
+    copying = x.name;
+    try {
+      copyPrefill = await copyForm(x, server);
+      creating = true;
+    } catch {
+      say(t("copyFailT", x.name), true);
+    } finally {
+      copying = "";
+    }
+  }
+
   function carried(x) {
     // [label, technical value shown left to right]
     const parts = [];
@@ -106,7 +159,7 @@
 {#if remote ? remoteServer?.online : live.snapshot}
   {#if tunnels.length === 0}
     {#if remote}<div class="panel act-empty"><b>{t("noTunnelLogsT")}</b></div>{:else}<Empty />{/if}
-    <div class="row-flex mt12"><button class="btn primary" onclick={() => (creating = true)} aria-haspopup="dialog"><Icon name="plus" />{t("newTunnel")}</button></div>
+    {#if remote}<div class="row-flex mt12"><button class="btn primary" onclick={() => { copyPrefill = null; creating = true; }} aria-haspopup="dialog"><Icon name="plus" />{t("newTunnel")}</button></div>{/if}
   {:else}
     <div class="row-flex mb16 tbar">
       <p class="muted small grow m0">{remote ? t("tunCountOn", tunnels.length, remoteServer.name) : t("tunCount", tunnels.length)}</p>
@@ -114,22 +167,46 @@
         <button type="button" aria-pressed={view === "cards"} onclick={() => setView("cards")} title={t("viewCards")} aria-label={t("viewCards")}><Icon name="grid" /></button>
         <button type="button" aria-pressed={view === "list"} onclick={() => setView("list")} title={t("viewList")} aria-label={t("viewList")}><Icon name="rows" /></button>
       </div>
-      <button class="btn primary" onclick={() => (creating = true)} aria-haspopup="dialog"><Icon name="plus" />{t("newTunnel")}</button>
+      <button class="btn primary" onclick={() => { copyPrefill = null; creating = true; }} aria-haspopup="dialog"><Icon name="plus" />{t("newTunnel")}</button>
       <button class="btn" onclick={() => confirmRestartAll(tunnels.length, server)} disabled={remote ? Boolean(pending[allKey]) : Object.keys(pending).length > 0} aria-busy={Boolean(pending[allKey])}>
         <Icon name="restart" />{pending[allKey] ? t("restartingAll") : t("restartAll")}
       </button>
     </div>
-    {#if view === "list"}
+    <div class="tfind mb16">
+      <div class="tsearch"><Icon name="search" /><input class="input" type="search" bind:value={query} placeholder={t("tunSearch")} aria-label={t("tunSearch")} /></div>
+      <div class="tchips" role="group" aria-label={t("tunFilter")}>
+        {#each FILTERS as f}
+          {#if f === "all" || counts[f]}
+            <button type="button" class="tchip" class:hot={f === "problems"} aria-pressed={show === f} onclick={() => (show = f)}>{t("tf_" + f)}<span class="num">{num(counts[f])}</span></button>
+          {/if}
+        {/each}
+      </div>
+    </div>
+    <div class="tselect mb16" class:on={chosen.length > 0}>
+      <label class="chk"><input type="checkbox" checked={allShownChosen} indeterminate={chosen.length > 0 && !allShownChosen} onchange={(e) => chooseShown(e.currentTarget.checked)} disabled={!shown.length} /><span>{chosen.length ? t("selectedN", num(chosen.length)) : t("selectShown", num(shown.length))}</span></label>
+      {#if chosen.length}
+        <div class="row-flex tsel-act">
+          <button class="btn" onclick={() => (bulk = "start")}><Icon name="play" />{t("start")}</button>
+          <button class="btn" onclick={() => (bulk = "stop")}><Icon name="stop" />{t("stop")}</button>
+          <button class="btn" onclick={() => (bulk = "restart")}><Icon name="restart" />{t("restart")}</button>
+          <button class="btn danger" onclick={() => (bulk = "delete")}><Icon name="trash" />{t("delete")}</button>
+          <button class="btn ghost" onclick={() => (selected = {})}>{t("clearSel")}</button>
+        </div>
+      {/if}
+    </div>
+    {#if !shown.length}
+      <div class="panel act-empty"><b>{t("tunNoMatch")}</b> <button class="btn ghost" onclick={() => { query = ""; show = "all"; }}>{t("tunShowAll")}</button></div>
+    {:else if view === "list"}
       {@render list()}
     {:else}
     <div class="tgrid">
-      {#each tunnels as x, i (x.name)}
+      {#each shown as x, i (x.name)}
         {@const [mark, label] = tunnelState(x)}
         {@const note = linkNote(x)}
         <article class="panel tcard" aria-labelledby="t{i}">
           <div class="hd">
             <div class="grow">
-              <div class="title"><h2 id="t{i}" class="ltr"><a class="tlink" href="#/tunnel?t={encodeURIComponent(x.name)}{remote ? `&s=${encodeURIComponent(server)}` : ''}">{x.name}</a></h2>{#if x.transport}<span class="code-chip">{transportLabel(shownTransport(x))}</span>{/if}{#if x.failover}<span class="code-chip" title={t("foH")}>{t("foH")}</span>{/if}{#if x.game}<span class="code-chip" title={t("gameF")}>{t("gameF")}</span>{/if}</div>
+              <div class="title"><input type="checkbox" class="tpick" bind:checked={selected[x.name]} aria-label="{t('selectT')} {x.name}" /><h2 id="t{i}" class="ltr"><a class="tlink" href="#/tunnel?t={encodeURIComponent(x.name)}{remote ? `&s=${encodeURIComponent(server)}` : ''}">{x.name}</a></h2>{#if x.transport}<span class="code-chip">{transportLabel(shownTransport(x))}</span>{/if}{#if x.failover}<span class="code-chip" title={t("foH")}>{t("foH")}</span>{/if}{#if x.game}<span class="code-chip" title={t("gameF")}>{t("gameF")}</span>{/if}</div>
               <div class="meta">
                 {#if x.direction}<span>{t(x.direction)}</span>{/if}
                 {#each carried(x) as [label, value], ci}{#if ci || x.direction}<span aria-hidden="true">·</span>{/if}<span>{label}{#if value}{" "}<span class="ltr">{value}</span>{/if}</span>{/each}
@@ -195,6 +272,7 @@
               <Icon name="edit" />{doing(x.name, "edit") || doing(x.name, "undo") ? t("saving") : t("edit")}<span class="sr"> {x.name}</span>
             </button>
             <button class="btn" onclick={() => (logFor = x.name)} aria-haspopup="dialog"><Icon name="logs" />{t("logs")}<span class="sr"> {x.name}</span></button>
+            <button class="btn" onclick={() => copyTunnel(x)} disabled={Boolean(copying) || Boolean(x.error)} aria-haspopup="dialog" aria-busy={copying === x.name}><Icon name="copy" />{t("copyT")}<span class="sr"> {x.name}</span></button>
             <button class="btn danger del-btn" onclick={() => (deleteFor = { name: x.name, pair: x.pair ?? null })} disabled={locked(x.name)} aria-haspopup="dialog" aria-busy={doing(x.name, "delete")}>
               <Icon name="trash" />{doing(x.name, "delete") ? t("deleting") : t("delete")}<span class="sr"> {x.name}</span>
             </button>
@@ -218,13 +296,13 @@
       <span role="columnheader">{t("state")}</span>
       <span role="columnheader"><span class="sr">{t("actionsOf")}</span></span>
     </div>
-    {#each tunnels as x, i (x.name)}
+    {#each shown as x, i (x.name)}
       {@const [mark, label] = tunnelState(x)}
       {@const up = isUp(x)}
       {@const now = (x.down_bps ?? 0) + (x.up_bps ?? 0)}
       <div class="tl-row tl-{mark}" role="row">
         <span role="cell" class="tl-name">
-          <a class="tlink ltr" href="#/tunnel?t={encodeURIComponent(x.name)}{remote ? `&s=${encodeURIComponent(server)}` : ''}">{x.name}</a>
+          <span class="tl-pickrow"><input type="checkbox" class="tpick" bind:checked={selected[x.name]} aria-label="{t('selectT')} {x.name}" /><a class="tlink ltr" href="#/tunnel?t={encodeURIComponent(x.name)}{remote ? `&s=${encodeURIComponent(server)}` : ''}">{x.name}</a></span>
           <small>{#each carried(x) as [lbl, value], ci}{#if ci}<span aria-hidden="true"> · </span>{/if}{lbl}{#if value}{" "}<span class="ltr">{value}</span>{/if}{/each}</small>
         </span>
         <span role="cell" class="tl-link">
@@ -245,6 +323,7 @@
           </label>
           <button class="btn ghost icon" onclick={() => (logFor = x.name)} title={t("logs")} aria-label="{t('logs')} {x.name}" aria-haspopup="dialog"><Icon name="logs" /></button>
           <button class="btn ghost icon" onclick={() => (editFor = x.name)} disabled={locked(x.name) || Boolean(x.error)} title={t("edit")} aria-label="{t('edit')} {x.name}" aria-haspopup="dialog"><Icon name="edit" /></button>
+          <button class="btn ghost icon" onclick={() => copyTunnel(x)} disabled={Boolean(copying) || Boolean(x.error)} title={t("copyT")} aria-label="{t('copyT')} {x.name}" aria-haspopup="dialog"><Icon name="copy" /></button>
         </span>
       </div>
     {/each}
@@ -253,5 +332,6 @@
 
 <LogPanel name={logFor} {server} onclose={() => (logFor = "")} />
 <EditPanel name={editFor} {server} onclose={() => (editFor = "")} />
-<NewTunnelPanel open={creating} onclose={() => (creating = false)} />
+<NewTunnelPanel open={creating} prefill={copyPrefill} onclose={() => (creating = false)} />
+<BulkPanel action={bulk} tunnels={chosen} {server} onclose={() => (bulk = "")} ondone={() => (selected = {})} />
 <DeletePanel name={deleteFor?.name ?? ""} pair={deleteFor?.pair ?? null} {server} onclose={() => (deleteFor = null)} />

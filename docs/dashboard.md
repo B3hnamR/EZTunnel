@@ -55,14 +55,38 @@ dashboard's **Servers** page:
 On the other server, **Tools → Web dashboard → Join this server to a dashboard on another server**
 does the same with a join code, and **Leave the dashboard** ends it. Leaving never stops a tunnel.
 
+### When the route blocks the connection
+
+Some routes let a connection to the dashboard open and then cut HTTPS on it. The agent therefore
+has three ways to reach the dashboard and tries them in this order, when it joins and every time
+it reconnects:
+
+1. HTTPS on the dashboard's port (the normal way).
+2. The agent link alone over plain TCP, on the same port. Nothing extra has to be opened.
+3. The agent link over UDP (KCP), on the same port number. Allow the dashboard's port for UDP in
+   the firewall of the dashboard's server for this one.
+
+The way that worked is remembered and tried first the next time; if it stops working the agent
+searches again by itself. Every way is equally safe: the link has its own encryption and proves
+both ends with the keys from the join code, whatever carries it. Both servers need a version that
+knows these ways; with an older dashboard only the first one answers.
+
+`sudo eztunnel agent status` on the other server shows whether it is connected, over which way, and
+for each way that failed where it stopped and what that usually means (the port is closed, the
+route blocks HTTPS, the dashboard is an older version). The join command prints the same reasons
+while it tries, and the dashboard's **Servers** page says when a server is connected over a way
+other than HTTPS. If the join command itself cannot download the script, run the second command
+the page shows (`sudo eztunnel agent join CODE`) on a server that already has EZTunnel.
+
 ## What it shows and does
 
 | Page | What it is for |
 |---|---|
-| Overview | Every server and tunnel at a glance: traffic, ping, loss, sessions, CPU, memory and disk, with 24 hours, 7 days and 30 days of history. |
-| Tunnels | Each tunnel's live figures and status, as cards or as a compact list (the choice is remembered). Open one for its own page: speed, traffic limit, history, the two ends of the pair, and its log. Create a tunnel on any two servers in four steps (a dice button picks a free random port), with the carrier's own options (Parallax mode, speed mode, TLS look and fragmentation, TCP congestion control, FEC pacer, parallel connections); edit its settings (with a review of the changes and an undo): the carrier's choices, and only the numeric settings its carrier, mode and side use, grouped as in the terminal manager; start, stop, restart or delete it. When the other end of the pair is on a managed server, stop, start, restart and delete offer to do the same there. |
+| Overview | Every server and tunnel at a glance: traffic, ping, loss, sessions, CPU, memory and disk, with 24 hours, 7 days and 30 days of history. With no tunnel yet, it shows the two steps to a first one: add the other server, then make the tunnel. |
+| Monitor | One server's load, this one or any joined server, each figure with its history as bars. **Processor**: use, the busiest moment, the number of cores, the load average, time spent waiting for the disk and (on a virtual server) time taken by the host, and the use of each core. **Memory**: used and free, and swap. **Disk**: read and write speed and the space used. **Network**: received and sent. Below them, the processes using the most processor or memory. **Live** shows the last few minutes, one bar per update; **24 hours**, **7 days** and **30 days** show processor, memory, disk space and network from the stored history. A server on an older version shows only the basic figures. |
+| Tunnels | Each tunnel's live figures and status, as cards or as a compact list (the choice is remembered). Search by name, port, transport or address, and show only the tunnels with problems, the stopped ones, the failover ones, those near their traffic limit or those in Game mode. Select several tunnels to start, stop, restart or delete them at once, also on their other ends (deleting asks for the number of tunnels to be typed). **Copy** fills in the new-tunnel form with a tunnel's settings, to make the same tunnel on another pair of servers. Open one for its own page: speed, traffic limit, history, the two ends of the pair, and its log. Create a tunnel on any two servers in four steps (a dice button picks a free random port), with the carrier's own options (Parallax mode, speed mode, TLS look and fragmentation, TCP congestion control, FEC pacer, parallel connections); edit its settings (with a review of the changes and an undo): the tunnel port (changed on both ends together when the other end is on a managed server), the carrier's choices, and only the numeric settings its carrier, mode and side use, grouped as in the terminal manager; start, stop, restart or delete it. When the other end of the pair is on a managed server, stop, start, restart and delete offer to do the same there. |
 | Servers | The servers in the dashboard, online or not, with their version; add or remove servers. |
-| Health | A score for every server at once; open one for its checks (time sync, network tuning, UDP buffers, memory, disk, firewall, tunnel files and services) and fix what it can with one click. |
+| Health | A score for every server at once; open one for its checks (time sync, network tuning, UDP buffers, memory, disk, firewall, tunnel files and services) and fix what it can with one click. It also warns about three things that are easy to miss: a gateway of the default route that does not answer (the system keeps retrying it and loses about a second of traffic each time, which a game shows as a short freeze), a KCP or FEC tunnel whose UDP port listens on every address of a server that has several (answers leave from one address only; set the listening address to the one the other server connects to), and a Let's Encrypt certificate of the dashboard that has expired or could not be renewed, with the reason. |
 | Connection test | The transport checker between two servers ([checker](checker.md)): **Find transports** (every transport with its defaults) or **Tune transports** (the chosen ones with every option they have, in rounds), each with a depth preset or **Custom** (transports, raw TUN packet types, measurements, extra checks, rounds and ports chosen by hand). Find results offer **Tune the best 3**; tune results list every transport's options best first. A tunnel is created from any result with its tested option; the path finder (can the two servers reach each other, over IPv4 and, when both have one, IPv6; what the Iran server reaches abroad; which other server could relay); and the Mirage source test ([Mirage](mirage.md)), whose results can be filtered, sorted, copied and saved as CSV or JSON. |
 | Logs | Any tunnel's log, live, with level filter, search, copy and download; and the dashboard's own activity log (sign-ins, every action). |
 | Maintenance | The EZTunnel version on each server. **Update** brings a server to the newest official release: the dashboard knows each server's CPU and downloads and checks the right file itself. **Update all** does every server in turn and stops at the first one that fails. A program file can also be uploaded (only officially signed files are accepted) and installed on one server or on all of them in turn (the first one as a canary), or a server rolled back. Back up every server's tunnels now or on a schedule, and restore a kept backup, or a backup file, on any server. A restore starts the tunnels it adds; with **Replace**, tunnels that were running restart with the restored settings and stopped ones stay stopped. |
@@ -107,9 +131,16 @@ offers what fits:
 | Start, stop or restart it | `sudo systemctl start eztunnel-dashboard` (or `stop`, `restart`) |
 | Reset the password (every browser is signed out) | `sudo eztunnel dashboard reset-password` |
 | Change the port | `sudo eztunnel dashboard port 41874` |
+| Choose the address other servers use to reach it (join commands, new tunnels) | `sudo eztunnel dashboard address 203.0.113.10` (`auto` finds it again; without an address it shows the one in use and the server's addresses) |
 | Let's Encrypt or self-signed certificate | `sudo eztunnel dashboard certificate --lets-encrypt` / `--self-signed` |
 | Show its recent log | `sudo journalctl -u eztunnel-dashboard -n 40` |
 | Remove it (tunnels keep running) | `sudo eztunnel dashboard remove` (add `--delete-data` to delete its settings, history and backups too) |
+
+A server with several addresses may be reachable from abroad on one of them only. The dashboard
+uses the address its own traffic leaves from unless another one is chosen: under **Settings →
+Address of this server**, or with `eztunnel dashboard address`. Setup and the Servers page say so
+when the server has several. The New tunnel form also lists every address of the server the other
+end connects to, to pick the reachable one.
 
 A removed dashboard that kept its data runs again with the same settings and password after
 **Set up** (or `sudo eztunnel dashboard setup`).

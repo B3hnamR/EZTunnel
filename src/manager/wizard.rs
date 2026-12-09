@@ -1416,6 +1416,13 @@ fn failover_backups(plan: &mut Plan) -> Result<()> {
         .map(|(t, p)| format!("{} :{p}", transport_name(t).to_uppercase()))
         .collect();
     ui::ok(&format!("Failover order: {}", order.join("  >  ")));
+    // Only the end with the user ports decides who goes where.
+    if plan.side == Side::Iran {
+        ui::note(
+            "All transports at once: every working transport takes new users at the same time, each in\nproportion to the speed it has shown. Say yes when a filter slows one transport; say no when the\nmain one is fast and not limited (users moved to a slower one would be slower). No: one at a time,\nthe others wait as backups.",
+        );
+        plan.spread = ui::confirm("Use all transports at once?", false)?;
+    }
     Ok(())
 }
 
@@ -1642,7 +1649,7 @@ pub fn other_server_instructions(plan: &Plan) {
     ui::note("Keep the key secret: whoever has it can join this tunnel.");
 }
 
-fn offer_firewall(store: &Store, name: &str) -> Result<()> {
+pub(crate) fn offer_firewall(store: &Store, name: &str) -> Result<()> {
     if !service::ufw_active() {
         return Ok(());
     }

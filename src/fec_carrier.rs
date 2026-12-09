@@ -257,12 +257,21 @@ impl FecOptions {
             (self.sndwnd.min(cap), self.rcvwnd.min(cap))
         };
         let wnd_size = if self.adaptive.enabled { (self.adaptive.min_window, self.adaptive.max_window.max(1024)) } else { wnd_size };
+        // KCP's nodelay timer resends a packet one round trip plus 10 ms after it was sent, which
+        // on a steady link is before its acknowledgement can arrive. Measured on FEC-UDP over an
+        // 88 ms link, 100 MB: 27,000 packets resent with 16 lost, and the same transfer time with
+        // the ordinary timer, with and without 15% loss. Parity and fast resend repair a real loss
+        // sooner than either timer. The same holds above Parallax packet lanes: 100 MB over the
+        // same link, three runs each, cost 53-68% extra traffic with nodelay and 30-36% without,
+        // in the same time; with 2% of the lanes' packets dropped the ordinary timer was no
+        // slower. Gaming keeps nodelay.
+        let nodelay = gaming;
         KcpConfig {
             mtu: self.envelope_mtu(raw) - 8,
             stream: true,
             wnd_size,
             nodelay: KcpNoDelayConfig {
-                nodelay: self.nodelay.unwrap_or(!raw || gaming),
+                nodelay: self.nodelay.unwrap_or(nodelay),
                 interval: self.interval_ms.unwrap_or(10) as i32,
                 resend: self.resend.unwrap_or(2) as i32,
                 nc: !self.congestion_control.unwrap_or(false),
@@ -1886,9 +1895,16 @@ mod tests {
         );
         let mut options = FecOptions::default();
         assert!(!options.kcp(true).nodelay.nodelay);
-        assert!(options.kcp(false).nodelay.nodelay);
+        assert!(
+            !options.kcp(false).nodelay.nodelay,
+            "FEC-UDP: the nodelay timer resent a quarter of an upload that had arrived"
+        );
+        options.nodelay = Some(true);
+        assert!(options.kcp(false).nodelay.nodelay, "a configured value wins");
+        options.nodelay = None;
         options.profile = FecProfile::Gaming;
         assert!(options.kcp(true).nodelay.nodelay);
+        assert!(options.kcp(false).nodelay.nodelay);
         assert_eq!(options.kcp(true).nodelay.interval, 10);
         assert_eq!(options.kcp(true).nodelay.resend, 2);
         assert!(options.kcp(true).nodelay.nc);

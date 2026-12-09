@@ -61,5 +61,6 @@
       <div class="spark mini"><Spark values={hostHist.rx} id="hrx" /></div>
     </div>
     <div class="uptime"><span class="k">{t("uptime")}</span><span class="num">{host.uptime_sec == null ? "-" : duration(host.uptime_sec)}</span></div>
+    <a class="strip-more small" href="#/monitor">{t("openMonitor")}</a>
   </div>
 </section>

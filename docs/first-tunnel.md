@@ -110,6 +110,7 @@ status: sessions=4 connects=4 streams=3 streams_total=57 refused=0 rejected=0 se
 **Manage tunnels** → pick the tunnel:
 
 - **Change forwarded ports** (Iran server): edit the port list; the service restarts.
+- **Change tunnel port**: the port between the two servers. Change it on both servers; the tunnel is down until they match.
 - **Change settings**: every limit and timeout for that carrier, with its default; values you changed are highlighted.
 - **Edit the config file**: opens the file in nano; it is checked before it is saved.
 - **Show the pairing code and key**: to set up the other side again.

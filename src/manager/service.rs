@@ -232,6 +232,22 @@ fn write_service(store: &Store, name: &str, binary: &Path) -> Result<()> {
     }
     let binary = binary.to_path_buf();
     {
+        // The program first: one in a folder only root may enter (a copy under /root) cannot
+        // run as the service account, whatever the configuration says.
+        let runs = Command::new("runuser")
+            .args(["-u", SERVICE_USER, "--"])
+            .arg(&binary)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(status) = runs {
+            ensure!(
+                status.success(),
+                "the service account ({SERVICE_USER}) cannot run {}: keep the program where every user may read and run it, for example /usr/local/bin/eztunnel",
+                binary.display()
+            );
+        }
         // Verify that the service account can read all referenced configuration files.
         let status = Command::new("runuser")
             .args(["-u", SERVICE_USER, "--"])
@@ -244,7 +260,8 @@ fn write_service(store: &Store, name: &str, binary: &Path) -> Result<()> {
         if let Ok(status) = status {
             ensure!(
                 status.success(),
-                "the service account cannot read the configuration"
+                "the service account ({SERVICE_USER}) cannot read the configuration {} or a file it names",
+                path.display()
             );
         }
     }

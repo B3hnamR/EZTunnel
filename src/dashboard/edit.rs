@@ -3,7 +3,7 @@
 //! configuration the same way the manager applies them; saving checks the result like any save.
 use crate::{
     manager::{
-        manage::{current_ports, current_proxy, with_ports},
+        manage::{current_ports, current_proxy, tunnel_ports, with_ports, with_tunnel_ports},
         plan::{self, Protocol, apply_setting, format_ports, parse_ports, read_setting},
         scope::{Scope, Section, section},
         tune::settings_of,
@@ -71,8 +71,13 @@ pub fn editable(config: &Value) -> Result<Value> {
             })
         })
         .collect();
+    let tunnel: Vec<Value> = tunnel_ports(config)
+        .into_iter()
+        .map(|c| json!({"transport": c.transport, "port": c.port, "fixed": c.fixed}))
+        .collect();
     Ok(json!({
         "ports": ports,
+        "tunnel_ports": tunnel,
         "carrier": carrier_of(config, &scope),
         "quota": {
             "limit_gb": config["quota"]["limit_gb"].as_u64().unwrap_or(0),
@@ -318,6 +323,20 @@ pub fn apply(config: &Value, changes: &Value) -> Result<Value> {
     if let Some(carrier) = changes.get("carrier").filter(|c| !c.is_null()) {
         apply_carrier(&mut edited, carrier)?;
     }
+    // The port between the servers, one entry per carrier (`null` keeps it). The dashboard sends
+    // the same ports to the other end of the tunnel.
+    if let Some(list) = changes.get("tunnel_ports").filter(|p| !p.is_null()) {
+        let list = list.as_array().context("tunnel_ports must be a list")?;
+        let ports = list
+            .iter()
+            .map(|p| match p {
+                Value::Null => Ok(None),
+                p => p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).map(Some)
+                    .context("a tunnel port must be 1 to 65535"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        edited = with_tunnel_ports(&edited, &ports)?;
+    }
     plan::check(&edited).context("the changed settings are not valid")?;
     Ok(edited)
 }
@@ -433,6 +452,53 @@ mod tests {
         for bad in [json!({"on": true, "port": 0, "copies": 3}), json!({"on": true, "port": 7001, "copies": 9})] {
             assert!(apply(&iran(), &json!({"carrier": {"game": bad}})).is_err());
         }
+    }
+
+    #[test]
+    fn the_tunnel_port_changes_on_every_kind_of_end() {
+        let key = iran()["tunnel_key"].clone();
+        // Iran end, listening: only the port of the address changes; the maps stay.
+        let screen = editable(&iran()).unwrap();
+        assert_eq!(screen["tunnel_ports"], json!([{"transport": "tcp", "port": 7000, "fixed": false}]));
+        let moved = apply(&iran(), &json!({"tunnel_ports": [7100]})).unwrap();
+        assert_eq!(moved["listeners"][0]["addr"], "0.0.0.0:7100");
+        assert_eq!(moved["listeners"][0]["maps"], iran()["listeners"][0]["maps"]);
+        // Foreign end, dialing an IPv6 address: the host is kept.
+        let foreign = json!({"mode": "client", "tunnel_key": key, "allowed_targets": ["127.0.0.1:*"],
+            "paths": [{"addr": "[2001:db8::1]:7000", "transport": "tcp"}]});
+        assert_eq!(apply(&foreign, &json!({"tunnel_ports": [7100]})).unwrap()["paths"][0]["addr"], "[2001:db8::1]:7100");
+        // A raw carrier's l4_port follows.
+        let raw = json!({"mode": "client", "tunnel_key": key, "allowed_targets": ["127.0.0.1:*"],
+            "paths": [{"addr": "192.0.2.7:4443", "transport": "fec-raw",
+                       "raw": {"profile": "udp", "peer_ip": "192.0.2.7", "l4_port": 4443}}]});
+        let raw_moved = apply(&raw, &json!({"tunnel_ports": [5443]})).unwrap();
+        assert_eq!(raw_moved["paths"][0]["addr"], "192.0.2.7:5443");
+        assert_eq!(raw_moved["paths"][0]["raw"]["l4_port"], 5443);
+        // Failover: one port per carrier, null keeps one; two carriers cannot share a port.
+        let mut failover = iran();
+        failover["listeners"].as_array_mut().unwrap().push(json!({"addr": "0.0.0.0:7001", "transport": "kcp"}));
+        failover["failover"] = json!({"enabled": true});
+        let second = apply(&failover, &json!({"tunnel_ports": [null, 7200]})).unwrap();
+        assert_eq!(second["listeners"][0]["addr"], "0.0.0.0:7000");
+        assert_eq!(second["listeners"][1]["addr"], "0.0.0.0:7200");
+        assert!(apply(&failover, &json!({"tunnel_ports": [7001, null]})).is_err(), "shared with the second carrier");
+        assert!(apply(&failover, &json!({"tunnel_ports": [7100]})).is_err(), "one port per carrier");
+        // A port the tunnel already uses for users, and bad values, are refused.
+        for bad in [json!([443]), json!([9392]), json!([0]), json!([70000]), json!(["7100"]), json!(7100)] {
+            assert!(apply(&iran(), &json!({"tunnel_ports": bad})).is_err(), "{bad}");
+        }
+        let mut game = iran();
+        game["gaming"] = json!({"control_address": "0.0.0.0:7001", "udp_bind": "0.0.0.0:7001", "copies": 3});
+        assert!(apply(&game, &json!({"tunnel_ports": [7001]})).is_err(), "the Game mode port");
+        // The same port again is no change.
+        let same = iran();
+        assert_eq!(apply(&same, &json!({"tunnel_ports": [7000]})).unwrap(), same);
+        // Through a CDN the dialing end's port is the CDN's: shown as fixed, not changed.
+        let cdn = json!({"mode": "client", "tunnel_key": key, "allowed_targets": ["127.0.0.1:*"],
+            "paths": [{"addr": "cdn.example.com:443", "transport": "xhttps", "server_name": "cdn.example.com", "xhttp": {"mode": "stream-up", "host": "cdn.example.com"}}]});
+        assert_eq!(editable(&cdn).unwrap()["tunnel_ports"][0]["fixed"], true);
+        assert!(apply(&cdn, &json!({"tunnel_ports": [8443]})).is_err());
+        assert_eq!(apply(&cdn, &json!({"tunnel_ports": [null]})).unwrap(), cdn);
     }
 
     #[test]

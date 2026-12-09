@@ -67,6 +67,9 @@ const CARRIER_KEYS: [&str; 13] = [
     "fec_pacer", "speed", "pool", "game", "game_port", "game_copies",
 ];
 
+/// The failover form's own keys besides `carriers`.
+const FAILOVER_KEYS: [&str; 1] = ["spread"];
+
 /// A failover tunnel: the same form as `build` without the carrier, plus `carriers`, 2 to
 /// `FAILOVER_MOST` entries `{"transport", "tunnel_port"}` in order of preference (an absent port
 /// is the carrier's usual one). Every carrier is one listener on the Iran end and one path on the
@@ -83,6 +86,9 @@ pub fn build_failover(form: &Value) -> Result<Built> {
     let mut base = form.clone();
     if let Some(object) = base.as_object_mut() {
         object.remove("carriers");
+        for failover_key in FAILOVER_KEYS {
+            object.remove(failover_key);
+        }
         for carrier_key in CARRIER_KEYS {
             object.remove(carrier_key);
         }
@@ -130,6 +136,11 @@ pub fn build_failover(form: &Value) -> Result<Built> {
     let mut tunnel = merged.context("no carrier")?;
     for end in [&mut tunnel.iran, &mut tunnel.foreign] {
         end["failover"] = json!({"enabled": true});
+    }
+    // Spreading users is decided where the user ports are; the other end needs nothing (and an
+    // older version there would refuse the field).
+    if form["spread"] == true {
+        tunnel.iran["failover"]["spread"] = json!(true);
     }
     plan::check(&tunnel.iran).context("the Iran end would not be valid")?;
     plan::check(&tunnel.foreign).context("the foreign end would not be valid")?;
@@ -522,6 +533,19 @@ mod tests {
         f.as_object_mut().unwrap().remove("transport");
         f["carriers"] = carriers;
         f
+    }
+
+    #[test]
+    fn spreading_users_is_written_on_the_iran_end_only() {
+        let carriers = json!([{"transport": "tcp"}, {"transport": "wss", "tunnel_port": 8443}]);
+        let mut form = failover_form("reverse", carriers);
+        let plain = build_failover(&form).unwrap();
+        assert!(plain.iran["failover"].get("spread").is_none());
+        form["spread"] = json!(true);
+        let spread = build_failover(&form).unwrap();
+        assert_eq!(spread.iran["failover"]["spread"], true);
+        assert!(spread.foreign["failover"].get("spread").is_none(), "the other end decides nothing");
+        assert!(plan::check(&spread.iran).unwrap().failover.spread);
     }
 
     #[test]

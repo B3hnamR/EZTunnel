@@ -4,7 +4,10 @@
 //! from its own sessions: whether any of them answers, how many heartbeats come back, how the
 //! round trip compares with the carrier's usual one, and whether users opened on it get any data
 //! at all. New users go to the active carrier; the decision of which carrier is active is made
-//! here and nowhere else. Users already on a carrier stay on it until their connection ends.
+//! here and nowhere else. With `spread`, new users go to every healthy carrier instead, in
+//! proportion to the speed each one has delivered (a carrier four times as fast takes about four
+//! times the connections); the active carrier then only matters when no carrier is healthy.
+//! Users already on a carrier stay on it until their connection ends.
 //! Nothing of this is on the wire: the other server only sees sessions on several carriers.
 use super::{Pool, Session, clock};
 use crate::config;
@@ -12,7 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -233,6 +236,44 @@ pub(super) fn choose(active: usize, carriers: &[(State, u64)], return_after: u64
     }
 }
 
+/// One healthy carrier as `spread` sees it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Load {
+    pub index: usize,
+    /// User connections open on it.
+    pub open: usize,
+    /// Its capacity estimate (bytes per second; 0 = nothing measured yet).
+    pub capacity: u64,
+}
+
+/// A carrier's capacity estimate after one more second that delivered `delivered` bytes: a new
+/// best counts at once, an old one fades by half in about two minutes (0.5% a second), so a
+/// carrier that got slower takes fewer users again.
+pub(super) fn next_capacity(estimate: u64, delivered: u64) -> u64 {
+    delivered.max(estimate - estimate / 200)
+}
+
+/// The order to try carriers in when spreading users: the fewest connections for its capacity
+/// first, so each carrier's share follows its speed. A carrier is counted at a quarter of the
+/// best one's capacity at least, so a slow or unmeasured one still gets users and can show what
+/// it carries; with nothing measured yet every carrier counts as equal. Carriers that come out
+/// equal take turns (`turn` rotates which comes first).
+pub(super) fn spread_order(loads: &[Load], turn: usize) -> Vec<usize> {
+    let best = loads.iter().map(|load| load.capacity).max().unwrap_or(0).max(1);
+    let count = loads.len().max(1);
+    let mut order: Vec<(u128, usize, usize)> = loads
+        .iter()
+        .map(|load| {
+            let capacity = load.capacity.max(best / 4).max(1);
+            // (open + 1) / capacity, scaled to whole numbers so equal shares compare equal.
+            let share = (load.open as u128 + 1) * u128::from(best) * 1_000 / u128::from(capacity);
+            (share, (load.index + count - turn % count) % count, load.index)
+        })
+        .collect();
+    order.sort();
+    order.into_iter().map(|(_, _, index)| index).collect()
+}
+
 pub(super) struct Carrier {
     /// For people: transport and address, e.g. "wss 0.0.0.0:8443".
     pub label: String,
@@ -259,6 +300,13 @@ struct View {
 pub(super) struct Failover {
     carriers: Vec<Carrier>,
     active: AtomicUsize,
+    /// Which carriers are healthy now (updated every second), for `spread`.
+    healthy: Vec<AtomicBool>,
+    /// Breaks ties between carriers with as many connections, so they take turns.
+    turn: AtomicUsize,
+    /// Each carrier's capacity estimate for `spread`: the most data it delivered in one second,
+    /// slowly forgotten (bytes per second).
+    capacity: Vec<AtomicU64>,
     options: config::Failover,
     view: Mutex<View>,
 }
@@ -274,6 +322,9 @@ impl Failover {
         Self {
             carriers,
             active: AtomicUsize::new(0),
+            healthy: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            turn: AtomicUsize::new(0),
+            capacity: (0..count).map(|_| AtomicU64::new(0)).collect(),
             options,
             view: Mutex::new(View {
                 judges: (0..count).map(|_| Judge::new(now)).collect(),
@@ -289,9 +340,15 @@ impl Failover {
         self.active.load(Ordering::Acquire)
     }
 
-    /// A session for a new user: the active carrier's, else the next carrier in order that has
-    /// one. Never none while any carrier has a session that answers.
+    /// A session for a new user: with `spread`, from the healthy carrier with the fewest
+    /// connections open; otherwise (or when none is healthy) the active carrier's, else the next
+    /// carrier in order that has one. Never none while any carrier has a session that answers.
     pub fn pick(&self) -> Option<Arc<Session>> {
+        if self.options.spread
+            && let Some(session) = self.pick_spread()
+        {
+            return Some(session);
+        }
         let active = self.active();
         self.carriers[active]
             .pool
@@ -299,7 +356,33 @@ impl Failover {
             .or_else(|| self.carriers.iter().enumerate().filter(|(index, _)| *index != active).find_map(|(_, carrier)| carrier.pool.pick()))
     }
 
+    fn pick_spread(&self) -> Option<Arc<Session>> {
+        let healthy: Vec<usize> = (0..self.carriers.len()).filter(|index| self.healthy[*index].load(Ordering::Acquire)).collect();
+        if healthy.is_empty() {
+            return None;
+        }
+        let loads: Vec<Load> = healthy
+            .iter()
+            .map(|index| Load { index: *index, open: self.carriers[*index].pool.open_streams(), capacity: self.capacity[*index].load(Ordering::Relaxed) })
+            .collect();
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        // The least loaded for its capacity first; among equals, by turn. A carrier whose sessions
+        // are all full or suspect gives none, and the next one is tried.
+        for index in spread_order(&loads, turn) {
+            if let Some(session) = self.carriers[index].pool.pick() {
+                return Some(session);
+            }
+        }
+        None
+    }
+
     pub fn crowded(&self) -> bool {
+        if self.options.spread {
+            let healthy: Vec<&Carrier> = self.carriers.iter().zip(&self.healthy).filter(|(_, ok)| ok.load(Ordering::Acquire)).map(|(c, _)| c).collect();
+            if !healthy.is_empty() {
+                return healthy.iter().all(|carrier| carrier.pool.crowded());
+            }
+        }
         self.carriers[self.active()].pool.crowded()
     }
 
@@ -346,8 +429,10 @@ impl Failover {
     fn tick(&self, fresh_ms: u64) {
         let now = seconds();
         let mut view = self.view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut delivered = vec![0u64; self.carriers.len()];
         for (index, carrier) in self.carriers.iter().enumerate() {
             let sample = Self::sample(carrier, &mut view.seen[index], fresh_ms);
+            delivered[index] = sample.bytes_in;
             let judge = &mut view.judges[index];
             if let Some(state) = judge.observe(sample, now, self.options.down_after_sec) {
                 match state {
@@ -358,6 +443,12 @@ impl Failover {
             }
         }
         let states: Vec<(State, u64)> = view.judges.iter().map(|judge| (judge.state(), judge.healthy_for(now))).collect();
+        for (flag, (state, _)) in self.healthy.iter().zip(&states) {
+            flag.store(*state == State::Healthy, Ordering::Release);
+        }
+        for (estimate, delivered) in self.capacity.iter().zip(&delivered) {
+            estimate.store(next_capacity(estimate.load(Ordering::Relaxed), *delivered), Ordering::Relaxed);
+        }
         let active = self.active();
         if let Some((to, reason)) = choose(active, &states, self.options.return_after_sec, now.saturating_sub(view.changed_at)) {
             self.active.store(to, Ordering::Release);
@@ -401,6 +492,8 @@ impl Failover {
                     "for_sec": now.saturating_sub(judge.since),
                     "sessions": sessions,
                     "active": index == active,
+                    "streams": carrier.pool.open_streams(),
+                    "capacity_mbps": self.capacity[index].load(Ordering::Relaxed) * 8 / 1_000_000,
                 })
             })
             .collect();
@@ -411,6 +504,7 @@ impl Failover {
             "since_sec": now.saturating_sub(view.changed_at),
             "last_reason": view.last_reason.map(Reason::word),
             "return_after_sec": self.options.return_after_sec,
+            "spread": self.options.spread,
             "carriers": carriers,
         })
     }
@@ -430,6 +524,59 @@ impl Failover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(index: usize, open: usize, capacity: u64) -> Load {
+        Load { index, open, capacity }
+    }
+
+    /// Hands out `users` new connections one by one as `pick` would, and counts each carrier's.
+    fn hand_out(capacities: &[u64], users: usize) -> Vec<usize> {
+        let mut open = vec![0; capacities.len()];
+        for turn in 0..users {
+            let loads: Vec<Load> = capacities.iter().enumerate().map(|(index, capacity)| load(index, open[index], *capacity)).collect();
+            open[spread_order(&loads, turn)[0]] += 1;
+        }
+        open
+    }
+
+    #[test]
+    fn spreading_follows_each_carriers_speed() {
+        // Nothing measured yet: an even share, carriers taking turns.
+        assert_eq!(hand_out(&[0, 0], 8), [4, 4]);
+        let firsts: Vec<usize> = (0..6).map(|turn| spread_order(&[load(0, 4, 0), load(1, 4, 0), load(2, 4, 0)], turn)[0]).collect();
+        assert_eq!(firsts, [0, 1, 2, 0, 1, 2]);
+        // Measured on the test link: TCP about four times KCP. TCP takes about four fifths.
+        assert_eq!(hand_out(&[66_000_000, 15_000_000], 10), [8, 2]);
+        // Equal speeds share equally; a carrier far slower still gets a quarter of a fast one's
+        // weight, so it is never starved and can show it got faster.
+        assert_eq!(hand_out(&[50_000_000, 50_000_000], 10), [5, 5]);
+        assert_eq!(hand_out(&[100_000_000, 1_000_000], 10), [8, 2]);
+        // An unmeasured carrier next to a measured one counts as a quarter of it.
+        assert_eq!(hand_out(&[40_000_000, 0], 10), [8, 2]);
+        // Only the carriers passed in (the healthy ones) are ever chosen.
+        assert!(spread_order(&[load(1, 0, 5), load(3, 0, 5)], 7).iter().all(|index| *index == 1 || *index == 3));
+        assert!(spread_order(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn a_carriers_capacity_rises_at_once_and_fades_slowly() {
+        assert_eq!(next_capacity(0, 5_000_000), 5_000_000);
+        assert_eq!(next_capacity(5_000_000, 9_000_000), 9_000_000, "a new best counts at once");
+        let mut estimate = 10_000_000;
+        for _ in 0..139 {
+            estimate = next_capacity(estimate, 0);
+        }
+        assert!((4_900_000..=5_100_000).contains(&estimate), "half in about two minutes: {estimate}");
+    }
+
+    #[test]
+    fn spread_is_off_unless_asked_and_is_not_written_when_off() {
+        let off = config::Failover { enabled: true, ..Default::default() };
+        assert!(!off.spread);
+        assert!(!serde_json::to_string(&off).unwrap().contains("spread"), "older versions refuse unknown fields");
+        let on: config::Failover = serde_json::from_str(r#"{"enabled":true,"spread":true}"#).unwrap();
+        assert!(on.spread);
+    }
 
     fn healthy() -> Sample {
         Sample { live: 2, heartbeats: 1, answers: 1, rtt_us: Some(50_000), opens: 1, bytes_in: 1000 }

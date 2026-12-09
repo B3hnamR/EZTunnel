@@ -29,8 +29,12 @@
     parallax_mode: "stream", speed: "default", tls_profile: "classic", tls_fragment: false, tcp_congestion: "", fec_pacer: false, pool: "4",
     game: false, game_port: "", game_copies: "3", iran_address: "", ipv6_transport: "tcp",
     fromCheck: false,
+    // The tunnel these answers were copied from, when copying one.
+    copiedFrom: "",
     // "one": one transport; "failover": several carriers in order behind the same user ports.
     mode: "one",
+    // Failover: every healthy transport carries users at once, instead of one at a time.
+    spread: false,
     // The usual choice: plain TCP first, then two that look like web traffic.
     carriers: [
       { transport: "tcp", port: "", touched: false },
@@ -42,8 +46,9 @@
 
   /** Servers an end can go on: this one and the joined servers that are online. */
   const places = $derived([
-    { id: LOCAL, name: t("thisServerIs", localName(live.snapshot?.host?.hostname)), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
-    ...fleet.list.map((s) => ({ id: s.id, name: s.name, address: s.snapshot?.host?.address ?? "", address6: s.snapshot?.host?.address6 ?? "", online: s.online })),
+    // This server: the address chosen in Settings for other servers to reach it, when there is one.
+    { id: LOCAL, name: t("thisServerIs", localName(live.snapshot?.host?.hostname)), address: fleet.localAddress ?? live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", addresses: fleet.localAddresses.length ? fleet.localAddresses : live.snapshot?.host?.addresses ?? [], online: true },
+    ...fleet.list.map((s) => ({ id: s.id, name: s.name, address: s.snapshot?.host?.address ?? "", address6: s.snapshot?.host?.address6 ?? "", addresses: s.snapshot?.host?.addresses ?? [], online: s.online })),
   ]);
   const placeOf = (id) => places.find((p) => p.id === id);
 
@@ -205,6 +210,8 @@
   // IPv4 or IPv6: which address of the listening server the other end connects to.
   // IPv6 entry: the listening server's IPv6 address (it must have one).
   const noIpv6 = $derived(isIpv6 && Boolean(target) && !target.address6);
+  /** The listening server's addresses of the family in use: several mean one has to be chosen. */
+  const targetAddresses = $derived((target?.addresses ?? []).filter((a) => a.includes(":") === isIpv6));
   $effect(() => {
     if (!f.addressTouched) f.address = (isIpv6 ? target?.address6 : target?.address) || "";
   });
@@ -245,7 +252,7 @@
       ports: plain(f.ports), protocol: f.protocol, reach: f.reach, socks_bind: f.socks.trim(),
     };
     const body = isFailover
-      ? { ...shared, carriers: f.carriers.map((c) => ({ transport: c.transport, tunnel_port: +plain(c.port) })), tunnel_port: +plain(f.carriers[0].port) }
+      ? { ...shared, carriers: f.carriers.map((c) => ({ transport: c.transport, tunnel_port: +plain(c.port) })), tunnel_port: +plain(f.carriers[0].port), spread: f.spread }
       : {
           ...shared, transport: f.transport, tunnel_port: +plain(f.port),
           ipv6_transport: isIpv6 ? f.ipv6_transport : undefined,
@@ -298,7 +305,7 @@
 <dialog bind:this={dialog} class="edit-panel" aria-labelledby="new-title" onclose={() => onclose?.()} oncancel={(e) => { e.preventDefault(); if (!(step === "working")) shut(); }}>
   <div class="dlg-h">
     <span class="dlg-ico"><Icon name="plus" /></span>
-    <h2 id="new-title">{t("newTunnel")}</h2>
+    <h2 id="new-title">{f.copiedFrom ? t("copyOf", f.copiedFrom) : t("newTunnel")}</h2>
     <button class="btn icon ghost" onclick={shut} disabled={step === "working"} aria-label={t("close")}><Icon name="x" /></button>
   </div>
   <div class="dlg-b edit-b">
@@ -322,6 +329,7 @@
         <div class="note warn" role="note"><Icon name="warn" /><span>{t("linkHelp", made.tunnel_port)}</span></div>
       {/if}
     {:else}
+      {#if f.copiedFrom}<div class="note info mb16" role="note"><Icon name="copy" /><span>{t("copyNote", f.copiedFrom)}</span></div>{/if}
       <fieldset disabled={step === "working"}>
         <section class="ed-sec">
           <header><span class="step-n">1</span><h3><label for="nt-name">{t("tunnelName")}</label></h3></header>
@@ -386,6 +394,24 @@
               <button type="button" class="btn mt8" onclick={addCarrier}><Icon name="plus" />{t("foAdd")}</button>
             {/if}
             {#if show("port")}<p class="small m0 bad-t">{show("port")}</p>{/if}
+            <label class="chk mt12"><input type="checkbox" bind:checked={f.spread} /><span>{t("foSpread")}</span></label>
+            <div class="note info spread-note" role="note">
+              <Icon name="route" />
+              <div class="grow">
+                <p class="m0">{t("foSpreadWhat")}</p>
+                <p class="m0 mt8"><b>{t("foSpreadOnTitle")}</b></p>
+                <ul class="m0">
+                  <li>{t("foSpreadOn1")}</li>
+                  <li>{t("foSpreadOn2")}</li>
+                </ul>
+                <p class="m0 mt8"><b>{t("foSpreadOffTitle")}</b></p>
+                <ul class="m0">
+                  <li>{t("foSpreadOff1")}</li>
+                  <li>{t("foSpreadOff2")}</li>
+                </ul>
+                <p class="m0 mt8 muted">{t("foSpreadNote")}</p>
+              </div>
+            </div>
             <p class="muted small m0 ehelp mt8">{t("foHow")}</p>
             <p class="small m0 ehelp warn-t">{t("foFirewall")}</p>
           {:else}
@@ -426,9 +452,17 @@
               <input id="nt-addr" class="input ltr" bind:value={f.address} oninput={() => (f.addressTouched = true)} autocomplete="off" spellcheck="false" aria-invalid={Boolean(show("address"))} />
             </div>
           </div>
+          {#if targetAddresses.length > 1}
+            <div class="addr-pick mt8" role="group" aria-label={t("ntAddrPick")}>
+              <span class="small muted">{t("ntAddrSeveral", target?.name ?? "")}</span>
+              {#each targetAddresses as a}
+                <button type="button" class="tchip ltr" aria-pressed={f.address === a} onclick={() => { f.address = a; f.addressTouched = true; }}>{a}</button>
+              {/each}
+            </div>
+          {/if}
           <p class="small m0 ehelp {show('address') ? 'bad-t' : 'muted'}">{show("address") || t(f.direction === "reverse" ? "reverseHelp" : "directHelp")}</p>
           {#if hasOpts && !isFailover}
-            <details class="nt-opts mt12" open={f.fromCheck}>
+            <details class="nt-opts mt12" open={f.fromCheck || Boolean(f.copiedFrom)}>
               <summary><span class="flabel m0">{t("ntOpts")}</span></summary>
               <p class="muted small m0 ehelp">{f.fromCheck ? t("ntFromCheck") : t("ntOptsHelp")}</p>
               <div class="ed-grid mt8">

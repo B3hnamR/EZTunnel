@@ -88,6 +88,7 @@ export const restoreBackup = (server, body) => call("POST", `/api/servers/${enco
 export const getAlerts = () => call("GET", "/api/alerts");
 export const getSettings = () => call("GET", "/api/settings");
 export const saveSettings = (body) => call("POST", "/api/settings", body);
+export const setAddress = (address) => call("POST", "/api/settings/address", { address });
 export const setPassword = (current, next) => call("POST", "/api/password", { current, new: next }, 30_000);
 export const getSessions = () => call("GET", "/api/sessions");
 export const revokeSession = (id) => call("POST", "/api/sessions/revoke", { id });

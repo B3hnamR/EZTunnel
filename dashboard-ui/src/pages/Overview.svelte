@@ -97,7 +97,7 @@
 
 {#if snap}
   <Strip host={snap.host} />
-  {#if allTunnels.length === 0 && fleet.list.length === 0}
+  {#if allTunnels.length === 0}
     <Empty />
   {:else}
     <div class="ov-grid">

@@ -242,7 +242,9 @@ impl SecureWriter {
     }
 
     async fn write_plaintext(&mut self, mut plaintext: Vec<u8>) -> Result<()> {
-        let mut encrypted = vec![0; plaintext.len() + 16];
+        // The record is encrypted behind room for its length, so both leave in one write: with
+        // two writes the length went out as a packet of its own on carriers that do not batch.
+        let mut framed = vec![0; RECORD_HEADER + plaintext.len() + 16];
         let size = {
             let mut state = self
                 .state
@@ -252,10 +254,10 @@ impl SecureWriter {
                 rotation.encode(state.sending_nonce(), &mut plaintext);
             }
             state
-                .write_message(&plaintext, &mut encrypted)
+                .write_message(&plaintext, &mut framed[RECORD_HEADER..])
                 .context("record encryption failed")?
         };
-        let result = write_record(&mut self.stream, &encrypted[..size]).await;
+        let result = write_framed(&mut self.stream, &mut framed, size).await;
         self.last_send = Instant::now();
         self.epoch_records = self.epoch_records.saturating_add(1);
         result
@@ -638,13 +640,22 @@ async fn read_record(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The two length bytes in front of every record.
+const RECORD_HEADER: usize = 2;
+
+/// Sends a record as one write: its length, then its bytes.
 async fn write_record(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
-    ensure!(
-        !data.is_empty() && data.len() <= MAX_RECORD,
-        "invalid record length"
-    );
-    writer.write_u16(data.len() as u16).await?;
-    writer.write_all(data).await?;
+    let mut framed = vec![0; RECORD_HEADER + data.len()];
+    framed[RECORD_HEADER..].copy_from_slice(data);
+    write_framed(writer, &mut framed, data.len()).await
+}
+
+/// `framed` holds a record of `size` bytes after `RECORD_HEADER` free bytes; fills in the length
+/// and sends both together.
+async fn write_framed(writer: &mut (impl AsyncWrite + Unpin), framed: &mut [u8], size: usize) -> Result<()> {
+    ensure!(size > 0 && size <= MAX_RECORD && framed.len() >= RECORD_HEADER + size, "invalid record length");
+    framed[..RECORD_HEADER].copy_from_slice(&(size as u16).to_be_bytes());
+    writer.write_all(&framed[..RECORD_HEADER + size]).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -653,6 +664,39 @@ async fn write_record(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Re
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Counts the writes it is given.
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(data);
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_leaves_in_one_write_with_the_same_bytes_as_before() {
+        let mut writer = CountingWriter { bytes: Vec::new(), writes: 0 };
+        write_record(&mut writer, &[7; 300]).await.unwrap();
+        assert_eq!(writer.writes, 1, "length and record together");
+        // The wire format is unchanged: a big-endian length, then the record.
+        assert_eq!(&writer.bytes[..2], &300u16.to_be_bytes());
+        assert_eq!(&writer.bytes[2..], &[7; 300]);
+        assert_eq!(read_record(&mut writer.bytes.as_slice()).await.unwrap(), vec![7; 300]);
+        assert!(write_record(&mut writer, &[]).await.is_err());
+        assert!(write_record(&mut writer, &vec![0; MAX_RECORD + 1]).await.is_err());
+    }
 
     fn keys() -> Result<snow::Keypair> {
         Ok(Builder::new(NOISE_PATTERN.parse()?).generate_keypair()?)

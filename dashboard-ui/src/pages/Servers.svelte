@@ -113,6 +113,9 @@
   <div>
     <h2 id="easy-h">{t("easyT")}</h2>
     <p class="muted">{t("easyText")}</p>
+    {#if !fleet.localAddressChosen && fleet.localAddresses.filter((a) => !a.includes(":")).length > 1}
+      <div class="note warn mb12" role="note"><span>{t("addrSeveralNote", fleet.localAddress ?? "")} <a href="#/settings">{t("addrToSettings")}</a></span></div>
+    {/if}
     <ol class="steps">
       <li>{t("easyStep1")}</li>
       <li>{t("easyStep2")}</li>
@@ -192,11 +195,14 @@
           <span class="pill off">{t("offline")}</span>
         {/if}
       </div>
+      {#if server.online && server.hello?.route && server.hello.route !== "tls"}
+        <div class="note warn" role="note"><Icon name="route" /><span>{t("routeVia", t("routeName")[server.hello.route] ?? server.hello.route)}{#each server.hello.route_failed ?? [] as failed}<br /><span class="ltr small">{failed.why}</span>{/each}</span></div>
+      {/if}
       {#if server.online && server.snapshot}
         {@render load(server.snapshot.host, "s" + i)}
         <div class="muted small">{t("srvTunnels", s.up, s.total)}{#if s.issues}{" · "}{t("attn", s.issues)}{/if}</div>
       {:else}
-        <div class="note warn" role="note"><Icon name="warn" /><span>{server.last_seen ? t("lastSeen", clock(server.last_seen * 1000)) : t("neverSeen")}</span></div>
+        <div class="note warn" role="note"><Icon name="warn" /><span>{server.last_seen ? t("lastSeen", clock(server.last_seen * 1000)) : t("neverSeen")} {t("offlineWhy")}</span></div>
       {/if}
       <div class="actions">
         <a class="btn" href="#/tunnels?s={encodeURIComponent(server.id)}"><Icon name="tunnels" />{t("tunnels")}</a>

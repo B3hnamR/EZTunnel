@@ -356,7 +356,16 @@ pub struct History {
     current: Mutex<(u64, BTreeMap<String, Sum>)>,
     pruned_day: Mutex<u64>,
     last_at: Mutex<Option<u64>>,
+    /// The server's own figures of the last few minutes, one entry per snapshot, for the
+    /// monitor's live view (kept in memory only).
+    recent: Mutex<std::collections::VecDeque<Value>>,
 }
+
+/// Snapshots kept for the live view: five minutes at one every two seconds.
+const RECENT: usize = 150;
+/// The host figures the live view draws.
+const RECENT_FIELDS: [&str; 9] =
+    ["cpu_pct", "mem_pct", "iowait_pct", "disk_read_bps", "disk_write_bps", "rx_bps", "tx_bps", "swap_total", "swap_used"];
 
 impl History {
     pub fn new(store: Box<dyn Store>) -> Self {
@@ -365,11 +374,38 @@ impl History {
             current: Mutex::new((0, BTreeMap::new())),
             pruned_day: Mutex::new(0),
             last_at: Mutex::new(None),
+            recent: Mutex::default(),
         }
+    }
+
+    /// Keeps one snapshot's host figures for the live view.
+    fn remember(&self, at_ms: u64, host: &Value) {
+        let mut point = serde_json::Map::new();
+        point.insert("at".into(), json!(at_ms));
+        for field in RECENT_FIELDS {
+            if let Some(value) = host.get(field).filter(|v| v.is_number()) {
+                point.insert(field.into(), value.clone());
+            }
+        }
+        let mut recent = self.recent.lock().unwrap();
+        // A snapshot seen twice (or out of order) is not drawn twice.
+        if recent.back().and_then(|p| p["at"].as_u64()).is_some_and(|last| at_ms <= last) {
+            return;
+        }
+        recent.push_back(Value::Object(point));
+        while recent.len() > RECENT {
+            recent.pop_front();
+        }
+    }
+
+    /// The live view: the figures of the last few minutes, oldest first.
+    fn recent(&self) -> Value {
+        json!({"range": "live", "points": self.recent.lock().unwrap().iter().cloned().collect::<Vec<_>>()})
     }
 
     /// Adds one snapshot; writes the previous minute's rows when the minute changed.
     pub fn record(&self, snapshot: &Snapshot) {
+        self.remember(snapshot.at, &serde_json::to_value(&snapshot.host).unwrap_or_default());
         let host = &snapshot.host;
         self.record_sample(Sample {
             at: snapshot.at,
@@ -395,6 +431,7 @@ impl History {
     pub fn record_value(&self, snapshot: &serde_json::Value, at_ms: u64) {
         let f = |v: &serde_json::Value| v.as_f64();
         let host = &snapshot["host"];
+        self.remember(at_ms, host);
         self.record_sample(Sample {
             at: at_ms,
             host: [f(&host["rx_bps"]), f(&host["tx_bps"]), f(&host["cpu_pct"]), f(&host["mem_pct"]), f(&host["disk_pct"])],
@@ -494,6 +531,9 @@ impl History {
     /// "host", or "tunnels" (each tunnel apart). `tz_minutes` aligns daily buckets to the
     /// viewer's midnight.
     pub fn query(&self, range: &str, which: &str, now_ms: u64, tz_minutes: i64) -> Option<Value> {
+        if range == "live" {
+            return (which == "host").then(|| self.recent());
+        }
         let (span, bucket): (u64, u64) = match range {
             "24h" => (24 * 60, 5),
             "7d" => (7 * 24 * 60, 60),
@@ -563,7 +603,38 @@ impl History {
             "first_at": self.store.first_minute().map(|m| m * 60_000),
         });
         match which {
-            "host" => out["points"] = json!(points(&self.store.rows("host", from, to), false)),
+            "host" => {
+                let rows = self.store.rows("host", from, to);
+                let mut list = points(&rows, false);
+                // The machine's own load: average CPU, memory and disk use of each bucket, and
+                // the busiest minute's CPU.
+                let mut sums = vec![[(0.0f64, 0u32); 3]; list.len()];
+                let mut cpu_max = vec![f32::NAN; list.len()];
+                for (minute, row) in &rows {
+                    let index = ((minute - from) / bucket) as usize;
+                    let Some(sum) = sums.get_mut(index) else { continue };
+                    // A row whose CPU was unknown keeps another figure in that place: only a
+                    // percentage counts.
+                    let percent = |v: f32| v.is_finite() && (0.0..=100.0).contains(&v);
+                    for (slot, value) in sum.iter_mut().zip([row.cpu, row.mem, row.disk]) {
+                        if percent(value) {
+                            slot.0 += value as f64;
+                            slot.1 += 1;
+                        }
+                    }
+                    if percent(row.cpu) {
+                        cpu_max[index] = if cpu_max[index].is_finite() { cpu_max[index].max(row.cpu) } else { row.cpu };
+                    }
+                }
+                let average = |(total, count): (f64, u32)| (count > 0).then(|| (total / count as f64 * 10.0).round() / 10.0);
+                for ((point, sum), max) in list.iter_mut().zip(&sums).zip(&cpu_max) {
+                    point["cpu"] = json!(average(sum[0]));
+                    point["mem"] = json!(average(sum[1]));
+                    point["disk"] = json!(average(sum[2]));
+                    point["cpu_max"] = json!(max.is_finite().then(|| (*max as f64 * 10.0).round() / 10.0));
+                }
+                out["points"] = json!(list);
+            }
             "all" => {
                 let mut merged: BTreeMap<u64, Row> = BTreeMap::new();
                 for series in &tunnels {
@@ -704,6 +775,57 @@ mod tests {
         history.record(&snapshot(back + 60_000, 0.0, "running"));
         let interval = INTERVAL.as_secs();
         assert_eq!(history.store.rows("t:game", back / 60_000, back / 60_000 + 1)[0].1.down, 1000 * interval);
+    }
+
+    #[test]
+    fn the_live_view_keeps_the_last_minutes_of_host_figures() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(Box::new(FileStore::open(dir.path()).unwrap()));
+        let start = 30_000_000 * 60_000;
+        for i in 0..(RECENT as u64 + 10) {
+            let mut snap = snapshot(start + i * 2000, 0.0, "running");
+            snap.host.cpu_pct = Some(i as f64);
+            history.record(&snap);
+        }
+        // From another server: the figures it sent, at this server's clock; a repeat is not kept.
+        history.record_value(&json!({"host": {"cpu_pct": 99.0, "swap_used": 5, "hostname": "x"}}), start + 900_000);
+        history.record_value(&json!({"host": {"cpu_pct": 1.0}}), start + 900_000);
+        let live = history.query("live", "host", 0, 0).unwrap();
+        let points = live["points"].as_array().unwrap();
+        assert_eq!(points.len(), RECENT, "the oldest go");
+        assert_eq!(points[0]["cpu_pct"], 11.0);
+        let last = points.last().unwrap();
+        assert_eq!((last["cpu_pct"].as_f64(), last["swap_used"].as_u64()), (Some(99.0), Some(5)));
+        assert!(last.get("hostname").is_none(), "only the figures the view draws");
+        assert_eq!(points[points.len() - 2]["rx_bps"], 1000.0);
+        assert!(history.query("live", "all", 0, 0).is_none(), "tunnels have no live view here");
+    }
+
+    #[test]
+    fn the_host_history_gives_cpu_memory_and_disk_per_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(Box::new(FileStore::open(dir.path()).unwrap()));
+        let minute = 30_000_000u64; // a multiple of the 5-minute bucket
+        let at = |m: u64, s: u64| (minute + m) * 60_000 + s * 1000;
+        for (m, cpu) in [(0, 10.0), (1, 30.0)] {
+            for s in [0, 20, 40] {
+                let mut snap = snapshot(at(m, s), 0.0, "running");
+                snap.host.cpu_pct = Some(cpu);
+                snap.host.mem_pct = Some(40.0);
+                snap.host.disk_pct = Some(60.0);
+                history.record(&snap);
+            }
+        }
+        history.record(&snapshot(at(2, 0), 0.0, "running"));
+        let out = history.query("24h", "host", at(2, 30), 0).unwrap();
+        let points = out["points"].as_array().unwrap();
+        let filled: Vec<&Value> = points.iter().filter(|p| !p["cpu"].is_null()).collect();
+        assert_eq!(filled.len(), 1, "both minutes are in one 5-minute bucket");
+        assert_eq!(filled[0]["cpu"], 20.0);
+        assert_eq!(filled[0]["cpu_max"], 30.0);
+        assert_eq!(filled[0]["mem"], 40.0);
+        assert_eq!(filled[0]["disk"], 60.0);
+        assert!(points.iter().filter(|p| p["down"].is_null()).all(|p| p["cpu"].is_null()), "no data, no figures");
     }
 
     fn row(down: u64) -> Row {

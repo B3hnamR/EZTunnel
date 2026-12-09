@@ -202,7 +202,7 @@ pub fn all() -> Vec<Setting> {
             0,
             1_048_576,
             "MiB",
-            "Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB. When it is used up, new connections keep a small window (a lower speed on long links) instead of the server running out of memory.",
+            "Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB (an eighth, between 32 and 128 MiB, on a server with 1 GiB or less). When it is used up, new connections keep a small window (a lower speed on long links) instead of the server running out of memory.",
         ),
         s(
             "worker_threads",

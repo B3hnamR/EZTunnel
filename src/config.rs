@@ -260,7 +260,8 @@ pub struct KcpOptions {
     pub max_sessions: usize,
     /// Server: most KCP sessions from one source address (0 = no limit).
     pub max_sessions_per_ip: usize,
-    /// Send without waiting to collect a full packet, and retransmit sooner.
+    /// Send without waiting to collect a full packet, and retransmit sooner (off by default:
+    /// the sooner timer resends packets that were not lost).
     pub nodelay: bool,
     /// How often KCP sends and resends, in milliseconds.
     pub interval_ms: u32,
@@ -286,7 +287,10 @@ impl Default for KcpOptions {
             session_expire_sec: 60,
             max_sessions: 1024,
             max_sessions_per_ip: 64,
-            nodelay: true,
+            // The nodelay timer resends a packet one round trip plus 10 ms after it was sent,
+            // usually before its acknowledgement can arrive. Measured over an 88 ms link, 100 MB:
+            // 36% extra upload traffic in 12.7 s with it, 13% in 8.9 s without.
+            nodelay: false,
             interval_ms: 10,
             resend: 2,
             congestion_control: false,
@@ -842,11 +846,16 @@ pub struct Failover {
     pub return_after_sec: u64,
     /// A carrier with no session that answers for this long is down.
     pub down_after_sec: u64,
+    /// Use every healthy carrier at once: each new user connection goes to the healthy carrier
+    /// with the fewest connections open, instead of all of them to the first healthy one. One
+    /// connection still rides one carrier. Only the server decides; the client needs no setting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spread: bool,
 }
 
 impl Default for Failover {
     fn default() -> Self {
-        Self { enabled: false, return_after_sec: 300, down_after_sec: 10 }
+        Self { enabled: false, return_after_sec: 300, down_after_sec: 10, spread: false }
     }
 }
 
@@ -938,7 +947,7 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub stream_early_data: bool,
     /// Memory (MiB) the flow-control windows of all user connections may use beyond the first
-    /// 256 KiB each. 0 = automatic: a quarter of the machine's memory, 64 MiB to 1 GiB. Once it
+    /// 256 KiB each. 0 = automatic: a quarter of the machine's memory, 64 MiB to 1 GiB (an eighth on 1 GiB or less). Once it
     /// is used up, new connections keep a small window (a lower speed on long links) instead of
     /// the server running out of memory.
     #[serde(default)]
@@ -2623,7 +2632,7 @@ mod tests {
             // 2 MB/s on a 90 ms link.
             (1350, 1024, 1024, 60)
         );
-        assert!(kcp.nodelay && !kcp.congestion_control);
+        assert!(!kcp.nodelay && !kcp.congestion_control);
         assert_eq!((kcp.interval_ms, kcp.resend), (10, 2));
         assert_eq!(XhttpOptions::default().socket_buf_bytes, None);
         let xhttp = XhttpOptions::default();

@@ -21,5 +21,22 @@ export default defineConfig({
     },
   },
   // Same Host as the page, so the dashboard's same-origin check passes through the proxy.
-  server: { proxy: { "/api": { target: process.env.EZ_DEMO ?? "http://127.0.0.1:47832", changeOrigin: false } } },
+  // A real test dashboard (EZ_DEMO=https://…) has a self-signed certificate, and accepts changes
+  // only from its own https:// origin: the page here is http://, so the origin is given its scheme.
+  server: {
+    proxy: {
+      "/api": {
+        target: process.env.EZ_DEMO ?? "http://127.0.0.1:47832",
+        changeOrigin: false,
+        secure: false,
+        configure: (proxy) => {
+          if (!(process.env.EZ_DEMO ?? "").startsWith("https://")) return;
+          proxy.on("proxyReq", (request) => {
+            const origin = request.getHeader("origin");
+            if (typeof origin === "string") request.setHeader("origin", origin.replace(/^http:/, "https:"));
+          });
+        },
+      },
+    },
+  },
 });

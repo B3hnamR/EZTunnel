@@ -420,6 +420,7 @@ enum Action {
     Stop,
     Restart,
     Ports,
+    TunnelPort,
     Proxy,
     RawFirewall,
     Wire,
@@ -517,6 +518,9 @@ fn tunnel(store: &Store, name: &str) -> Result<()> {
         if is_server && has_maps {
             add(Action::Ports, "Change forwarded ports");
         }
+        if tunnel_ports(&config).iter().any(|c| c.port.is_some() && !c.fixed) {
+            add(Action::TunnelPort, "Change tunnel port   (between the two servers)");
+        }
         if is_server && has_tcp_maps(&config) {
             add(Action::Proxy, &proxy_label(&config));
         }
@@ -586,6 +590,7 @@ fn tunnel(store: &Store, name: &str) -> Result<()> {
                 // gets the current settings (for example its status channel).
                 Action::Restart => service::install(store, name).map(|()| ui::ok("Restarted")),
                 Action::Ports => change_ports(store, name, &config),
+                Action::TunnelPort => change_tunnel_port(store, name, &config),
                 Action::Proxy => change_proxy_protocol(store, name, &config),
                 Action::RawFirewall => toggle_raw_firewall(store, name),
                 Action::Wire => toggle_wire_version(store, name, &config),
@@ -1095,6 +1100,149 @@ fn preserve_unedited_maps(config:&Value,old:&[PortRule],new:&[PortRule],same_pro
         let list=if old.iter().any(|old|old==rule){&original}else{&generated};
         out.extend(list.iter().filter(|map|port(map)==Some(rule.listen)).cloned());
     }out
+}
+
+/// One carrier's port between the two servers (with failover, one per carrier, in order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CarrierPort {
+    pub transport: String,
+    pub port: Option<u16>,
+    /// The side that dials through a CDN connects to the CDN's port, not to the other server's:
+    /// that port is not this tunnel's to change.
+    pub fixed: bool,
+}
+
+fn carrier_list_key(config: &Value) -> &'static str {
+    if config["mode"] == "server" { "listeners" } else { "paths" }
+}
+
+fn port_of(address: &str) -> Option<u16> {
+    address.rsplit_once(':').and_then(|(_, port)| port.parse().ok())
+}
+
+/// The ports between the servers, one per carrier. The terminal manager and the dashboard both
+/// change them through `with_tunnel_ports`.
+pub(crate) fn tunnel_ports(config: &Value) -> Vec<CarrierPort> {
+    config[carrier_list_key(config)]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| CarrierPort {
+            transport: entry["transport"].as_str().unwrap_or("tcp").to_string(),
+            // Raw carriers send to and from `l4_port`; their address port is not what they use.
+            port: if entry["raw"].is_object() {
+                entry["raw"]["l4_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)
+            } else {
+                entry["addr"].as_str().and_then(port_of)
+            },
+            fixed: entry["xhttp"]["host"].is_string(),
+        })
+        .collect()
+}
+
+/// The configuration with new ports between the servers: `ports[i]` for carrier `i`, `None` keeps
+/// it. The address keeps its host; a raw carrier's `l4_port` follows. A port another part of this
+/// tunnel already uses (a forwarded port, SOCKS5, Game mode, another carrier) is refused.
+pub(crate) fn with_tunnel_ports(config: &Value, ports: &[Option<u16>]) -> Result<Value> {
+    let key = carrier_list_key(config);
+    let now = tunnel_ports(config);
+    anyhow::ensure!(ports.len() == now.len(), "this tunnel has {} carrier(s), {} port(s) were given", now.len(), ports.len());
+    let mut edited = config.clone();
+    let mut chosen = Vec::new();
+    for (index, (new, old)) in ports.iter().zip(&now).enumerate() {
+        let port = match new {
+            Some(port) if Some(*port) != old.port => {
+                anyhow::ensure!(*port > 0, "a tunnel port must be 1 to 65535");
+                anyhow::ensure!(!old.fixed, "this end connects through a CDN: its port is the CDN's and stays as it is");
+                let entry = &mut edited[key][index];
+                let address = entry["addr"].as_str().context("a carrier without an address")?;
+                let (host, _) = address.rsplit_once(':').context("a carrier address without a port")?;
+                entry["addr"] = json!(format!("{host}:{port}"));
+                if entry["raw"].is_object() {
+                    entry["raw"]["l4_port"] = json!(port);
+                }
+                *port
+            }
+            _ => match old.port {
+                Some(port) => port,
+                None => continue,
+            },
+        };
+        anyhow::ensure!(!chosen.contains(&port), "two carriers of this tunnel cannot share port {port}");
+        chosen.push(port);
+    }
+    let mut taken: Vec<(u16, &str)> = Vec::new();
+    for map in config["listeners"][0]["maps"].as_array().into_iter().flatten() {
+        if let Some(port) = map["bind"].as_str().and_then(port_of) {
+            taken.push((port, "a forwarded port"));
+        }
+    }
+    if let Some(port) = config["socks5"].as_str().and_then(port_of) {
+        taken.push((port, "the SOCKS5 port"));
+    }
+    for field in ["udp_bind", "control_address"] {
+        if let Some(port) = config["gaming"][field].as_str().and_then(port_of) {
+            taken.push((port, "the Game mode port"));
+        }
+    }
+    for (port, what) in taken {
+        let changed = ports.iter().flatten().any(|p| *p == port);
+        anyhow::ensure!(!changed, "port {port} is already {what} of this tunnel");
+    }
+    super::plan::check(&edited).context("the new port is not valid")?;
+    Ok(edited)
+}
+
+/// Terminal: changes the port between the servers. Both servers must use the same one, so the
+/// other server is changed the same way afterwards.
+fn change_tunnel_port(store: &Store, name: &str, config: &Value) -> Result<()> {
+    let carriers = tunnel_ports(config);
+    ui::heading("Tunnel port", "");
+    ui::note(
+        "This is the port the two servers use to reach each other (not the users' ports).\n\
+         Both servers must use the same port: after saving here, change it on the other server\n\
+         too (Manage tunnels → this tunnel → Change tunnel port). The tunnel is down until both match.",
+    );
+    let several = carriers.len() > 1;
+    let mut ports = Vec::new();
+    for (index, carrier) in carriers.iter().enumerate() {
+        let label = if several {
+            format!("Port of carrier {} ({})", index + 1, carrier.transport)
+        } else {
+            format!("Tunnel port ({})", carrier.transport)
+        };
+        if carrier.fixed {
+            ui::info(&format!("{label}: {} — this end connects through a CDN, its port stays", carrier.port.unwrap_or(0)));
+            ports.push(None);
+            continue;
+        }
+        let current = carrier.port.map(|p| p.to_string());
+        let text = ui::ask(&label, current.as_deref(), |t: &String| {
+            t.trim().parse::<u16>().ok().filter(|p| *p > 0).map(|_| ()).ok_or_else(|| "a port is 1 to 65535".to_string())
+        })?;
+        ports.push(text.trim().parse::<u16>().ok());
+    }
+    if ports.iter().zip(&carriers).all(|(new, old)| new.is_none() || *new == old.port) {
+        ui::info("No changes.");
+        return Ok(());
+    }
+    let edited = with_tunnel_ports(config, &ports)?;
+    let list: Vec<String> = tunnel_ports(&edited).iter().filter_map(|c| c.port).map(|p| p.to_string()).collect();
+    if !ui::confirm(&format!("Save port {} and restart this tunnel?", list.join(", ")), true)? {
+        return Ok(());
+    }
+    save_and_restart(store, name, &edited)?;
+    if store.system {
+        super::wizard::offer_firewall(store, name)?;
+    }
+    ui::boxed(
+        "On the other server",
+        &[
+            format!("Run  {}  → Manage tunnels → this tunnel", ui::accent("sudo eztunnel")),
+            format!("Change tunnel port → {}", ui::bold(&list.join(", "))),
+        ],
+    );
+    Ok(())
 }
 
 fn edit_file(store: &Store, name: &str) -> Result<()> {

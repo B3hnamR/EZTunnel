@@ -340,6 +340,9 @@ label.btn.disabled{opacity:.45;pointer-events:none}
 .note.warn{background:var(--warn-soft);color:var(--warn-t)}
 .note.info{background:var(--accent-soft);color:var(--text)}
 .note.info>.i{color:var(--accent)}
+.spread-note{margin-top:8px}
+.spread-note ul{padding-inline-start:18px;margin-top:4px}
+.spread-note li+li{margin-top:2px}
 /* A note that carries an action: the mark, the text and the button share one centre line */
 .note.act{align-items:center;padding:12px 12px 12px 16px}
 .note.act>.i{margin-top:0}
@@ -418,7 +421,7 @@ select option{background:var(--solid);color:var(--text)}
 .login-foot .foot{grid-template-columns:1fr auto}
 
 /* Dialogs */
-dialog{border:1px solid var(--line-2);border-radius:var(--r-xl);background:color-mix(in srgb,var(--solid) 84%,transparent);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);color:var(--text);padding:0;width:min(520px,calc(100vw - 32px));box-shadow:var(--float)}
+dialog{border:1px solid var(--line-2);border-radius:var(--r-xl);background:color-mix(in srgb,var(--solid) 97%,transparent);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);color:var(--text);padding:0;width:min(520px,calc(100vw - 32px));box-shadow:var(--float)}
 dialog::backdrop{background:var(--scrim);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);animation:fade .24s var(--ease)}
 dialog[open]{animation:pop .34s var(--spring)}
 @keyframes pop{from{opacity:0;transform:translateY(10px) scale(.97)}}
@@ -1204,3 +1207,102 @@ label.btn:has(> input.sr:focus-visible){outline:2px solid var(--accent);outline-
   .fo-row:not(.fo-live) .fo-act{align-self:flex-end}
 }
 .mb12{margin-bottom:12px}
+
+/* Monitor: each figure with its history as bars. Idle samples are short stubs so the row reads as
+   time passing; busy ones take the warning colour, very busy the alarm colour, the newest the
+   signal colour. */
+.mon-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:8px}
+.mon-who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.mon-who>b{font-size:18px;line-height:24px;font-weight:500}
+.mon-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
+.mon-card{display:flex;flex-direction:column;gap:12px;min-width:0}
+.mon-top{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.mon-top h3{margin:0;color:var(--text-2);font-weight:500}
+.mon-big{font-size:30px;line-height:34px;font-weight:500;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.mon-big small{font-size:14px;color:var(--text-2);margin-inline-start:2px;font-weight:400}
+.mon-peak{margin-inline-start:auto}
+.mon-foot{display:flex;flex-wrap:wrap;gap:4px 16px;margin:0;color:var(--text-2)}
+.mon-foot b{font-weight:500;color:var(--text)}
+.mon-sub{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:12px;padding-top:12px;border-top:1px solid var(--line)}
+svg.bars{display:block;width:100%;height:76px;overflow:visible}
+.bars-grid{stroke:var(--line);stroke-width:1;stroke-dasharray:2 4;vector-effect:non-scaling-stroke}
+.bars-axis{stroke:var(--line-2);stroke-width:1;vector-effect:non-scaling-stroke}
+.bars-gap{fill:var(--line-2)}
+.bar{fill:color-mix(in srgb,var(--text-3) 55%,transparent);transition:height .3s var(--ease),y .3s var(--ease)}
+.bar.low{fill:color-mix(in srgb,var(--text-3) 35%,transparent)}
+.bar.busy{fill:var(--warn)}
+.bar.hot{fill:var(--bad)}
+.bar.now{fill:var(--accent)}
+.bar.low.now{fill:color-mix(in srgb,var(--accent) 60%,transparent)}
+.key-dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-inline-end:6px;vertical-align:baseline;background:color-mix(in srgb,var(--text-3) 55%,transparent)}
+.key-dot.wr,.key-dot.tx{background:color-mix(in srgb,var(--text-3) 35%,transparent);box-shadow:inset 0 0 0 1px var(--line-2)}
+.meter{display:flex;gap:3px;height:14px}
+.meter>span{flex:1;border-radius:2px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)}
+.meter>span.on{background:color-mix(in srgb,var(--text-3) 60%,transparent);box-shadow:none}
+.meter>span.edge{background:var(--accent)}
+.meter.busy>span.edge{background:var(--warn)}
+.meter.hot>span.on{background:color-mix(in srgb,var(--bad) 55%,transparent)}
+.meter.hot>span.edge{background:var(--bad)}
+.mon-cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:8px 12px;padding-top:12px;border-top:1px solid var(--line)}
+.mon-core{display:flex;flex-direction:column;gap:4px}
+.mon-core .meter{height:8px;gap:2px}
+.mon-procs{margin-bottom:16px}
+.mon-procs-h{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.mon-procs-h h3{margin:0}
+.mon-table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:8px}
+.mon-table th{text-align:start;font-weight:500;color:var(--text-2);font-size:12px;padding:6px 8px;border-bottom:1px solid var(--line)}
+.mon-table td{padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+.mon-table td.mono{font-family:var(--mono);max-width:240px;overflow:hidden;text-overflow:ellipsis}
+.mon-table .num{text-align:end;font-variant-numeric:tabular-nums}
+svg.cell-bar{display:inline-block;width:56px;height:6px;margin-inline-end:8px;vertical-align:middle}
+.cell-bar .track{fill:var(--raised)}
+.cell-bar .fill.cpu{fill:var(--accent)}
+.cell-bar .fill.cpu.busy{fill:var(--warn)}
+.cell-bar .fill.mem{fill:color-mix(in srgb,var(--text-3) 70%,transparent)}
+.strip-more{display:inline-block;margin-top:8px;color:var(--accent);text-decoration:none}
+.strip-more:hover{text-decoration:underline}
+@media (max-width:900px){.mon-grid{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:560px){.mon-table th:nth-child(2),.mon-table td:nth-child(2){display:none}svg.cell-bar{display:none}}
+@media (prefers-reduced-motion:reduce){.bar{transition:none}}
+
+/* Tunnels: search, filters and choosing several tunnels for one action. */
+.tfind{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.tsearch{position:relative;flex:1 1 280px;min-width:0}
+.tsearch .i{position:absolute;inset-inline-start:12px;top:50%;transform:translateY(-50%);color:var(--text-3);pointer-events:none}
+.tsearch .input{padding-inline-start:36px}
+.tchips{display:flex;flex-wrap:wrap;gap:6px}
+.tchip{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--raised);color:var(--text-2);font:inherit;font-size:13px;cursor:pointer;transition:border-color .16s var(--ease),background-color .16s var(--ease),color .16s var(--ease)}
+.tchip:hover{border-color:var(--line-2);color:var(--text)}
+.tchip .num{font-size:12px;color:var(--text-3)}
+.tchip[aria-pressed="true"]{border-color:color-mix(in srgb,var(--accent) 50%,transparent);background:var(--accent-soft);color:var(--text)}
+.tchip.hot .num{color:var(--bad-t);font-weight:500}
+.tselect{display:flex;flex-wrap:wrap;align-items:center;gap:12px;min-height:40px}
+.tselect.on{padding:8px 12px;border-radius:var(--r-m);background:var(--accent-soft);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 35%,transparent)}
+.tselect.on .chk{background:transparent;border-color:transparent}
+.tsel-act{gap:8px;flex-wrap:wrap}
+input.tpick{width:16px;height:16px;margin:0;flex:none;accent-color:var(--accent);cursor:pointer}
+.tl-pickrow{display:inline-flex;align-items:center;gap:8px;max-width:100%;min-width:0}
+.tl-pickrow a{min-width:0}
+.bulk-panel{width:min(560px,calc(100vw - 32px))}
+.bulk-names{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:0;padding:0;max-height:160px;overflow:auto}
+.bulk-results{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px;max-height:220px;overflow:auto}
+.bulk-results li{display:flex;gap:8px;align-items:flex-start}
+.bulk-results .i{flex:none;margin-top:2px}
+
+/* First run: the two steps to a first tunnel. */
+.first-run{display:flex;flex-direction:column;gap:12px;padding:28px;margin-bottom:16px}
+.first-run h2{font-size:20px;line-height:28px;margin:0}
+.fr-steps{list-style:none;margin:4px 0;padding:0;display:flex;flex-direction:column;gap:8px}
+.fr-steps li{display:flex;align-items:center;gap:16px;padding:16px;border:1px solid var(--line);border-radius:var(--r-l);background:var(--raised)}
+.fr-steps li.done{border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.fr-steps li.off{opacity:.6}
+.fr-steps b{display:block;margin-bottom:2px}
+.fr-n{display:grid;place-items:center;width:32px;height:32px;border-radius:50%;flex:none;font-weight:500;background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+.fr-steps li.done .fr-n{background:var(--ok-soft);color:var(--ok-t);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 35%,transparent)}
+.first-run a:not(.btn){color:var(--accent)}
+@media (max-width:640px){.fr-steps li{flex-wrap:wrap}.fr-steps li .btn{width:100%;justify-content:center}}
+
+/* Choosing an address among a server's several. */
+.addr-pick{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.addr-pick>.small{flex-basis:100%}
+.note a{color:inherit;text-decoration:underline}

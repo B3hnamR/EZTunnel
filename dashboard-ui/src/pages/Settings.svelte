@@ -3,7 +3,8 @@
   // Telegram alerts, automatic backups, the download proxy, the metrics endpoint and the colours.
   import { untrack } from "svelte";
   import Icon from "../lib/Icon.svelte";
-  import { getSettings, saveSettings, setPassword, getSessions, revokeSession, testTelegram } from "../lib/api.js";
+  import { getSettings, saveSettings, setPassword, getSessions, revokeSession, testTelegram, setAddress } from "../lib/api.js";
+  import { refreshFleet } from "../lib/servers.svelte.js";
   import { say, ask } from "../lib/actions.svelte.js";
   import { t, num, duration, ui, setTheme, clock } from "../lib/i18n.svelte.js";
   import { copyText } from "../lib/share.js";
@@ -17,6 +18,24 @@
   let form = $state({ days: "7", proxy: "", tg: { enabled: false, token: "", chats: "", lang: "en", level: "bad", resolved: true } });
   let metricsToken = $state("");
   let saving = $state("");
+  /** The address other servers use to reach this one: "" = found by itself, "other" = typed. */
+  let addr = $state({ choice: "", other: "" });
+  const addrWanted = $derived(addr.choice === "other" ? addr.other.trim() : addr.choice);
+  const addrChanged = $derived(Boolean(info) && (addrWanted || null) !== (info.panel.address_set ?? null) && !(addr.choice === "other" && !addrWanted));
+  async function saveAddress() {
+    saving = "address";
+    try {
+      const { status, data } = await setAddress(addrWanted || null);
+      if (status !== 200) return say(data?.detail ?? t("failedShort"), true);
+      say(t("addrSaved", data.address));
+      await load();
+      refreshFleet();
+    } catch {
+      say(t("slowShort"), true);
+    } finally {
+      saving = "";
+    }
+  }
 
   async function load() {
     if (loading) return;
@@ -34,6 +53,9 @@
         days: String(p.auto_backup_days), proxy: p.proxy ?? "",
         tg: { enabled: p.telegram.enabled, token: "", chats: p.telegram.chats.join(", "), lang: p.telegram.lang, level: p.telegram.level, resolved: p.telegram.resolved },
       };
+      const set = data.panel.address_set;
+      const known = data.panel.addresses ?? [];
+      addr = { choice: set == null ? "" : known.includes(set) ? set : "other", other: set != null && !known.includes(set) ? set : "" };
     } catch {
       loadFailed = !info;
     } finally {
@@ -198,6 +220,21 @@
       </dl>
       <p class="muted small m0 mt12">{t("stPanelNote")}</p>
       <div class="cmdline ltr mt12">eztunnel dashboard certificate --lets-encrypt</div>
+      <div class="st-addr mt16">
+        <span class="flabel" id="st-addr-l">{t("addrH")}</span>
+        <div class="addr-pick" role="radiogroup" aria-labelledby="st-addr-l">
+          <button type="button" class="tchip" role="radio" aria-checked={addr.choice === ""} aria-pressed={addr.choice === ""} onclick={() => (addr.choice = "")}>{t("addrAuto", info.panel.address_auto ?? info.panel.address)}</button>
+          {#each info.panel.addresses ?? [] as a}
+            <button type="button" class="tchip ltr" role="radio" aria-checked={addr.choice === a} aria-pressed={addr.choice === a} onclick={() => (addr.choice = a)}>{a}</button>
+          {/each}
+          <button type="button" class="tchip" role="radio" aria-checked={addr.choice === "other"} aria-pressed={addr.choice === "other"} onclick={() => (addr.choice = "other")}>{t("addrOther")}</button>
+        </div>
+        {#if addr.choice === "other"}
+          <input class="input ltr mt8" bind:value={addr.other} placeholder="203.0.113.10" autocomplete="off" spellcheck="false" aria-labelledby="st-addr-l" />
+        {/if}
+        <p class="muted small m0 mt8">{t("addrHelp")}</p>
+        {#if addrChanged}<button class="btn primary mt8" onclick={saveAddress} disabled={saving === "address"} aria-busy={saving === "address"}>{t("addrSave")}</button>{/if}
+      </div>
     </section>
 
     <section class="panel" aria-labelledby="st-pw">

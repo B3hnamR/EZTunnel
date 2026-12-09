@@ -5,7 +5,7 @@ import { getServers } from "./api.js";
 const POINTS = 150;
 export const LOCAL = "local";
 
-export const fleet = $state({ list: [], loaded: false, error: false, offlineAfter: 20, localName: null });
+export const fleet = $state({ list: [], loaded: false, error: false, offlineAfter: 20, localName: null, localAddress: null, localAddressChosen: false, localAddresses: [] });
 
 /** The name this server is shown under: the one set on the dashboard, else its hostname. */
 export const localName = (hostname) => fleet.localName || hostname || "";
@@ -34,6 +34,9 @@ async function pollOnce(request) {
     fleet.list = data.servers;
     fleet.offlineAfter = data.offline_after ?? 20;
     fleet.localName = data.local_name ?? null;
+    fleet.localAddress = data.local_address ?? null;
+    fleet.localAddressChosen = Boolean(data.local_address_chosen);
+    fleet.localAddresses = data.local_addresses ?? [];
     fleet.loaded = true;
     fleet.error = false;
     for (const server of data.servers) {

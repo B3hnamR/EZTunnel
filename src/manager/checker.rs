@@ -545,20 +545,12 @@ fn multi(prompt: &str, items: &[String], defaults: &[bool]) -> Result<Option<Vec
         rows.push(ui::dim("    all / none"));
         rows.push(ui::bold("    ✔ Done").to_string());
         rows.push(ui::dim("    ← Back"));
-        let picked = dialoguer::Select::with_theme(&ui::theme())
-            .with_prompt(format!(
-                "{prompt}  {}",
-                ui::dim("(Enter turns a row on or off)")
-            ))
-            .items(&rows)
-            .default(cursor)
-            .max_length(
-                (ui::term().size().0 as usize)
-                    .saturating_sub(10)
-                    .clamp(8, 40),
-            )
-            .report(false)
-            .interact_opt()?;
+        let picked = ui::pick(
+            &format!("{prompt}  {}", ui::dim("(a number or Enter turns a row on or off)")),
+            &rows,
+            cursor,
+            (ui::term().size().0 as usize).saturating_sub(10).clamp(8, 40),
+        )?;
         match picked {
             Some(i) if i < items.len() => {
                 chosen[i] = !chosen[i];

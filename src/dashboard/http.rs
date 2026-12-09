@@ -58,8 +58,8 @@ pub struct AppState {
     pub followers: Arc<Semaphore>,
     /// Other servers (agents); `None` in the demo, which shows sample servers.
     pub fleet: Option<Arc<super::fleet::Fleet>>,
-    /// The address and port join codes point agents to.
-    pub public: (String, u16),
+    /// The address and port join codes point agents to (the address can change from Settings).
+    pub public: std::sync::RwLock<(String, u16)>,
     /// Agent links open at once.
     pub agent_slots: Arc<Semaphore>,
     /// The certificate being served (HTTPS only): join commands pin its key.
@@ -74,6 +74,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The address and port other servers use to reach this dashboard.
+    pub fn reach(&self) -> (String, u16) {
+        self.public.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// This server's own addresses (the demo's sample ones in the demo).
+    fn own_addresses(&self) -> Vec<String> {
+        if self.demo {
+            return self.live.latest().map(|s| s.host.addresses.clone()).unwrap_or_default();
+        }
+        super::server_addresses()
+    }
+
     fn cookie_name(&self) -> &'static str {
         if self.secure { "__Host-ezd" } else { "ezd" }
     }
@@ -152,6 +165,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/alerts", get(alerts_list))
         .route("/api/alerts/test", post(alerts_test))
         .route("/api/settings", get(settings_get).post(settings_set))
+        .route("/api/settings/address", post(address_set))
         .route("/api/password", post(password_set))
         .route("/api/sessions", get(sessions_list))
         .route("/api/sessions/revoke", post(sessions_revoke))
@@ -696,7 +710,7 @@ async fn agent_link(State(state): State<Arc<AppState>>, mut request: Request) ->
         let _slot = slot;
         if let Ok(upgraded) = upgrade.await {
             let io = hyper_util::rt::TokioIo::new(upgraded);
-            let _ = fleet.serve(io, |event, detail| events.audit.record(ip, event, &detail)).await;
+            link_ended(ip, fleet.serve(io, |event, detail| events.audit.record(ip, event, &detail)).await);
         }
     });
     let mut response = StatusCode::SWITCHING_PROTOCOLS.into_response();
@@ -710,7 +724,17 @@ fn demo_servers(local: Option<&super::data::Snapshot>) -> Vec<serde_json::Value>
     let now = super::now();
     let mut online = local.map(|s| serde_json::to_value(s).unwrap_or_default()).unwrap_or_default();
     if let Some(snapshot) = online.as_object_mut() {
-        snapshot.insert("host".into(), json!({"hostname": "frankfurt-1", "address": "198.51.100.20", "cores": 8, "cpu_pct": 23.0, "mem_pct": 37.0, "disk_pct": 22.0, "uptime_sec": 3_888_000}));
+        // The sample figures with this server's own name and a few of its own values.
+        let mut host = snapshot.get("host").cloned().unwrap_or_else(|| json!({}));
+        for (key, value) in [("hostname", json!("frankfurt-1")), ("address", json!("198.51.100.20")), ("addresses", json!(["198.51.100.20"])), ("cores", json!(8)),
+                             ("mem_pct", json!(37.0)), ("disk_pct", json!(22.0)), ("uptime_sec", json!(3_888_000))] {
+            host[key] = value;
+        }
+        if let Some(cores) = host.get_mut("core_pct").and_then(|c| c.as_array_mut()) {
+            let more: Vec<_> = cores.iter().rev().cloned().collect();
+            cores.extend(more);
+        }
+        snapshot.insert("host".into(), host);
         if let Some(tunnels) = snapshot.get_mut("tunnels").and_then(|t| t.as_array_mut()) {
             // Two of the samples, plus tunnels made with the demo's new-tunnel form.
             let samples = ["game-fec", "web-wss", "cdn-xhttps", "backup-tcp"];
@@ -744,7 +768,7 @@ async fn servers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         None => demo_servers(state.live.latest().as_deref()),
     };
     let local_name = super::prefs::load(&state.state_dir).server_name;
-    Json(json!({"servers": list, "offline_after": super::fleet::OFFLINE_AFTER, "local_name": local_name})).into_response()
+    Json(json!({"servers": list, "offline_after": super::fleet::OFFLINE_AFTER, "local_name": local_name, "local_address": state.reach().0, "local_address_chosen": super::chosen_address(&state.state_dir).is_some(), "local_addresses": state.own_addresses()})).into_response()
 }
 
 /// A display name typed on the dashboard: trimmed, 1..=40 characters of letters, digits, spaces
@@ -811,18 +835,18 @@ async fn join_code(State(state): State<Arc<AppState>>, request: Request) -> Resp
     }
     let ip = client_ip(&request);
     let (code, expires) = match &state.fleet {
-        Some(fleet) => match fleet.join_code(&state.public.0, state.public.1) {
+        Some(fleet) => match fleet.join_code(&state.reach().0, state.reach().1) {
             Ok(made) => made,
             Err(failure) => return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "failed", "detail": format!("{failure:#}")}))).into_response(),
         },
         // The demo shows the shape of a code; it admits nothing.
         None => (
-            super::link::JoinCode { host: state.public.0.clone(), port: state.public.1, hub_key: [7; 32], token: [3; 16] }.encode(),
+            super::link::JoinCode { host: state.reach().0, port: state.reach().1, hub_key: [7; 32], token: [3; 16] }.encode(),
             super::now() + super::fleet::JOIN_VALID.as_secs(),
         ),
     };
     state.audit.record(ip, "join_code", "created a join command");
-    let command = join_command(&state.public, state.cert.as_deref(), &code);
+    let command = join_command(&state.reach(), state.cert.as_deref(), &code);
     Json(json!({"code": code, "command": command, "expires": expires})).into_response()
 }
 
@@ -938,7 +962,7 @@ async fn change_answer_owned(state: Arc<AppState>, server: String, name: String,
     };
     let what = if undo { "undo" } else { "edit" };
     let place = if server == "local" { String::new() } else { format!(" on {server}") };
-    let parts: Vec<&str> = ["ports", "quota", "settings"].into_iter().filter(|k| !changes[*k].is_null()).collect();
+    let parts: Vec<&str> = ["ports", "tunnel_ports", "quota", "settings"].into_iter().filter(|k| !changes[*k].is_null()).collect();
     state.audit.record(ip, "action", &format!("{what} {name}{place} {}", parts.join(", ")));
     let request = if undo { json!({"op": "undo"}) } else { json!({"op": "edit", "changes": changes}) };
     let mut request = request;
@@ -1344,9 +1368,39 @@ async fn settings_get(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     Json(json!({
         "prefs": super::prefs::shown(&prefs),
         "telegram_last": super::alerts::last_delivery(&state.state_dir),
-        "panel": {"address": state.public.0, "port": state.public.1, "https": state.secure, "cert": cert, "version": env!("CARGO_PKG_VERSION"), "state_dir": state.state_dir.display().to_string()},
+        "panel": {"address": state.reach().0, "port": state.reach().1, "https": state.secure, "cert": cert, "version": env!("CARGO_PKG_VERSION"), "state_dir": state.state_dir.display().to_string(),
+                  // The address chosen in Settings (`null`: found by itself) and this server's own.
+                  "address_set": super::chosen_address(&state.state_dir), "address_auto": if state.demo { state.reach().0 } else { super::automatic_address(&state.state_dir) }, "addresses": state.own_addresses()},
     }))
     .into_response()
+}
+
+/// Sets the address other servers use to reach this dashboard (`{"address": "…"}`; empty or
+/// `null`: found by itself again). Join commands made from now on use it.
+async fn address_set(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if !state.signed_in(request.headers()) {
+        return unauthorized();
+    }
+    let ip = client_ip(&request);
+    let body = match read_json(request).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let wanted = body["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
+    if state.demo {
+        return Json(json!({"address": wanted.unwrap_or_else(|| state.reach().0)})).into_response();
+    }
+    let dir = state.state_dir.clone();
+    let chosen = wanted.clone();
+    match tokio::task::spawn_blocking(move || super::save_address(&dir, chosen.as_deref())).await {
+        Ok(Ok(address)) => {
+            state.public.write().unwrap_or_else(|e| e.into_inner()).0 = address.clone();
+            state.audit.record(ip, "settings", &format!("address for other servers: {}", wanted.as_deref().unwrap_or("automatic")));
+            Json(json!({"address": address})).into_response()
+        }
+        Ok(Err(failure)) => failed_with(StatusCode::BAD_REQUEST, format!("{failure:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    }
 }
 
 async fn settings_set(State(state): State<Arc<AppState>>, request: Request) -> Response {
@@ -2158,11 +2212,11 @@ async fn ssh_add(State(state): State<Arc<AppState>>, request: Request) -> Respon
     let Some(fleet) = state.fleet.clone() else {
         return error(StatusCode::NOT_FOUND, "not_found");
     };
-    let code = match fleet.join_code(&state.public.0, state.public.1) {
+    let code = match fleet.join_code(&state.reach().0, state.reach().1) {
         Ok((code, _)) => code,
         Err(failure) => return failed_with(StatusCode::TOO_MANY_REQUESTS, format!("{failure:#}")),
     };
-    let command = join_command(&state.public, state.cert.as_deref(), &code);
+    let command = join_command(&state.reach(), state.cert.as_deref(), &code);
     let dir = state.state_dir.clone();
     match tokio::task::spawn_blocking(move || super::sshadd::run_join(&dir, &host, port, &user, &command)).await {
         Ok(Ok(output)) => {
@@ -2582,9 +2636,12 @@ pub async fn serve(
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("listen on {address}"))?;
-    let app = router(state);
+    let app = router(state.clone());
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    if acceptor.is_some() && state.fleet.is_some() {
+        tokio::spawn(agent_udp(state.clone(), address));
+    }
     loop {
         let permit = slots.clone().acquire_owned().await?;
         let (stream, peer) = match listener.accept().await {
@@ -2597,19 +2654,82 @@ pub async fn serve(
         let _ = stream.set_nodelay(true);
         let app = app.clone();
         let acceptor = acceptor.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
             match acceptor {
                 Some(acceptor) => {
-                    if let Ok(Ok(stream)) =
-                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
-                    {
-                        connection(stream, peer.ip(), app).await;
+                    // An agent whose route blocks HTTPS sends the agent link alone on this port.
+                    // TLS always starts with a handshake record (byte 22); the link never does.
+                    let mut first = [0u8; 1];
+                    match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
+                        Ok(Ok(1)) if !starts_tls(first[0]) => agent_direct(state, stream, peer.ip()).await,
+                        Ok(Ok(1)) => {
+                            if let Ok(Ok(stream)) =
+                                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
+                            {
+                                connection(stream, peer.ip(), app).await;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 None => connection(stream, peer.ip(), app).await,
             }
         });
+    }
+}
+
+/// The first byte of a TLS connection (a handshake record).
+fn starts_tls(first: u8) -> bool {
+    first == 22
+}
+
+/// An agent link that arrived without HTTPS around it (plain TCP on the dashboard's port, or KCP
+/// on the same port number). Only the link's own handshake admits a server, exactly as on
+/// `GET /agent`.
+async fn agent_direct<S>(state: Arc<AppState>, stream: S, ip: IpAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(fleet) = state.fleet.clone() else { return };
+    let Ok(_slot) = state.agent_slots.clone().try_acquire_owned() else { return };
+    link_ended(Some(ip), fleet.serve(stream, |event, detail| state.audit.record(Some(ip), event, &detail)).await);
+}
+
+/// One journal line per agent link that ended, so "why did that server go offline" has an answer
+/// on the dashboard's side too.
+fn link_ended(ip: Option<IpAddr>, ended: Result<String>) {
+    let from = ip.map_or_else(|| "an unknown address".to_string(), |ip| ip.to_string());
+    match ended {
+        Ok(why) => eprintln!("agent link from {from} ended: {why}"),
+        Err(error) => eprintln!("agent link from {from} refused: {error:#}"),
+    }
+}
+
+/// Agent links over KCP, on the dashboard's port number for UDP. It needs that UDP port allowed
+/// in the firewall; without it only this way in is missing.
+async fn agent_udp(state: Arc<AppState>, address: SocketAddr) {
+    let listener = async {
+        let socket = tokio::net::UdpSocket::bind(address).await?;
+        let config = crate::kcp_carrier::configuration(&super::agent::link_kcp());
+        Ok::<_, anyhow::Error>(tokio_kcp::KcpListener::from_socket(config, socket).await?)
+    }
+    .await;
+    let mut listener = match listener {
+        Ok(listener) => listener,
+        Err(failure) => {
+            eprintln!("agent links over UDP are off: UDP port {} is not free ({failure:#})", address.port());
+            return;
+        }
+    };
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                tokio::spawn(agent_direct(state.clone(), stream, peer.ip()));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
     }
 }
 
@@ -2697,7 +2817,7 @@ mod tests {
             busy: Default::default(),
             followers: Arc::new(Semaphore::new(MAX_FOLLOWERS)),
             fleet: None,
-            public: ("203.0.113.10".into(), 38_471),
+            public: std::sync::RwLock::new(("203.0.113.10".into(), 38_471)),
             agent_slots: Arc::new(Semaphore::new(4)),
             cert: None,
             demo: true,
@@ -3136,7 +3256,7 @@ mod tests {
         let script = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(script.starts_with("#!/usr/bin/env bash") && script.contains("agent join"));
         assert!(script.contains("--prefix"), "tries the release before installing it");
-        assert!(join_command(&state.public, None, "ezj1-x").starts_with("s=$(curl -fsSL http://203.0.113.10:38471/join.sh) && bash -c \"$s\" join.sh ezj1-x"));
+        assert!(join_command(&state.reach(), None, "ezj1-x").starts_with("s=$(curl -fsSL http://203.0.113.10:38471/join.sh) && bash -c \"$s\" join.sh ezj1-x"));
         let dir = tempfile::tempdir().unwrap();
         let swap = super::super::tls::Swap::self_signed(dir.path(), "203.0.113.10").unwrap();
         let command = join_command(&("2001:db8::1".into(), 443), Some(&swap), "ezj1-x");

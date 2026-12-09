@@ -91,9 +91,11 @@ impl WindowBudget {
 }
 
 /// The budget chosen automatically: a quarter of the machine's memory, between 64 MiB and 1 GiB
-/// (256 MiB when the memory size cannot be read).
+/// (256 MiB when the memory size cannot be read). A server with 1 GiB or less gets an eighth,
+/// at least 32 MiB: every tunnel has its own budget beside the program's other memory, and a
+/// quarter each left a small server with several tunnels nothing to spare.
 pub fn automatic_budget_mb(total_memory_mb: Option<u64>) -> u64 {
-    total_memory_mb.map_or(256, |total| (total / 4).clamp(64, 1024))
+    total_memory_mb.map_or(256, |total| if total <= 1024 { (total / 8).clamp(32, 128) } else { (total / 4).clamp(64, 1024) })
 }
 
 /// The memory this process can use, in MiB (see `total_memory_mb`), for sizing presets.
@@ -327,7 +329,7 @@ mod tests {
         assert_eq!(smaller_of(16 * 1024, Some(512 * 1024 * 1024)), 512);
         assert_eq!(
             automatic_budget_mb(Some(smaller_of(16 * 1024, Some(512 * 1024 * 1024)))),
-            128
+            64
         );
         // No limit, or a limit above the machine (cgroup v1 reports an enormous number): the machine.
         assert_eq!(smaller_of(2048, None), 2048);
@@ -368,10 +370,13 @@ mod tests {
 
     #[test]
     fn the_automatic_budget_is_a_quarter_of_memory_within_bounds() {
-        assert_eq!(automatic_budget_mb(Some(512)), 128);
+        assert_eq!(automatic_budget_mb(Some(512)), 64, "an eighth on a small server");
+        assert_eq!(automatic_budget_mb(Some(1024)), 128);
+        assert_eq!(automatic_budget_mb(Some(1025)), 256, "a quarter above 1 GiB");
+        assert_eq!(automatic_budget_mb(Some(2048)), 512);
         assert_eq!(automatic_budget_mb(Some(8192)), 1024);
         assert_eq!(automatic_budget_mb(Some(64 * 1024)), 1024, "capped");
-        assert_eq!(automatic_budget_mb(Some(100)), 64, "never below 64 MiB");
+        assert_eq!(automatic_budget_mb(Some(100)), 32, "never below 32 MiB");
         assert_eq!(automatic_budget_mb(None), 256);
         assert_eq!(budget_frames(8), (8 * FRAMES_PER_MIB, false));
         let (frames, automatic) = budget_frames(0);

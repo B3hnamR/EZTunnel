@@ -154,9 +154,22 @@ enum Command {
 #[derive(Subcommand)]
 enum AgentCommand {
     /// Join this server to a dashboard with the one-time code it shows, and start the agent.
-    Join { code: String },
+    Join {
+        code: String,
+        /// Keep the agent's settings in this folder.
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+        /// Only save the settings; run the agent yourself with `eztunnel agent run`.
+        #[arg(long)]
+        no_service: bool,
+    },
     /// Run the agent (the eztunnel-agent service does this).
     Run {
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+    },
+    /// Show whether this server reaches its dashboard, and why a way to it did not work.
+    Status {
         #[arg(long, default_value = "/etc/eztunnel-agent")]
         config_dir: PathBuf,
     },
@@ -228,6 +241,13 @@ enum DashboardCommand {
     },
     /// Replace the password with a new random one, shown once.
     ResetPassword {
+        #[arg(long, default_value = eztunnel::dashboard::DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+    },
+    /// Show or choose the address other servers use to reach this dashboard (for joining and new
+    /// tunnels); `auto` finds it again by itself. Useful on a server with several addresses.
+    Address {
+        address: Option<String>,
         #[arg(long, default_value = eztunnel::dashboard::DEFAULT_STATE_DIR)]
         state_dir: PathBuf,
     },
@@ -502,8 +522,9 @@ async fn run(cli: Cli) -> Result<()> {
             Command::Key => println!("{}", eztunnel::tunnel_key::TunnelKey::generate()?.display()),
             #[cfg(feature = "dashboard")]
             Command::Agent { action } => match action {
-                AgentCommand::Join { code } => eztunnel::dashboard::agent_join(&code).await?,
+                AgentCommand::Join { code, config_dir, no_service } => eztunnel::dashboard::agent_join(&code, &config_dir, !no_service).await?,
                 AgentCommand::Run { config_dir } => eztunnel::dashboard::agent_run(&config_dir).await?,
+                AgentCommand::Status { config_dir } => eztunnel::dashboard::agent_status(&config_dir)?,
                 AgentCommand::Leave => eztunnel::dashboard::agent_leave()?,
             },
             #[cfg(feature = "dashboard")]
@@ -517,6 +538,7 @@ async fn run(cli: Cli) -> Result<()> {
                     eztunnel::dashboard::certificate(&state_dir, lets_encrypt, staging, address).await?
                 }
                 DashboardCommand::ResetPassword { state_dir } => eztunnel::dashboard::reset_password(&state_dir)?,
+                DashboardCommand::Address { address, state_dir } => eztunnel::dashboard::address(&state_dir, address.as_deref())?,
                 DashboardCommand::Demo { port, empty } => eztunnel::dashboard::demo(port, empty).await?,
             },
             Command::Spooftest {action}=>{

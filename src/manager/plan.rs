@@ -291,6 +291,8 @@ pub struct Plan {
     /// Failover: backup carriers after `transport`, in order of preference, as (transport,
     /// tunnel port). Each one gets its defaults; the ports and SOCKS5 stay with the tunnel.
     pub backups: Vec<(Transport, u16)>,
+    /// Failover: every healthy carrier takes new users at once (written on the Iran end only).
+    pub spread: bool,
 }
 
 /// Game mode: the users' UDP (port maps and SOCKS UDP) skips the tunnel's ordered stream and goes
@@ -405,6 +407,7 @@ impl Plan {
             wire_version: crate::stealth::new_version(),
             game: None,
             backups: Vec::new(),
+            spread: false,
         }
     }
 
@@ -509,7 +512,11 @@ impl Plan {
             }
             config[key].as_array_mut().context("no carrier list")?.push(entry);
         }
-        config["failover"] = json!({"enabled": true});
+        config["failover"] = if self.spread && self.side == Side::Iran {
+            json!({"enabled": true, "spread": true})
+        } else {
+            json!({"enabled": true})
+        };
         Ok(config)
     }
 
@@ -1296,6 +1303,20 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spreading_users_is_written_on_the_iran_end_only() {
+        for side in [Side::Iran, Side::Foreign] {
+            let mut plan = Plan::new(TunnelKey::generate().unwrap().display(), side, Direction::Reverse, Transport::Tcp);
+            plan.peer_host = Some("203.0.113.7".into());
+            plan.backups = vec![(Transport::Wss, 8443)];
+            plan.spread = true;
+            let config = plan.to_json().unwrap();
+            assert_eq!(config["failover"]["enabled"], true);
+            assert_eq!(config["failover"].get("spread").is_some(), side == Side::Iran, "{side:?}");
+            check(&config).unwrap();
         }
     }
 

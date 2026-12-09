@@ -6,7 +6,7 @@
   import { serverTool } from "../lib/api.js";
   import { say, ask } from "../lib/actions.svelte.js";
   import { fleet, LOCAL } from "../lib/servers.svelte.js";
-  import { t, num, pct, amount, clock } from "../lib/i18n.svelte.js";
+  import { t, num, pct, amount, clock, list } from "../lib/i18n.svelte.js";
   import Ring from "../lib/Ring.svelte";
 
   let { server = LOCAL } = $props();
@@ -94,6 +94,14 @@
       case "program": return t("hcProgram", v);
       case "debug_logging": return t("hcDebug");
       case "firewall": return t(c.level === "ok" ? "hcFwOpen" : c.level === "warn" ? "hcFwScoped" : "hcFwClosed", v);
+      case "gateway": return v.dead?.length ? t(c.level === "bad" ? "hcGwAllDead" : "hcGwDead", `IPv${v.family}`, list(v.dead)) : t("hcGwOk", `IPv${v.family}`);
+      case "listen_address": return t("hcListen", list(v.addresses ?? []), v.answers_from ?? "?");
+      case "certificate": {
+        const until = v.until ? new Date(v.until * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : null;
+        if (c.level === "ok") return t("hcCertOk", v.address, until);
+        const state = !until ? t("hcCertNone", v.address) : v.until * 1000 < Date.now() ? t("hcCertExpired", v.address, until) : t("hcCertSoon", v.address, until);
+        return v.error ? `${state} ${t("hcCertWhy")} ${v.error}` : state;
+      }
       default: return String(v ?? "");
     }
   }

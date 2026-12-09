@@ -2,7 +2,7 @@
 //! Everything is drawn on standard error, like the prompts themselves.
 use anyhow::{Context,Result};
 use console::{Style, Term, style};
-use dialoguer::{Input, Select, theme::ColorfulTheme};
+use dialoguer::{Input, theme::ColorfulTheme};
 use std::cell::RefCell;
 
 #[derive(Clone)]
@@ -369,19 +369,143 @@ pub fn yellow(text: &str) -> String {
     style(text).for_stderr().yellow().to_string()
 }
 
+/// The number each row of a menu answers to: 1, 2, 3 ... for the choices, 0 for the first
+/// navigation row ("← Back", "Exit", "Cancel"), none for any further navigation row.
+fn row_numbers(rows: &[String]) -> Vec<Option<usize>> {
+    let mut next = 1;
+    let mut zero_used = false;
+    rows.iter()
+        .map(|row| {
+            if navigation_row(row) {
+                if zero_used {
+                    None
+                } else {
+                    zero_used = true;
+                    Some(0)
+                }
+            } else {
+                next += 1;
+                Some(next - 1)
+            }
+        })
+        .collect()
+}
+
+/// What typing `typed` (digits) means in a menu whose rows answer to `numbers`: the row it names,
+/// and whether it is final (no longer number starts with it, so there is nothing more to type).
+fn typed_row(numbers: &[Option<usize>], typed: &str) -> (Option<usize>, bool) {
+    let Ok(value) = typed.parse::<usize>() else { return (None, false) };
+    let row = numbers.iter().position(|n| *n == Some(value));
+    let longer = value > 0 && numbers.iter().flatten().any(|n| *n > value && n.to_string().starts_with(typed));
+    (row, row.is_some() && !longer)
+}
+
+/// A menu answered with numbers: each row shows its number, and typing it picks the row (at once
+/// when no longer number starts with it, otherwise after Enter or the next digit). Enter alone
+/// takes the suggested row, which the input line names; 0 (when the menu has Back or Exit), Esc
+/// or q goes back (`None`). There is no moving cursor: the arrow keys do nothing.
+pub fn pick(prompt: &str, rows: &[String], default: usize, _max_rows: usize) -> Result<Option<usize>> {
+    use console::Key;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let numbers = row_numbers(rows);
+    let width = numbers.iter().flatten().max().copied().unwrap_or(0).to_string().len();
+    let default = default.min(rows.len() - 1);
+    let term = term();
+    if !term.is_term() {
+        // Not a terminal (a pipe, a test): read one number per line; an empty line is the default.
+        loop {
+            let line = term.read_line()?;
+            let line = line.trim();
+            if line.is_empty() {
+                return Ok(Some(default));
+            }
+            if line == "q" {
+                return Ok(None);
+            }
+            if let (Some(row), _) = typed_row(&numbers, line) {
+                return Ok(Some(row));
+            }
+        }
+    }
+    let columns = term.size().1 as usize;
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!("{} {}", style("?").for_stderr().cyan().bold(), style(prompt).for_stderr().bold()));
+    for (row, number) in rows.iter().zip(&numbers) {
+        let number = match number {
+            Some(n) => style(format!("{n:>width$}")).for_stderr().cyan().bold().to_string(),
+            None => " ".repeat(width),
+        };
+        lines.push(console::truncate_str(&format!("  {number}  {row}"), columns, "…").into_owned());
+    }
+    for line in &lines {
+        term.write_line(line)?;
+    }
+    let suggested = numbers[default].map_or_else(String::new, |n| format!("Enter = {n}"));
+    // "0 = back", or what the 0 row says ("0 = exit" in the main menu).
+    let back = numbers.iter().position(|n| *n == Some(0)).map_or_else(String::new, |row| {
+        let word = console::strip_ansi_codes(&rows[row]).trim().trim_start_matches('←').trim().to_lowercase();
+        format!(", 0 = {word}")
+    });
+    let mut typed = String::new();
+    let mut shown = false;
+    let _ = term.hide_cursor();
+    let result = loop {
+        if shown {
+            term.clear_last_lines(1)?;
+        }
+        let entry = if typed.is_empty() { dim("_") } else { accent(&typed) };
+        term.write_line(&format!("  {} {entry}  {}", style("›").for_stderr().cyan().bold(), dim(&format!("type a number ({suggested}{back})"))))?;
+        shown = true;
+        match term.read_key()? {
+            Key::Enter => {
+                if typed.is_empty() {
+                    break Some(default);
+                }
+                match typed_row(&numbers, &typed) {
+                    (Some(row), _) => break Some(row),
+                    _ => typed.clear(),
+                }
+            }
+            Key::Escape => break None,
+            Key::Backspace => {
+                typed.pop();
+            }
+            Key::Char('q') | Key::Char('Q') if typed.is_empty() => break None,
+            Key::Char(digit) if digit.is_ascii_digit() => {
+                typed.push(digit);
+                let (mut row, mut done) = typed_row(&numbers, &typed);
+                if row.is_none() {
+                    // No row has that number: start again from this digit.
+                    typed = digit.to_string();
+                    (row, done) = typed_row(&numbers, &typed);
+                }
+                match row {
+                    Some(row) if done => break Some(row),
+                    Some(_) => {}
+                    None => typed.clear(),
+                }
+            }
+            _ => {}
+        }
+    };
+    term.clear_last_lines(lines.len() + 1)?;
+    let _ = term.show_cursor();
+    Ok(result)
+}
+
+fn menu_height() -> usize {
+    (term().size().0 as usize).saturating_sub(14).clamp(6, 40)
+}
+
 /// A list choice. Returns `None` when the user presses Esc or q to go back.
 pub fn choose(prompt: &str, items: &[String], default: usize) -> Result<Option<usize>> {
     if let Some(Answer::Choice(choice)) = remembered(prompt) {
         return Ok(choice);
     }
     let (rows, added) = choice_rows(items);
-    let choice = Select::with_theme(&theme())
-        .with_prompt(prompt)
-        .items(&rows)
-        .default(default.min(items.len().saturating_sub(1)))
-        .max_length((term().size().0 as usize).saturating_sub(14).clamp(6, 40))
-        .report(false)
-        .interact_opt()?;
+    let choice = pick(prompt, &rows, default.min(items.len().saturating_sub(1)), menu_height())?;
     let choice = choice.filter(|index| !added || *index < items.len());
     if let Some(index) = choice {
         // Confirm with the short name only, not the explanation after it.
@@ -593,12 +717,17 @@ pub fn confirm(prompt: &str, default: bool) -> Result<bool> {
     if let Some(Answer::Confirm(value)) = remembered(prompt) {
         return Ok(value);
     }
-    let options = ["Yes", "No", "Back"];
-    let value = Select::with_theme(&theme())
-        .with_prompt(prompt)
-        .items(options)
-        .default(if default { 0 } else { 1 })
-        .interact_opt()?;
+    let options = ["Yes".to_string(), "No".to_string(), dim("← Back")];
+    let value = pick(prompt, &options, if default { 0 } else { 1 }, 3)?;
+    if let Some(index) = value.filter(|index| *index < 2) {
+        eprintln!(
+            "{} {} {} {}",
+            style("✔").for_stderr().green().bold(),
+            style(prompt).for_stderr().bold(),
+            style("·").for_stderr().dim(),
+            style(options[index].as_str()).for_stderr().cyan()
+        );
+    }
     let value = match value {
         Some(0) => true,
         Some(1) => false,
@@ -654,6 +783,34 @@ pub fn with_interrupt_for_children<T>(body: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_rows_are_numbered_from_one_and_back_is_zero() {
+        let rows: Vec<String> = ["New tunnel", "Manage tunnels", "Tools", "Update", "Uninstall", "Exit"].map(str::to_string).to_vec();
+        assert_eq!(row_numbers(&rows), [Some(1), Some(2), Some(3), Some(4), Some(5), Some(0)]);
+        let (with_back, added) = choice_rows(&["Yes".to_string(), "No".to_string()]);
+        assert!(added);
+        assert_eq!(row_numbers(&with_back), [Some(1), Some(2), Some(0)], "the added ← Back is 0");
+        // A second navigation row gets no number.
+        let rows: Vec<String> = ["A", "← Back", "Exit"].map(str::to_string).to_vec();
+        assert_eq!(row_numbers(&rows), [Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn a_number_picks_at_once_unless_a_longer_one_starts_with_it() {
+        // Five rows and Back: every digit is final.
+        let small = row_numbers(&["a", "b", "c", "d", "e", "← Back"].map(str::to_string));
+        assert_eq!(typed_row(&small, "3"), (Some(2), true));
+        assert_eq!(typed_row(&small, "0"), (Some(5), true));
+        assert_eq!(typed_row(&small, "7"), (None, false));
+        // Thirteen rows: "1" could still become 10..13, so it waits; "12" is final; "2" is final.
+        let names: Vec<String> = (1..=13).map(|n| format!("row {n}")).collect();
+        let big = row_numbers(&names);
+        assert_eq!(typed_row(&big, "1"), (Some(0), false));
+        assert_eq!(typed_row(&big, "12"), (Some(11), true));
+        assert_eq!(typed_row(&big, "2"), (Some(1), true));
+        assert_eq!(typed_row(&big, "14"), (None, false));
+    }
+
     #[test]
     fn bracketed_multiline_paste_waits_for_explicit_enter_and_keeps_all_tokens(){
         let mut input=PasteInput::default();

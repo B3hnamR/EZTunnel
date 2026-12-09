@@ -6,7 +6,7 @@
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { getEditable, saveEdit, undoEdit } from "./api.js";
-  import { pending, pendingKey, say } from "./actions.svelte.js";
+  import { pending, pendingKey, say, otherEnds } from "./actions.svelte.js";
   import { t, num } from "./i18n.svelte.js";
   import { live } from "./live.svelte.js";
   import { fleet } from "./servers.svelte.js";
@@ -15,9 +15,10 @@
   let { name = "", server = "local", onclose } = $props();
   let dialog = $state();
   /** A failover tunnel: its settings here are those of the main transport. */
-  const isFailover = $derived(
-    Boolean((server === "local" ? live.snapshot?.tunnels : fleet.list.find((s) => s.id === server)?.snapshot?.tunnels)?.find((x) => x.name === name)?.failover),
-  );
+  const tunnelView = $derived((server === "local" ? live.snapshot?.tunnels : fleet.list.find((s) => s.id === server)?.snapshot?.tunnels)?.find((x) => x.name === name));
+  const isFailover = $derived(Boolean(tunnelView?.failover));
+  /** The other end of this tunnel on a managed server, where the tunnel port must change too. */
+  const others = $derived(otherEnds(name, server, tunnelView?.pair ?? null));
   let openGeneration = 0;
   let controller;
 
@@ -100,6 +101,7 @@
       limit: String(data.quota.limit_gb),
       days: String(data.quota.period_days),
       values,
+      tunnel: (data.tunnel_ports ?? []).map((c) => (c.port == null ? "" : String(c.port))),
       carrier: { ...(data.carrier ?? {}), pool: data.carrier?.pool == null ? null : String(data.carrier.pool), game: data.carrier?.game ? { ...data.carrier.game } : null },
     };
     limitOn = data.quota.limit_gb > 0;
@@ -225,6 +227,31 @@
   const portsError = $derived(screen?.ports && !chips.length ? t("portsErr") : "");
   const restartError = $derived(!whole(form.restart) || +plain(form.restart) > 8760 ? t("restartErr") : "");
 
+  // The port between the two servers, one per carrier.
+  const tunnelCarriers = $derived(screen?.tunnel_ports ?? []);
+  const tunnelEditable = $derived(tunnelCarriers.some((c) => c.port != null && !c.fixed));
+  /** The new tunnel ports (null = unchanged), or null when none changed. */
+  const tunnelChange = $derived.by(() => {
+    const list = tunnelCarriers.map((c, i) => {
+      const text = plain(form.tunnel?.[i]);
+      return c.fixed || !whole(text) || +text === c.port ? null : +text;
+    });
+    return list.some((p) => p != null) ? list : null;
+  });
+  const onlineOthers = $derived(others.filter((o) => o.online));
+  const tunnelError = $derived.by(() => {
+    const finals = [];
+    for (const [i, c] of tunnelCarriers.entries()) {
+      if (c.fixed || c.port == null) continue;
+      const text = plain(form.tunnel?.[i]);
+      if (!whole(text) || +text < 1 || +text > 65535) return t("tpBad");
+      if (finals.includes(+text)) return t("tpSame");
+      finals.push(+text);
+    }
+    if (tunnelChange && others.length && !onlineOthers.length) return t("tpOffline", others[0].serverName);
+    return "";
+  });
+
   const shown = $derived(
     (screen?.settings ?? []).filter((s) => !find.trim() || `${s.name} ${s.description}`.toLowerCase().includes(find.trim().toLowerCase())),
   );
@@ -262,6 +289,7 @@
       if (!same) carrier.game = g.on ? { on: true, port: +g.port, copies: +g.copies, iran_address: g.iran_address || null } : { on: false };
     }
     if (Object.keys(carrier).length) out.carrier = carrier;
+    if (tunnelChange) out.tunnel_ports = tunnelChange;
     const settings = [];
     for (const s of screen.settings) {
       const value = settingValue(s);
@@ -284,6 +312,11 @@
       const before = split(screen.ports.text).join(", ");
       if (c.ports.text !== before) rows.push([t("chPorts"), before, c.ports.text]);
       if (c.ports.protocol !== screen.ports.protocol) rows.push([t("chProto"), protoName(screen.ports.protocol), protoName(c.ports.protocol)]);
+    }
+    for (const [i, p] of (c.tunnel_ports ?? []).entries()) {
+      if (p == null) continue;
+      const label = tunnelCarriers.length > 1 ? `${t("tpH")} · ${tunnelCarriers[i].transport}` : t("tpH");
+      rows.push([label, String(tunnelCarriers[i].port), String(p)]);
     }
     if (c.proxy_protocol != null) rows.push([t("chProxy"), proxyName(screen.ports.proxy_protocol ?? 0), proxyName(c.proxy_protocol)]);
     if (c.quota) rows.push([t("chLimit"), limitName(screen.quota.limit_gb, screen.quota.period_days), limitName(c.quota.limit_gb, c.quota.period_days)]);
@@ -309,7 +342,7 @@
   const poolError = $derived(poolChanged && (!whole(form.carrier.pool) || +plain(form.carrier.pool) < 1 || +plain(form.carrier.pool) > 16) ? t("poolErr") : "");
   /** Speed modes exist for KCP and FEC carriers, and for Parallax in packet mode. */
   const speedShown = $derived(screen?.carrier?.speed != null || (screen?.carrier?.parallax_mode != null && form.carrier?.parallax_mode === "packet"));
-  const invalid = $derived(Boolean(poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
+  const invalid = $derived(Boolean(tunnelError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
   const portsChanged = $derived(Boolean(changes.ports || changes.proxy_protocol != null));
 
   function failureText(status) {
@@ -320,14 +353,55 @@
 
   async function run(kind) {
     if (kind === "edit" && draft.trim() && !addDraft()) return;
-    if (pending[key] || pending["*"]) return say(t("busyT"), true);
-    pending[key] = kind;
+    // Taken once: closing the panel clears `name`, and with it what `key` would say later.
+    const held = key;
+    if (pending[held] || pending["*"]) return say(t("busyT"), true);
+    pending[held] = kind;
     problem = null;
     askUndo = false;
     try {
-      const { status, data } = kind === "undo" ? await undoEdit(name, server) : await saveEdit(name, changes, server);
+      // A new tunnel port goes to the other end too. Its carriers are read first, so nothing is
+      // saved here when the other end cannot take the same ports.
+      const sent = kind === "edit" ? changes : null;
+      const alsoThere = [];
+      if (sent?.tunnel_ports) {
+        for (const o of onlineOthers) {
+          const there = await getEditable(o.name, o.server);
+          const list = there.data?.tunnel_ports ?? [];
+          if (there.status !== 200 || list.length !== sent.tunnel_ports.length) {
+            problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+            return;
+          }
+          alsoThere.push({ ...o, ports: sent.tunnel_ports.map((p, i) => (p == null || list[i].fixed ? null : p)) });
+        }
+      }
+      const { status, data } = kind === "undo" ? await undoEdit(name, server) : await saveEdit(name, sent, server);
       if (status !== 200) {
         problem = { text: failureText(status), detail: data?.detail ?? "" };
+        return;
+      }
+      if (alsoThere.length && !data.reverted && data.changed) {
+        for (const o of alsoThere) {
+          const otherKey = pendingKey(o.name, o.server);
+          pending[otherKey] = "edit";
+          let answer;
+          try {
+            answer = await saveEdit(o.name, { tunnel_ports: o.ports }, o.server);
+          } catch {
+            answer = { status: 504, data: null };
+          } finally {
+            delete pending[otherKey];
+          }
+          if (answer.status !== 200 || answer.data?.reverted) {
+            // This end goes back to the port the other end still has.
+            await undoEdit(name, server).catch(() => {});
+            await open(name, server);
+            problem = { text: t("tpOtherFailed", o.serverName), detail: answer.data?.detail ?? "" };
+            return;
+          }
+        }
+        say(t("tpBothT", name));
+        shut();
         return;
       }
       if (data.reverted) {
@@ -349,7 +423,7 @@
     } catch {
       problem = { text: t("slowT", name), detail: "" };
     } finally {
-      delete pending[key];
+      delete pending[held];
     }
   }
 
@@ -451,6 +525,30 @@
             {#if screen.carrier.tls_fragment != null}
               <label class="chk mt12"><input type="checkbox" bind:checked={form.carrier.tls_fragment} /><span>{t("ntTlsFrag")}</span></label>
               {#if form.carrier.tls_fragment && !screen.carrier.tls_fragment}<p class="small m0 warn-t">{t("ntTlsFragHelp")}</p>{/if}
+            {/if}
+          </section>
+        {/if}
+        {#if tunnelEditable}
+          <section class="ed-sec" aria-labelledby="ed-tp-h">
+            <header><h3 id="ed-tp-h">{t("tpH")}</h3>{#if changes.tunnel_ports}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
+            <p class="muted small m0">{t("tpHelp")}</p>
+            <div class="ed-grid mt12">
+              {#each tunnelCarriers as c, i}
+                {#if c.port != null}
+                  <div>
+                    <label class="flabel" for="ed-tp{i}">{tunnelCarriers.length > 1 ? t("tpCarrier", i + 1, c.transport) : `${t("tpH")} · ${c.transport}`}</label>
+                    <input id="ed-tp{i}" class="input ltr" inputmode="numeric" bind:value={form.tunnel[i]} disabled={c.fixed} aria-invalid={Boolean(tunnelError)} aria-describedby="ed-tp-note" />
+                    {#if c.fixed}<p class="muted small m0">{t("tpCdn")}</p>{/if}
+                  </div>
+                {/if}
+              {/each}
+            </div>
+            {#if tunnelError}
+              <p id="ed-tp-note" class="small m0 bad-t" aria-live="polite">{tunnelError}</p>
+            {:else if tunnelChange && onlineOthers.length}
+              <div id="ed-tp-note" class="note info" role="note"><Icon name="route" /><span>{t("tpBoth", onlineOthers.map((o) => `${o.name} · ${o.serverName}`).join(", "))}</span></div>
+            {:else if tunnelChange}
+              <div id="ed-tp-note" class="note warn" role="note"><Icon name="warn" /><span>{t("tpAlone")}</span></div>
             {/if}
           </section>
         {/if}

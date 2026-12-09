@@ -65,7 +65,17 @@ Users already on a carrier stay on it until their connection ends; a connection 
 
 The status (`{"cmd":"status"}`) of the server has a `failover` object: the carrier in use (`active`, counting from 1), the number of `switches`, and for every carrier its `state` (`healthy`, `degraded`, `down` or `starting`), the reason it is degraded or down, and how long it has been in that state. The status line in the journal ends with `carrier=` and the carrier in use, and every change is logged (`failover: new users now go to another carrier`). The dashboard shows the carriers on the tunnel's page and raises an alert while a backup carrier is in use or a carrier is down.
 
-Create one from the dashboard: **New tunnel → Failover**, choose 2 to 4 transports in order and a tunnel port for each. Open every carrier's tunnel port on the listening server's firewall.
+### Using every carrier at once
+
+```json
+"failover": { "enabled": true, "spread": true }
+```
+
+With `spread` (server side only; default off) every healthy carrier carries users at the same time. Each new user connection goes to a healthy carrier in proportion to the speed it has delivered: the server keeps, for every carrier, the most data it received in one second (fading by half in about two minutes), and a carrier four times as fast takes about four times the connections. A carrier is counted at a quarter of the best one's speed at least, so a slow or new one still gets users and can show what it carries; before anything is measured the carriers share equally. A carrier that becomes degraded or down gets no new users until it is healthy again; when none is healthy the tunnel falls back to the order above. One connection still rides one carrier, so a single download is not faster.
+
+Use it when a filter slows one transport. Measured with TCP and KCP carriers on an 83 ms link, eight users downloading 20 MB each at once: with the TCP carrier held to 60 Mbit/s, 53-55 Mbit/s in total without `spread` and 173-189 Mbit/s with it (six users on KCP, two on TCP). Leave it off when the first carrier is fast and not limited: on the same link without the limit, TCP alone carried 338-540 Mbit/s and `spread` 233-244 Mbit/s, because the users it moves to a slower carrier are slower there. Users already on a carrier that goes down lose their connection, as without `spread`. The status shows `"spread": true` and, for every carrier, its open connections (`streams`) and its measured speed (`capacity_mbps`).
+
+Create one from the dashboard: **New tunnel → Failover**, choose 2 to 4 transports in order and a tunnel port for each, and tick **Use all transports at once** to spread users. Open every carrier's tunnel port on the listening server's firewall.
 
 ## Carrier settings
 
@@ -111,6 +121,7 @@ Open the manager with `sudo eztunnel`, choose **Manage tunnels**, pick the tunne
 - **Change settings** lists every setting that applies to that tunnel's side and carrier, with its current value (values that differ from the default are highlighted). Choose one, type a new value or `default`, then **Save and restart**.
 - **Apply a preset** sets ready-made values for the tunnel's transport: **Balanced**, **Many users**, **Gaming / low delay**, **Streaming / big downloads** or **Max capacity**, which sizes the limits to this server's memory and CPU cores instead of fixed caps. It shows every value it changes before saving, and only changes the settings presets own (sessions, windows, buffers, connection limits, worker threads, keepalive); ports, the traffic limit, the schedule and the traffic shape stay as they are. Choosing another preset later puts back what the first one changed. Set the same preset on both servers. The dashboard's edit screen has the same presets, and `eztunnel preset FILE` lists them for a configuration file (`eztunnel preset FILE NAME --write` applies one; restart the tunnel afterwards).
 - **Change forwarded ports** (Iran server) edits the port list in the same short form the wizard uses: `443, 8443, 2083=443, 9000-9010, 5000=10.0.0.5:5000`.
+- **Change tunnel port** (either server) changes the port the two servers use to reach each other; a failover tunnel asks once per carrier. Both servers must use the same port, so do the same on the other server afterwards: the tunnel is down until both match. A port the tunnel already uses (a forwarded port, SOCKS5, Game mode, another carrier) is refused. On a raw carrier `raw.l4_port` changes with it. The side that connects through a CDN keeps the CDN's port. If ufw is on, the manager offers to open the new port. In the dashboard, the edit screen's **Tunnel port** changes both ends together when the other server is managed there too; if the other end cannot take the new port, this end is put back.
 - **Edit the config file** opens the JSON in your editor (`$EDITOR`, otherwise nano or vi).
 
 Every change is checked with the program's own validation before it replaces the file, and the previous version is kept as `NAME.json.bak`. A file that fails the check is never saved; the editor offers to edit again or discard.
@@ -126,7 +137,7 @@ Generated from `eztunnel settings`, which prints this list as JSON (name, defaul
 | `max_streams` | top level | both | 1024 streams | 1..65536 | Most simultaneous user connections carried by one tunnel session. |
 | `stream_early_data` | top level | both | true | true/false | A new user connection sends its first data right behind the request to open it instead of waiting for the other server's confirmation: one round trip less per new connection (about 90 ms instead of 180 ms on a 90 ms path). The other server queues the data until the destination is connected; every version does, so mixed versions work. With it, SOCKS5 clients are told "connected" at once, and a destination that fails closes the connection. `false` = wait for the confirmation first. |
 | `stream_window` | top level | both | 128 frames | 16..1024 | Data one user connection may have in flight, in 16 KiB frames. One connection's speed is at most window x 16 KiB per round trip (128 = 2 MiB, about 22 MB/s at 90 ms). Larger is faster on long links and uses more memory for slow users. A UDP conversation counts in datagrams instead: it gets a window of 1024 datagrams (or `stream_window`, if larger) for the same memory, so small datagrams are not held to a few hundred per second. A datagram larger than 16 KiB cannot cross the tunnel; it is dropped and counted in `udp_dropped`. |
-| `memory_budget_mb` | top level | both | 0 MiB | 0..1048576 | Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB. When it is used up, new connections keep a small window (a lower speed on long links) instead of the server running out of memory. |
+| `memory_budget_mb` | top level | both | 0 MiB | 0..1048576 | Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB (an eighth, between 32 and 128 MiB, on a server with 1 GiB or less). When it is used up, new connections keep a small window (a lower speed on long links) instead of the server running out of memory. |
 | `worker_threads` | top level | both | 1 thread | 1..64 | Threads that run the tunnel. One is the most efficient: the work is many small network operations, and moving them between threads costs more CPU than it saves (see "CPU use" below). Raise it only for a very fast FEC carrier, which one core cannot encode and decode fast enough. Needs a restart. |
 | `stats_interval_sec` | top level | both | 60 seconds | 0..86400 | Log a one-line status summary this often. 0 turns it off. |
 | `schedule.restart_every_hours` | top level | both | 0 hours | 0..8760 | Restart the tunnel after it has run this long: it exits cleanly and the service starts it again. 0 = never. |
@@ -233,7 +244,8 @@ that whole window queued in memory: with `stream_window` 256 that is up to 4 MiB
 hundreds of slow users on a small server could use gigabytes.
 
 `memory_budget_mb` caps the total of those extra frames over all connections of a tunnel. `0` (the
-default) means automatic: a quarter of the machine's memory, between 64 MiB and 1 GiB. When the
+default) means automatic: a quarter of the machine's memory, between 64 MiB and 1 GiB; on a server
+with 1 GiB or less an eighth, between 32 and 128 MiB, because every tunnel has its own budget. When the
 budget is used up, a new connection simply keeps the small window, so it is slower on a long link
 (256 KiB per round trip is about 23 Mbit/s at 90 ms) instead of the server running out of memory,
 and it gets frames back as other connections end. Nothing changes on the wire: only the receiving
@@ -266,6 +278,12 @@ four modes gave the same speed within the noise of the path, and `fast3` used th
 carriers are limited by CPU there: the tunnel process used about 90-100 % of one core during a
 transfer in every mode, which is why `fec-udp` stops near 100 Mbit/s. If you set these fields by hand,
 the manager shows the mode as "custom".
+
+`nodelay` is off by default for `kcp`, `fec-udp` and Parallax packet mode (the gaming profile keeps it on). With it on,
+a packet is resent about one round trip plus 10 ms after it was sent, which is usually before its
+acknowledgement can arrive, so packets that were not lost are sent twice. On the same test link a
+100 MB upload cost 36 % extra traffic over `kcp` with it on and 13 % with it off, and was not
+slower with it off.
 
 ### CPU use
 

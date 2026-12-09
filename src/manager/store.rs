@@ -16,6 +16,19 @@ pub const SERVICE_USER: &str = "eztunnel";
 /// change the same tunnel at the same time.
 pub struct ChangeLock {
     _file: fs::File,
+    /// The lock file and the tunnel it guards: a deleted tunnel's lock file goes when the lock
+    /// is released, still held at that moment (anyone who then gets the old file locks the path
+    /// again, see `Store::lock`).
+    path: PathBuf,
+    tunnel: PathBuf,
+}
+
+impl Drop for ChangeLock {
+    fn drop(&mut self) {
+        if !self.tunnel.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// The change lock is held elsewhere: the tunnel is being changed right now.
@@ -187,27 +200,34 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        let file = options.open(&path).with_context(|| format!("open {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-            loop {
-                // SAFETY: flock on a descriptor this function owns; it is released when the file closes.
-                if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-                    break;
+        loop {
+            let file = options.open(&path).with_context(|| format!("open {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+                loop {
+                    // SAFETY: flock on a descriptor this function owns; it is released when the file closes.
+                    if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+                        break;
+                    }
+                    let failure = std::io::Error::last_os_error();
+                    match failure.kind() {
+                        // A signal while waiting: wait again.
+                        std::io::ErrorKind::Interrupted => continue,
+                        // Only this means someone else holds it; any other failure says what it is.
+                        std::io::ErrorKind::WouldBlock => return Err(Busy(name.to_string()).into()),
+                        _ => return Err(failure).with_context(|| format!("lock {}", path.display())),
+                    }
                 }
-                let failure = std::io::Error::last_os_error();
-                match failure.kind() {
-                    // A signal while waiting: wait again.
-                    std::io::ErrorKind::Interrupted => continue,
-                    // Only this means someone else holds it; any other failure says what it is.
-                    std::io::ErrorKind::WouldBlock => return Err(Busy(name.to_string()).into()),
-                    _ => return Err(failure).with_context(|| format!("lock {}", path.display())),
+                // Deleting a tunnel removes its lock file: a lock taken on a file that is no
+                // longer at the path guards nothing, so the path is opened and locked again.
+                if !same_file(&file, &path) {
+                    continue;
                 }
             }
+            return Ok(ChangeLock { _file: file, path, tunnel: self.path(name) });
         }
-        Ok(ChangeLock { _file: file })
     }
 
     /// Writes a candidate next to the tunnel for editing by hand.
@@ -238,7 +258,7 @@ impl Store {
         let _ = fs::remove_file(self.dir().join(format!("{name}.json.bak")));
         // An edit that was never finished holds the whole configuration, tunnel key included.
         let _ = fs::remove_file(self.dir().join(format!(".{name}.json.edit")));
-        // Keep the lock inode: waiters may already hold an open descriptor to it.
+        // The lock file goes when the caller releases the lock (see `ChangeLock`).
         Ok(())
     }
 
@@ -269,6 +289,17 @@ impl Store {
 }
 
 /// The checks the service runs at start: structure, tunnel key, permissions and TLS files.
+/// Whether the open `file` is still the one at `path` (not deleted or replaced since it was
+/// opened).
+#[cfg(unix)]
+fn same_file(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(held), Ok(now)) => held.dev() == now.dev() && held.ino() == now.ino(),
+        _ => false,
+    }
+}
+
 pub fn check_file(path: &Path) -> Result<Config> {
     let config = Config::load(path)?;
     config.private_key()?;
@@ -432,7 +463,25 @@ mod tests {
         let held = store.lock("t", false).unwrap();
         store.remove_locked("t").unwrap();
         assert!(store.lock("t", false).is_err(), "deletion must not create a second lock inode");
+        let lock_file = store.dir().join(".t.lock");
+        // Someone already waiting on the old lock file when the delete finishes.
+        let waiter = {
+            let store = Store { root: store.root.clone(), system: false };
+            std::thread::spawn(move || {
+                let lock = store.lock("t", true).unwrap();
+                let at_path = same_file(&lock._file, &store.dir().join(".t.lock"));
+                drop(lock);
+                at_path
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
         drop(held);
+        assert!(waiter.join().unwrap(), "the waiter locks the file at the path, not the deleted one");
+        assert!(!lock_file.exists(), "a deleted tunnel leaves no lock file behind");
+        // A kept tunnel keeps its lock file.
+        store.save("u", &sample()).unwrap();
+        drop(store.lock("u", false).unwrap());
+        assert!(store.dir().join(".u.lock").exists());
         assert!(store.lock("t", false).is_ok());
     }
 

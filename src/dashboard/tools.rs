@@ -130,9 +130,93 @@ fn mem_available_pct() -> Option<f64> {
     Some(field("MemAvailable:")? / field("MemTotal:")? * 100.0)
 }
 
+/// The gateways of the default routes (`ip route show default`) that do not answer neighbour
+/// discovery (`ip neigh show`), and how many gateways there are. Linux keeps trying a gateway that
+/// does not answer: each try holds the traffic sent that way for a second and then drops it.
+fn dead_gateways(routes: &str, neighbours: &str) -> (Vec<String>, usize) {
+    let mut gateways: Vec<&str> = Vec::new();
+    for line in routes.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for pair in words.windows(2) {
+            if pair[0] == "via" && !gateways.contains(&pair[1]) {
+                gateways.push(pair[1]);
+            }
+        }
+    }
+    let dead = gateways
+        .iter()
+        .filter(|gateway| {
+            neighbours.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some(**gateway) && matches!(words.last(), Some("FAILED" | "INCOMPLETE"))
+            })
+        })
+        .map(|gateway| gateway.to_string())
+        .collect();
+    (dead, gateways.len())
+}
+
+/// The global addresses of this server by family (`ip -o addr show scope global`), without the
+/// bridges and virtual interfaces of containers and tunnels.
+pub(crate) fn global_addresses(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [_, interface, family, address, ..] = words[..] else { continue };
+        if ["docker", "br-", "veth", "virbr", "tun", "ez", "lo"].iter().any(|prefix| interface.starts_with(prefix)) {
+            continue;
+        }
+        let address = address.split('/').next().unwrap_or(address).to_string();
+        match family {
+            "inet" => v4.push(address),
+            "inet6" => v6.push(address),
+            _ => {}
+        }
+    }
+    (v4, v6)
+}
+
+/// The address answers from a socket on every address leave from (no packet is sent).
+fn answering_address(v6: bool) -> Option<String> {
+    let (bind, far) = if v6 { ("[::]:0", "[2001:db8::1]:9") } else { ("0.0.0.0:0", "192.0.2.1:9") };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(far).ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+/// Whether a UDP port of this tunnel listens on every address of the given family.
+fn udp_on_every_address(config: &Config, v6: bool) -> bool {
+    let wildcard = |address: std::net::IpAddr| address.is_unspecified() && address.is_ipv6() == v6;
+    config
+        .listeners
+        .iter()
+        .filter(|listener| crate::manager::plan::uses_udp(listener.transport))
+        .filter_map(|listener| listener.addr.parse::<std::net::SocketAddr>().ok())
+        .any(|address| wildcard(address.ip()))
+        || (config.gaming.enabled() && config.gaming.udp_bind.is_some_and(|address| wildcard(address.ip())))
+}
+
+fn command_text(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Every check for this server and its tunnels.
 pub fn health(store: &Store) -> Result<Value> {
     let mut found = Vec::new();
+    // Gateways: one that does not answer costs a second of traffic every time it is retried.
+    for (family, flag) in [(4, "-4"), (6, "-6")] {
+        if let (Some(routes), Some(neighbours)) = (command_text("ip", &[flag, "route", "show", "default"]), command_text("ip", &[flag, "neigh", "show"])) {
+            let (dead, all) = dead_gateways(&routes, &neighbours);
+            if all > 0 {
+                let level = if dead.is_empty() { "ok" } else if dead.len() == all { "bad" } else { "warn" };
+                found.push(finding("gateway", "", level, json!({"family": family, "dead": dead, "all": all}), None));
+            }
+        }
+    }
+    if let Some((level, value)) = crate::dashboard::certificate_check(Path::new(crate::dashboard::DEFAULT_STATE_DIR)) {
+        found.push(finding("certificate", "", level, value, None));
+    }
     // Time: TLS certificates and the tunnels' replay windows need a correct clock.
     if let Ok(out) = Command::new("timedatectl").args(["show", "-p", "NTPSynchronized", "--value"]).output()
         && out.status.success()
@@ -171,6 +255,15 @@ pub fn health(store: &Store) -> Result<Value> {
     if configs.iter().any(|(_, v, _)| v.get("tun").is_some_and(|t| !t.is_null())) {
         let on = proc_text("/proc/sys/net/ipv4/ip_forward").as_deref() == Some("1");
         found.push(finding("ip_forward", "", if on { "ok" } else { "warn" }, on, None));
+    }
+    // A UDP port on every address answers from one of them only.
+    let (v4, v6) = command_text("ip", &["-o", "addr", "show", "scope", "global"]).map(|text| global_addresses(&text)).unwrap_or_default();
+    for (name, _, config) in &configs {
+        for (addresses, is_v6) in [(&v4, false), (&v6, true)] {
+            if addresses.len() > 1 && udp_on_every_address(config, is_v6) {
+                found.push(finding("listen_address", name, "warn", json!({"addresses": addresses, "answers_from": answering_address(is_v6)}), None));
+            }
+        }
     }
     for (name, _, config) in &configs {
         tunnel_checks(store, name, config, ufw.as_deref(), &mut found);
@@ -316,6 +409,48 @@ fn dir_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_that_does_not_answer_is_found_in_every_route_shape() {
+        // The multipath shape seen on a real server: the real gateway and a link-local one learned
+        // from router announcements that never answers.
+        let routes = "default proto static metric 1024 pref medium\n\tnexthop via 2001:db8:41a::1 dev eth0 weight 1 onlink \n\tnexthop via fe80::fa0f:6fff:fe40:4cef dev eth0 weight 1 \ndefault proto static metric 1024 pref medium\n\tnexthop via fe80::fa0f:6fff:fe40:4cef dev eth0 weight 1 \n";
+        let neighbours = "fe80::fa0f:6fff:fe40:4cef dev eth0 router FAILED \n2001:db8:41a::1 dev eth0 lladdr f8:0f:6f:40:4c:ef router REACHABLE \n";
+        assert_eq!(dead_gateways(routes, neighbours), (vec!["fe80::fa0f:6fff:fe40:4cef".to_string()], 2));
+        // One healthy gateway, in the single-line shape; a neighbour that is only stale is fine.
+        let one = "default via 203.0.113.1 dev eth0 proto static onlink \n";
+        assert_eq!(dead_gateways(one, "203.0.113.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff STALE\n"), (vec![], 1));
+        assert_eq!(dead_gateways(one, "203.0.113.1 dev eth0 INCOMPLETE\n"), (vec!["203.0.113.1".to_string()], 1));
+        // A gateway never used has no neighbour entry: unknown is not dead. No route, no gateways.
+        assert_eq!(dead_gateways(one, ""), (vec![], 1));
+        assert_eq!(dead_gateways("", ""), (vec![], 0));
+    }
+
+    #[test]
+    fn the_servers_own_addresses_are_listed_without_container_bridges() {
+        let text = "2: eth0    inet 203.0.113.96/24 brd 203.0.113.255 scope global eth0\\       valid_lft forever preferred_lft forever\n\
+                    2: eth0    inet 198.51.100.145/24 brd 198.51.100.255 scope global eth0\\       valid_lft forever\n\
+                    2: eth0    inet6 2001:db8::2600/120 scope global \\       valid_lft forever\n\
+                    3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever\n\
+                    4: br-ece8b4612114    inet 172.18.0.1/16 scope global br-ece8b4612114\n";
+        let (v4, v6) = global_addresses(text);
+        assert_eq!(v4, ["203.0.113.96", "198.51.100.145"]);
+        assert_eq!(v6, ["2001:db8::2600"]);
+    }
+
+    #[test]
+    fn a_udp_port_on_every_address_is_noticed_per_family() {
+        let config = |listen: &str, transport: &str| -> Config {
+            crate::manager::plan::check(&json!({"mode": "server", "tunnel_key": crate::tunnel_key::TunnelKey::generate().unwrap().display(),
+                "listeners": [{"addr": listen, "transport": transport, "maps": [{"type": "tcp", "bind": "127.0.0.1:9392", "target": "127.0.0.1:9392"}]}]}))
+            .unwrap()
+        };
+        assert!(udp_on_every_address(&config("0.0.0.0:7000", "fec-udp"), false));
+        assert!(!udp_on_every_address(&config("0.0.0.0:7000", "fec-udp"), true));
+        assert!(udp_on_every_address(&config("[::]:7000", "kcp"), true));
+        assert!(!udp_on_every_address(&config("203.0.113.96:7000", "fec-udp"), false), "one address only");
+        assert!(!udp_on_every_address(&config("0.0.0.0:7000", "tcp"), false), "TCP answers from the address it was reached on");
+    }
 
     #[test]
     fn firewall_rules_are_read_from_ufw_status() {

@@ -982,7 +982,12 @@ impl Ops for DemoOps {
             "web-wss" => serde_json::json!({"text": "443, 8443", "protocol": "tcp", "several_addresses": false, "proxy_protocol": 2}),
             _ => serde_json::Value::Null,
         };
-        Ok(serde_json::json!({"ports": ports, "quota": {"limit_gb": if name == "game-fec" { 500 } else { 0 }, "period_days": 30},
+        let tunnel_ports = match name {
+            "game-fec" => serde_json::json!([{"transport": "fec-udp", "port": 4443, "fixed": false}]),
+            "web-wss" => serde_json::json!([{"transport": "wss", "port": 8443, "fixed": false}]),
+            _ => serde_json::json!([{"transport": "tcp", "port": 7000, "fixed": false}]),
+        };
+        Ok(serde_json::json!({"ports": ports, "tunnel_ports": tunnel_ports, "quota": {"limit_gb": if name == "game-fec" { 500 } else { 0 }, "period_days": 30},
                               "settings": settings, "can_undo": name == "web-wss", "restart_hours": if name == "web-wss" { 24 } else { 0 }}))
     }
 

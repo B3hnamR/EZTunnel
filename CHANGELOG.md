@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.14.0 (2026-12-09)
+
+- Added a **Monitor** page to the dashboard for this server and every joined server: processor
+  history, load average, each core and time spent waiting for the disk; memory and swap; disk read
+  and write speed and space used; network received and sent; and the top processes by processor or
+  memory. It shows the live view, 24 hours, 7 days or 30 days. The live view is now kept by the
+  dashboard server, so it survives a reload and is the same in every browser.
+- Dashboard **Tunnels** page: search by name, transport, link, port or exit; filters for problems,
+  stopped, failover, traffic limit and game tunnels; start, stop, restart or delete several tunnels
+  (and their other ends) at once; and **Copy** to open the New tunnel form filled in from an
+  existing tunnel.
+- **Change the tunnel port** after a tunnel exists: **Manage tunnels → Change tunnel port** in the
+  terminal manager (run it on both servers), and a **Tunnel port** section in the dashboard's edit
+  screen that changes both ends together and puts this end back if the other end fails. A port
+  already used by a forwarded port, SOCKS5, game mode or another carrier is refused.
+- Failover: **Use all transports at once** (`failover.spread`, server side, default off) shares new
+  users across every healthy transport in proportion to the speed each one delivers. It helps when
+  a filter slows one transport, and costs speed when none is slowed. The dashboard explains when to
+  turn it on; the terminal manager asks.
+- Joining a server to the dashboard: when HTTPS to the dashboard is blocked, the agent tries plain
+  TCP and then UDP on the same port, stays on the first that works and says why the others failed.
+  A dead link is noticed within about 35 seconds. `eztunnel agent status` shows the way in use.
+- Dashboard on a server with several addresses: choose the address other servers use under
+  **Settings → Address of this server** or with `eztunnel dashboard address [IP|auto]`. Join codes,
+  join commands and the New tunnel form use it. Setup and the Servers page say which address is
+  used when there are several, and the New tunnel form offers the other server's addresses.
+- New health warnings: the server's default gateway does not answer; a KCP or FEC-UDP port listens
+  on every address of a server that has several, so replies may leave from the wrong one; the
+  dashboard's certificate expired or could not be renewed.
+- First-run guidance on the dashboard: an empty dashboard shows the two steps to the first tunnel.
+- The KCP `nodelay` timer is now off by default for `kcp`, `fec-udp` and Parallax packet mode (game
+  mode keeps it). It resent packets that were not lost: measured overhead fell from about 36% to 13%
+  on `kcp`, and from 53-68% to 30-36% on Parallax packet mode, with no loss of speed. A configured
+  `nodelay` still wins.
+- Encrypted records are sent with their length in one write, so TCP-based transports send fewer
+  small packets.
+- The automatic `memory_budget_mb` on a server with 1 GiB of memory or less is now an eighth of it
+  (32 to 128 MiB) instead of a quarter.
+- Dashboard: the edit screen is easier to read, and its buttons no longer stay on "Saving…" after a
+  save.
+- A tunnel whose program file the service account cannot run (for example under `/root`) now says
+  so and names a place to keep it, instead of blaming the configuration.
+- Deleting a tunnel no longer leaves its lock file behind.
+
 ## 0.13.0 (2026-11-21)
 
 - Added **failover**: one tunnel with several transports in order behind the same user ports and

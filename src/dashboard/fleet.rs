@@ -28,6 +28,8 @@ pub const JOIN_VALID: Duration = Duration::from_secs(10 * 60);
 const MAX_TOKENS: usize = 32;
 /// The first message after the handshake must arrive within this time.
 const FIRST_MESSAGE: Duration = Duration::from_secs(15);
+/// The dashboard sends every agent a message at least this often.
+const HEARTBEAT: Duration = Duration::from_secs(10);
 /// An agent that sent nothing for this long is shown as offline.
 pub const OFFLINE_AFTER: u64 = 20;
 
@@ -356,7 +358,9 @@ impl Fleet {
             self.save_registry(&registry)?;
             event("server_joined", format!("{name} ({id})"));
         }
-        writer.send(&json!({"type": "welcome", "id": id})).await?;
+        // `heartbeat` promises a message at least this often, so an agent on a route that went
+        // silent notices and looks for another way; an agent from before it ignores the field.
+        writer.send(&json!({"type": "welcome", "id": id, "heartbeat": HEARTBEAT.as_secs()})).await?;
         let history = self.history(&id).context("open the server's history")?;
 
         // Complete frames outside select: losing a select branch must not discard bytes.
@@ -388,6 +392,8 @@ impl Fleet {
         }
         let mut waiting: HashMap<u64, (oneshot::Sender<Value>, Option<Hold>)> = HashMap::new();
         let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+        // The welcome just sent counts as the first one.
+        let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
         let ended = loop {
             // Expired reads need no reply state. Dispatched mutations keep their guard until
             // their real response or disconnect, rather than unlocking on an HTTP timeout.
@@ -448,6 +454,14 @@ impl Fleet {
                     }
                 }
                 _ = cleanup.tick() => {}
+                _ = heartbeat.tick() => {
+                    // Agents skip every message that is not a request, old ones included.
+                    match tokio::time::timeout(Duration::from_secs(30), writer.send(&json!({"type": "ping"}))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => break format!("{error:#}"),
+                        Err(_) => break "agent write timed out".to_string(),
+                    }
+                }
                 _ = &mut close_rx => break "removed".to_string(),
             }
         };

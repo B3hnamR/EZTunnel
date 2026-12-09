@@ -708,6 +708,20 @@ impl Pool {
     /// Whether the sessions are more than three quarters full of streams. Per-address limits are
     /// only enforced then: while there is room anybody may use it (many users behind one shared
     /// address are one address), and the last quarter is kept for addresses under their limit.
+    /// User connections open on the sessions that answer, for spreading users over carriers.
+    fn open_streams(&self) -> usize {
+        let entries = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|session| session.alive.load(Ordering::Acquire) && !session.suspect.load(Ordering::Acquire))
+            .map(|session| session.streams.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len())
+            .sum()
+    }
+
     fn crowded(&self) -> bool {
         let entries = self
             .sessions
