@@ -2,6 +2,8 @@ pub mod carrier;
 pub mod adaptive;
 pub mod packet_lane;
 pub mod port_hop;
+pub mod udp_hop;
+pub mod rate;
 pub mod gaming;
 pub mod transport_metrics;
 pub mod mirage;

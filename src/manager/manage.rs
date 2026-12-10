@@ -421,6 +421,9 @@ enum Action {
     Restart,
     Ports,
     TunnelPort,
+    Hopping,
+    MtuDiscovery,
+    SpeedLimit,
     Proxy,
     RawFirewall,
     Wire,
@@ -521,6 +524,13 @@ fn tunnel(store: &Store, name: &str) -> Result<()> {
         if tunnel_ports(&config).iter().any(|c| c.port.is_some() && !c.fixed) {
             add(Action::TunnelPort, "Change tunnel port   (between the two servers)");
         }
+        if super::plan::has_udp_options(&config) {
+            add(Action::Hopping, &hopping_label(&config));
+            add(Action::MtuDiscovery, &mtu_discovery_label(&config));
+        }
+        if is_server && (has_maps || config["socks5"].is_string()) {
+            add(Action::SpeedLimit, &speed_label(&config));
+        }
         if is_server && has_tcp_maps(&config) {
             add(Action::Proxy, &proxy_label(&config));
         }
@@ -591,6 +601,9 @@ fn tunnel(store: &Store, name: &str) -> Result<()> {
                 Action::Restart => service::install(store, name).map(|()| ui::ok("Restarted")),
                 Action::Ports => change_ports(store, name, &config),
                 Action::TunnelPort => change_tunnel_port(store, name, &config),
+                Action::Hopping => change_hopping(store, name, &config),
+                Action::MtuDiscovery => toggle_mtu_discovery(store, name, &config),
+                Action::SpeedLimit => change_speed_limit(store, name, &config),
                 Action::Proxy => change_proxy_protocol(store, name, &config),
                 Action::RawFirewall => toggle_raw_firewall(store, name),
                 Action::Wire => toggle_wire_version(store, name, &config),
@@ -1243,6 +1256,182 @@ fn change_tunnel_port(store: &Store, name: &str, config: &Value) -> Result<()> {
         ],
     );
     Ok(())
+}
+
+
+/// Whether this end listens for the other server (and so binds the hopping ports).
+fn listens(config: &Value) -> bool {
+    (config["mode"] == "server") != (config["server_dials"] == true)
+}
+
+fn hopping_label(config: &Value) -> String {
+    match super::plan::hopping_of(config) {
+        Some((first, last)) => format!("Port hopping: on, ports {first}-{last}   (change or turn off)"),
+        None => "Port hopping: off   (move between UDP ports against throttling)".into(),
+    }
+}
+
+fn mtu_discovery_label(config: &Value) -> String {
+    if super::plan::mtu_discovery_of(config) == Some(true) {
+        "MTU discovery: on   (turn off)".into()
+    } else {
+        "MTU discovery: off   (find the largest packet that gets through)".into()
+    }
+}
+
+/// Terminal: turns port hopping on or off, or changes its ports. Both servers need the same.
+fn change_hopping(store: &Store, name: &str, config: &Value) -> Result<()> {
+    ui::heading("Port hopping", "FEC-UDP and KCP");
+    let current = super::plan::hopping_of(config);
+    let port = tunnel_ports(config).first().and_then(|c| c.port).unwrap_or(0);
+    let listening = listens(config);
+    let wanted = super::wizard::ask_hopping(port, listening && store.system, current)?;
+    if wanted == current {
+        ui::info("No changes.");
+        return Ok(());
+    }
+    let mut edited = config.clone();
+    super::plan::set_hopping(&mut edited, wanted)?;
+    super::plan::check(&edited).context("port hopping is not valid here")?;
+    let what = match wanted {
+        Some((first, last)) => format!("port hopping over {first}-{last}"),
+        None => "port hopping off".into(),
+    };
+    if !ui::confirm(&format!("Save {what} and restart this tunnel?"), true)? {
+        return Ok(());
+    }
+    save_and_restart(store, name, &edited)?;
+    if store.system && listening && wanted.is_some() {
+        super::wizard::offer_firewall(store, name)?;
+    }
+    ui::boxed(
+        "On the other server",
+        &[
+            format!("Run  {}  → Manage tunnels → this tunnel", ui::accent("sudo eztunnel")),
+            match wanted {
+                Some((first, last)) => format!("Port hopping → on, ports {}", ui::bold(&format!("{first}-{last}"))),
+                None => "Port hopping → off".into(),
+            },
+            "The tunnel is down until both servers match.".into(),
+        ],
+    );
+    Ok(())
+}
+
+/// Terminal: turns MTU discovery on or off.
+fn toggle_mtu_discovery(store: &Store, name: &str, config: &Value) -> Result<()> {
+    ui::heading("MTU discovery", "FEC-UDP and KCP");
+    ui::note(
+        "Before each connection, the end that connects tries packets of several sizes and uses the\n\
+         largest one that gets through both ways (never more than the configured MTU). It helps on\n\
+         paths that silently drop full-size packets, where the tunnel connects but stalls.\n\
+         Turn it on on both servers; a server before 0.15.0 does not answer, and the configured\n\
+         MTU is then used as before.",
+    );
+    let on = super::plan::mtu_discovery_of(config) == Some(true);
+    if !ui::confirm(&format!("Turn MTU discovery {} and restart this tunnel?", if on { "off" } else { "on" }), true)? {
+        return Ok(());
+    }
+    let mut edited = config.clone();
+    super::plan::set_mtu_discovery(&mut edited, !on)?;
+    super::plan::check(&edited)?;
+    save_and_restart(store, name, &edited)
+}
+
+fn speed_label(config: &Value) -> String {
+    let (down, up) = super::plan::speed_of(&config["speed_limit"]);
+    let ports = config["listeners"][0]["maps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|map| map["speed_limit"].is_object())
+        .count();
+    if down == 0.0 && up == 0.0 && ports == 0 {
+        "Speed limit: none   (cap the tunnel or a port)".into()
+    } else {
+        let mut parts = Vec::new();
+        if down > 0.0 || up > 0.0 {
+            parts.push(format!("tunnel {} down / {} up", super::plan::speed_text(down), super::plan::speed_text(up)));
+        }
+        if ports > 0 {
+            parts.push(format!("{ports} {} capped", if ports == 1 { "port" } else { "ports" }));
+        }
+        format!("Speed limit: {}", parts.join(", "))
+    }
+}
+
+/// Asks for a speed in Mbit/s (0 = no limit).
+fn ask_speed(prompt: &str, current: f64) -> Result<f64> {
+    let default = if current == 0.0 { "0".to_string() } else { format!("{current}") };
+    let text = ui::ask(&format!("{prompt} (Mbit/s, 0 = no limit)"), Some(&default), |text: &String| {
+        match text.trim().parse::<f64>() {
+            Ok(value) if value == 0.0 || (0.1..=100_000.0).contains(&value) => Ok(()),
+            _ => Err("0, or 0.1 to 100000".to_string()),
+        }
+    })?;
+    Ok(text.trim().parse::<f64>().unwrap_or(0.0))
+}
+
+/// Terminal: the speed limits of the whole tunnel and of each forwarded port (Iran server).
+fn change_speed_limit(store: &Store, name: &str, config: &Value) -> Result<()> {
+    ui::heading("Speed limit", "on this server, for the users");
+    ui::note(
+        "Caps what users get through this tunnel, in megabits per second, separately for download\n\
+         (to the users) and upload (from them). The tunnel's cap covers the forwarded ports and\n\
+         SOCKS5 together; a port's own cap applies on top of it. TCP slows down to the cap; UDP\n\
+         over it is dropped. Game mode's direct UDP and SOCKS5 UDP are not capped.",
+    );
+    let mut edited = config.clone();
+    let mut cursor = 0;
+    loop {
+        let (down, up) = super::plan::speed_of(&edited["speed_limit"]);
+        let mut labels = vec![format!(
+            "{:<30} {} down / {} up",
+            "Whole tunnel",
+            super::plan::speed_text(down),
+            super::plan::speed_text(up)
+        )];
+        let maps: Vec<Value> = edited["listeners"][0]["maps"].as_array().cloned().unwrap_or_default();
+        for map in &maps {
+            let (down, up) = super::plan::speed_of(&map["speed_limit"]);
+            labels.push(format!(
+                "{:<30} {} down / {} up",
+                format!("Port {} ({})", map["bind"].as_str().unwrap_or("?"), map["type"].as_str().unwrap_or("?")),
+                super::plan::speed_text(down),
+                super::plan::speed_text(up)
+            ));
+        }
+        labels.push("Save".into());
+        labels.push("← Back without saving".into());
+        let Some(choice) = ui::choose("Speed limit", &labels, cursor)? else {
+            return Ok(());
+        };
+        cursor = choice;
+        if choice == labels.len() - 1 {
+            return Ok(());
+        }
+        if choice == labels.len() - 2 {
+            break;
+        }
+        let holder = if choice == 0 {
+            &mut edited
+        } else {
+            &mut edited["listeners"][0]["maps"][choice - 1]
+        };
+        let (down, up) = super::plan::speed_of(&holder["speed_limit"]);
+        let down = ask_speed("Download", down)?;
+        let up = ask_speed("Upload", up)?;
+        super::plan::set_speed(holder, down, up);
+    }
+    if edited == *config {
+        ui::info("No changes.");
+        return Ok(());
+    }
+    super::plan::check(&edited)?;
+    if !ui::confirm("Save the speed limits and restart this tunnel?", true)? {
+        return Ok(());
+    }
+    save_and_restart(store, name, &edited)
 }
 
 fn edit_file(store: &Store, name: &str) -> Result<()> {

@@ -987,7 +987,23 @@ impl Ops for DemoOps {
             "web-wss" => serde_json::json!([{"transport": "wss", "port": 8443, "fixed": false}]),
             _ => serde_json::json!([{"transport": "tcp", "port": 7000, "fixed": false}]),
         };
-        Ok(serde_json::json!({"ports": ports, "tunnel_ports": tunnel_ports, "quota": {"limit_gb": if name == "game-fec" { 500 } else { 0 }, "period_days": 30},
+        // FEC-UDP has port hopping and MTU discovery; the ports' ends have speed limits.
+        let carrier = match name {
+            "game-fec" => serde_json::json!({"transport": "fec-udp", "hopping": {"on": true, "first": 4444, "last": 4475}, "mtu_discovery": true}),
+            "web-wss" => serde_json::json!({"transport": "wss"}),
+            _ => serde_json::json!({"transport": "tcp"}),
+        };
+        let speed_limit = match name {
+            "game-fec" => serde_json::json!({"download": 0, "upload": 0, "ports": [
+                {"bind": "0.0.0.0:9392", "type": "tcp", "download": 0, "upload": 0},
+                {"bind": "0.0.0.0:9392", "type": "udp", "download": 20, "upload": 5}]}),
+            "web-wss" => serde_json::json!({"download": 200, "upload": 50, "ports": [
+                {"bind": "0.0.0.0:443", "type": "tcp", "download": 0, "upload": 0},
+                {"bind": "0.0.0.0:8443", "type": "tcp", "download": 0, "upload": 0}]}),
+            _ => serde_json::Value::Null,
+        };
+        Ok(serde_json::json!({"ports": ports, "tunnel_ports": tunnel_ports, "carrier": carrier, "speed_limit": speed_limit,
+                              "quota": {"limit_gb": if name == "game-fec" { 500 } else { 0 }, "period_days": 30},
                               "settings": settings, "can_undo": name == "web-wss", "restart_hours": if name == "web-wss" { 24 } else { 0 }}))
     }
 

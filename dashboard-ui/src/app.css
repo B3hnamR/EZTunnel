@@ -629,6 +629,9 @@ dialog.edit-panel{width:min(760px,calc(100vw - 32px))}
 .ed-sec>header h3{flex:1;font-size:14px}
 .ed-sec>header .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:pop .3s var(--spring) backwards}
 .ed-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.spd-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(0,1fr);gap:8px 12px;align-items:center}
+.spd-grid .flabel{margin:0}
+.spd-name{font-size:.9rem;overflow-wrap:anywhere}
 .ed-off{color:var(--text-2);font-size:13px}
 .ed-find{position:relative;margin:12px 16px 4px}
 .ed-find .i{position:absolute;inset-inline-start:12px;top:50%;transform:translateY(-50%);color:var(--text-3)}
@@ -921,6 +924,9 @@ dialog .ct-list button{min-height:36px}
   .foot{grid-template-columns:1fr;justify-items:start;gap:12px}.foot-links{justify-content:flex-start;margin-inline-start:-10px}
   .top{margin:-16px -16px 16px;padding:12px 16px}
   .ed-grid{grid-template-columns:1fr}
+  .spd-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .spd-grid>.flabel:first-child{display:none}
+  .spd-name{grid-column:1/-1;margin-top:4px}
   .nt-route{grid-template-columns:1fr}.nt-wire{display:none}
   .top h1{font-size:20px;line-height:28px}
   .strip{grid-template-columns:1fr}.strip>*+*{border-inline-start:0;border-top:1px solid var(--line)}.strip .gauges{grid-row:auto;gap:12px}.ring{width:68px;height:68px}

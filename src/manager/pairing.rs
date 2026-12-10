@@ -99,6 +99,12 @@ pub struct Pairing {
     /// tunnel port). Empty for a tunnel with one carrier.
     #[serde(rename = "b", default, skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<(Transport, u16)>,
+    /// FEC-UDP and KCP: port hopping over (first, last).
+    #[serde(rename = "j", default, skip_serializing_if = "Option::is_none")]
+    pub hopping: Option<(u16, u16)>,
+    /// KCP: MTU discovery is on at the creating end.
+    #[serde(rename = "kd", default, skip_serializing_if = "std::ops::Not::not")]
+    pub kcp_mtu_discovery: bool,
 }
 
 /// A failover tunnel's backup carriers (every one after the first), from its configuration.
@@ -409,6 +415,8 @@ pub fn from_config(
         game: game_of(config),
         ipv6: is_ipv6(config),
         low_delay: entry["fec"]["profile"].as_str() == Some("gaming"),
+        hopping: super::plan::hopping_of(config),
+        kcp_mtu_discovery: transport == Transport::Kcp && entry["kcp"]["mtu_discovery"] == true,
         // Both only mean something on the side that dials; on a listener they are not in effect,
         // and sending them would switch them on at the other end without anyone asking.
         tls_fragment: creator_dials && entry["tls_fragment"]["enabled"].as_bool().unwrap_or(false),
@@ -553,6 +561,11 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
         plan.game = Some(super::plan::GamePlan { port, copies, iran_host });
     }
     plan.low_delay = pairing.low_delay && plan.transport == Transport::FecRaw;
+    plan.hopping = pairing.hopping.filter(|_| super::plan::uses_udp(plan.transport));
+    if let Some((first, last)) = plan.hopping {
+        ensure!(first >= 1024 && last >= first && last - first < 256, "the code's port hopping range is not valid");
+    }
+    plan.kcp_mtu_discovery = pairing.kcp_mtu_discovery;
     if pairing.ipv6 {
         plan.ipv6 = true;
         plan.listen_on_both_families();
@@ -1025,6 +1038,69 @@ mod tests {
         // An IPv4 tunnel says nothing of IPv6.
         let plain = plan(Side::Iran, Direction::Reverse, Transport::Tcp).to_json().unwrap();
         assert!(!is_ipv6(&plain));
+    }
+
+    #[test]
+    fn port_hopping_and_kcp_mtu_discovery_travel() {
+        for transport in [Transport::FecUdp, Transport::Kcp] {
+            for direction in [Direction::Reverse, Direction::Direct] {
+                let mut creator = plan(Side::Iran, direction, transport);
+                creator.hopping = Some((40000, 40015));
+                let config = creator.to_json().unwrap();
+                check(&config).unwrap_or_else(|e| panic!("{transport:?}: {e:#}"));
+                assert_eq!(super::super::plan::hopping_of(&config), Some((40000, 40015)));
+                if transport == Transport::Kcp {
+                    assert_eq!(super::super::plan::mtu_discovery_of(&config), Some(true), "new KCP tunnels probe");
+                }
+                let code = encode(&from_config(&config, Some("198.51.100.1".into()), None).unwrap()).unwrap();
+                let (mut other, missing) = to_plan(&decode(&code).unwrap()).unwrap();
+                if missing.ports {
+                    other.ports = parse_ports("443").unwrap();
+                }
+                assert_eq!(other.hopping, Some((40000, 40015)));
+                let config = other.to_json().unwrap();
+                check(&config).unwrap_or_else(|e| panic!("{e:#}"));
+                assert_eq!(super::super::plan::hopping_of(&config), Some((40000, 40015)));
+                assert_eq!(super::super::plan::mtu_discovery_of(&config), Some(true));
+            }
+        }
+        // An older KCP tunnel without discovery: the other end keeps it off too.
+        let mut creator = plan(Side::Iran, Direction::Reverse, Transport::Kcp);
+        creator.kcp_mtu_discovery = false;
+        let config = creator.to_json().unwrap();
+        assert_eq!(super::super::plan::mtu_discovery_of(&config), Some(false));
+        let code = encode(&from_config(&config, Some("198.51.100.1".into()), None).unwrap()).unwrap();
+        let (other, _) = to_plan(&decode(&code).unwrap()).unwrap();
+        assert!(!other.kcp_mtu_discovery);
+    }
+
+    #[test]
+    fn udp_options_and_speed_limits_are_edited_in_place() {
+        use super::super::plan::{has_udp_options, mtu_discovery_of, set_hopping, set_mtu_discovery, set_speed, speed_of, speed_text};
+        let mut config = plan(Side::Iran, Direction::Reverse, Transport::FecUdp).to_json().unwrap();
+        assert!(has_udp_options(&config));
+        assert_eq!(mtu_discovery_of(&config), Some(true), "FEC-UDP probes unless turned off");
+        set_mtu_discovery(&mut config, false).unwrap();
+        assert_eq!(config["listeners"][0]["fec"]["mtu_discovery"], false);
+        set_mtu_discovery(&mut config, true).unwrap();
+        assert!(config["listeners"][0].get("fec").is_none(), "the default is not written");
+        set_hopping(&mut config, Some((41000, 41007))).unwrap();
+        check(&config).unwrap();
+        assert_eq!(super::super::plan::hopping_of(&config), Some((41000, 41007)));
+        set_hopping(&mut config, None).unwrap();
+        assert_eq!(super::super::plan::hopping_of(&config), None);
+        set_speed(&mut config, 50.0, 0.0);
+        assert_eq!(speed_of(&config["speed_limit"]), (50.0, 0.0));
+        let mut map = config["listeners"][0]["maps"][0].clone();
+        set_speed(&mut map, 2.5, 1.0);
+        config["listeners"][0]["maps"][0] = map;
+        check(&config).unwrap();
+        set_speed(&mut config, 0.0, 0.0);
+        assert!(config.get("speed_limit").is_none());
+        assert_eq!(speed_text(2.5), "2.5 Mbit/s");
+        assert_eq!(speed_text(50.0), "50 Mbit/s");
+        let tcp = plan(Side::Iran, Direction::Reverse, Transport::Tcp).to_json().unwrap();
+        assert!(!has_udp_options(&tcp));
     }
 
     #[test]

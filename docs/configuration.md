@@ -95,6 +95,61 @@ does not pace plain KCP. It complements window/resend settings rather than
 changing wire framing. Measure loaded latency/throughput before enabling it;
 sharing an underlying KCP crate does not imply sharing this wrapper's scheduler.
 
+### Adaptive FEC
+
+The FEC carriers send one parity packet for every 10 data packets, which repairs one lost packet
+in the group. On a path that loses packets in bursts, groups often lose two or more, and those wait
+for KCP to resend them. With `fec.parity_max` above 1 (default 4) each receiver reports once a
+second how many groups lost 0, 1, 2, 3 or more packets, and the sender adds 1 to 3 extra parity
+packets per group. Each extra one costs about a tenth more packets, so it is added only while it
+would repair at least 3 in 100 groups (those that lost exactly one packet more than the parity in
+use covers); on a path whose losses come in long bursts it adds none, since a resend is needed
+there anyway. It removes one again after 10 calm reports in a row, and adds none on a clean path.
+Each change is logged (`fec: extra parity per group of 10 changed`) with the share of groups that
+lost 1, 2, 3 or more packets. Any `n` lost data packets
+of a group are repaired by any `n` of its parity packets. A sender that hears no reports (a server
+before 0.15.0) sends no extra parity, and an older receiver ignores the extra packets and the
+reports, so mixed versions keep working as before. `fec.parity_max: 1` turns it off.
+
+### Port hopping (FEC-UDP and KCP)
+
+```json
+"fec": { "hopping": { "enabled": true, "first_port": 40000, "last_port": 40031 } }
+```
+
+On `kcp` the same block goes in `kcp.hopping`. The listening server also listens on every port from
+`first_port` to `last_port` (1 to 256 ports from 1024 up; both 0 = the 32 ports after the tunnel
+port). The other end sends from a new local port to a new port of the range after a random time
+between `every_min_sec` and `every_max_sec` (default 30 and 120; both 0 = only when the path
+stalls), and at once when it hears nothing back for `stall_ms` (default 3000) while sending. A
+filter that throttles or blocks one long UDP flow then only sees short ones. Between moves it is as
+fast as without hopping; each move costs a short dip while the new port gets going (on the test
+link, moves every 20 to 40 seconds cost about 15% of the speed of long downloads), so leave it off
+where UDP is not slowed down over time.
+
+Every packet carries a 24-byte trailer: a random session id, a counter and a tag computed with a
+key derived from `tunnel_key`. The server answers each session from the port of its newest
+authenticated packet, to the address it came from; a packet with an old counter or a wrong tag is
+dropped, so a replayed packet cannot move the answers elsewhere. Without the right key nothing gets
+through, and FEC-UDP needs no knock with hopping. Both ends need it, with the same ports, and
+`tunnel_key`; both servers need 0.15.0 or later. Open the whole range on the listening server's
+firewall (the manager offers to).
+
+### MTU discovery (FEC-UDP and KCP)
+
+Before a session starts, the end that connects sends probes of several sizes, from the configured
+MTU down to 600 bytes. The server answers each with a packet of the same size, so a size that comes
+back works both ways. The largest one that came back is used for the session, by both ends, and
+remembered for ten minutes; the configured MTU is never exceeded. It helps on paths that silently
+drop full-size packets, where a tunnel connects but stalls on the first large transfer.
+
+`fec.mtu_discovery` is on by default for `fec-udp`. A server before 0.15.0 does not answer, so the
+configured MTU is used as before, after waiting about 1.5 seconds once per ten minutes.
+`kcp.mtu_discovery` is off by default and on in KCP tunnels created by 0.15.0 or later: a plain KCP
+server before 0.15.0 would take a probe for a new session. The probes leave from a socket of their
+own, so even then the tunnel's own session is not affected. A KCP end with hopping or MTU discovery
+runs on EZTunnel's own packet path; its packets are the same KCP packets as before.
+
 The raw carriers (`fec-raw`, `fec-raw-gaming`, `tun`) accept `raw.profile` (`tcp`, `udp`, `icmp`, `gre`, `ipip`, `raw`, `dns`), required real `peer_ip`, optional interface/local address/next-hop settings, `l4_port`, socket buffers, `proto58_mode`, and optional `spoof_src_ip`/`spoof_dst_ip`. proto58 mode and spoof settings are mutually exclusive. Raw carriers use one configured peer and connection pool one. `addr` is configuration metadata; the actual raw peer is `raw.peer_ip`. The manager derives consistent endpoint metadata.
 
 ## TUN settings
@@ -197,6 +252,8 @@ Generated from `eztunnel settings`, which prints this list as JSON (name, defaul
 | `kcp.resend_burst` | each `paths[]` entry | client | 128 packets | 0..8192 | Plain kcp: most packets resent at once (per `kcp.interval_ms`) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
 | `fec.resend_burst` | each `listeners[]` entry | server | 128 packets | 0..8192 | FEC: most packets resent at once (per interval) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
 | `fec.resend_burst` | each `paths[]` entry | client | 128 packets | 0..8192 | FEC: most packets resent at once (per interval) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
+| `fec.parity_max` | each `listeners[]` entry | server | 4 packets | 1..4 | FEC: most parity packets per group of 10. Above 1, extra parity is added while the other end reports losses one parity cannot repair (see [Adaptive FEC](#adaptive-fec)). 1 = always one. Both ends need 0.15.0 or later for extra parity. |
+| `fec.parity_max` | each `paths[]` entry | client | 4 packets | 1..4 | FEC: most parity packets per group of 10. Above 1, extra parity is added while the other end reports losses one parity cannot repair (see [Adaptive FEC](#adaptive-fec)). 1 = always one. Both ends need 0.15.0 or later for extra parity. |
 | `xhttp.max_requests` | each `listeners[]` entry | server | 256 connections | 1..65536 | XHTTP: simultaneous HTTP connections accepted. |
 | `xhttp.max_sessions_per_ip` | each `listeners[]` entry | server | 0 (no limit) | 0..65536 | XHTTP: most simultaneous sessions from one source address, counted for the whole life of the session. Behind a CDN every user shares a few edge addresses: leave it at 0 there. |
 | `fec.max_peers_per_ip` | each `listeners[]` entry | server | 64 conversations | 0..4096 | FEC: most conversations (one per client connection) one source address may have at once; 0 = no limit. |
@@ -306,6 +363,24 @@ Mbit/s using 25, and `kcp` from 625 Mbit/s using 34 to 1460 using 10. A loopback
 expect smaller figures between real servers; the saving in CPU per GB is what carries over. On the two real test
 servers (88 ms apart, speeds of 80-90 Mbit/s) the tunnel process of `fec-udp` went from 113 % to 55 % of a core and
 that of `kcp` from 75 % to 48 %, with the same or better speed.
+
+### Speed limits
+
+```json
+"speed_limit": { "download_mbps": 100, "upload_mbps": 20 },
+"listeners": [{ "maps": [
+  { "type": "tcp", "bind": "0.0.0.0:443", "target": "127.0.0.1:443",
+    "speed_limit": { "download_mbps": 20 } }
+] }]
+```
+
+Set on the server the users connect to (the one with the forwarded ports or SOCKS5). The top-level
+`speed_limit` caps everything the tunnel carries for its users: the forwarded ports and SOCKS5
+together. A forwarded port's own `speed_limit` applies on top of it. Download is what goes to the
+users and upload what comes from them, in megabits per second; each is 0 (or absent) for no limit,
+or 0.1 to 100000. TCP slows down to the cap (the other side waits through the tunnel's flow
+control); a UDP datagram over the cap is dropped, as on a slower link. Up to a quarter of a second
+of the rate can go at once after a pause. Game mode's direct UDP path and SOCKS5 UDP are not capped.
 
 ### Planned restarts and the traffic quota
 

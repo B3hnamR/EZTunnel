@@ -550,6 +550,9 @@ pub async fn client_carrier(path: &ClientPath) -> Result<BoxIo> {
     ) {
         return crate::fec_carrier::connect(path).await;
     }
+    if path.transport == Transport::Kcp && path.kcp.own_path() {
+        return crate::fec_carrier::connect_kcp(path).await;
+    }
     if path.transport == Transport::Kcp {
         return Ok(Box::new(
             crate::kcp_carrier::connect(&path.addr, &path.kcp, path.local_address.as_deref())

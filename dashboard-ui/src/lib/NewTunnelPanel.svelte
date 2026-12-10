@@ -26,7 +26,7 @@
   const blank = () => ({
     name: "", iran: LOCAL, foreign: "", direction: "reverse", transport: "tcp", port: "", portTouched: false,
     address: "", addressTouched: false, carry: "ports", ports: "", protocol: "tcp", reach: "local", socks: "127.0.0.1:1080",
-    parallax_mode: "stream", speed: "default", tls_profile: "classic", tls_fragment: false, tcp_congestion: "", fec_pacer: false, pool: "4",
+    parallax_mode: "stream", speed: "default", tls_profile: "classic", tls_fragment: false, tcp_congestion: "", fec_pacer: false, hopping: false, pool: "4",
     game: false, game_port: "", game_copies: "3", iran_address: "", ipv6_transport: "tcp",
     fromCheck: false,
     // The tunnel these answers were copied from, when copying one.
@@ -118,7 +118,7 @@
   /** The carrier's own choices; speed mode also applies to Parallax in packet mode. */
   const opts = $derived(transportInfo?.options ?? {});
   const speedOn = $derived(Boolean(opts.speed || (opts.parallax && f.parallax_mode === "packet")));
-  const hasOpts = $derived(Boolean(opts.tls || opts.congestion || opts.pacer || opts.parallax || opts.speed || opts.game));
+  const hasOpts = $derived(Boolean(opts.tls || opts.congestion || opts.pacer || opts.parallax || opts.speed || opts.game || opts.hopping));
   const gameUdp = $derived(f.carry === "socks" || f.protocol !== "tcp");
   /** Only the choices the chosen carrier has go to the server, so a changed carrier sends none of the old ones. */
   function carrierOptions() {
@@ -131,6 +131,7 @@
     }
     if (opts.congestion && f.tcp_congestion) out.tcp_congestion = f.tcp_congestion;
     if (opts.pacer) out.fec_pacer = f.fec_pacer;
+    if (opts.hopping && f.hopping) out.hopping = true;
     if (opts.game && (f.game || kind === "game")) {
       out.game = true;
       if (/^\d+$/.test(plain(String(f.game_port)))) out.game_port = +plain(String(f.game_port));
@@ -508,6 +509,10 @@
                 {#if f.tls_fragment}<p class="small m0 ehelp warn-t">{t("ntTlsFragHelp")}</p>{/if}
               {/if}
               {#if opts.pacer}<label class="chk mt12"><input type="checkbox" bind:checked={f.fec_pacer} /><span>{t("ntPacer")}</span></label>{/if}
+              {#if opts.hopping}
+                <label class="chk mt12"><input type="checkbox" bind:checked={f.hopping} /><span>{t("ntHop")}</span></label>
+                <p class="muted small m0 ehelp">{t("ntHopHelp")}</p>
+              {/if}
               {#if opts.game}
                 <label class="chk mt12"><input type="checkbox" bind:checked={f.game} /><span>{t("ntGame")}</span></label>
                 <p class="muted small m0 ehelp">{t("ntGameHelp")}</p>

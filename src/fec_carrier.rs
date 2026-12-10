@@ -44,9 +44,35 @@ const TYPE_PARITY: u16 = 0xf2;
 /// byte is the kind, the high byte how many data shards (1..9) it covers. Versions before 0.8.4
 /// ignore it (they accept only 0xf1 and 0xf2), so they simply get no repair for those groups.
 const KIND_PARTIAL: u8 = 0xf3;
+/// Extra parity of a group (adaptive FEC): sent beside the group's own parity when the peer
+/// reports losses that one parity cannot repair. The low byte is the kind, the high byte the row
+/// (1..=3) in its upper four bits and how many data shards it covers (1..=10) in the lower four.
+/// It travels at the group's parity sequence number. Versions before 0.15.0 ignore it.
+const KIND_EXTRA: u8 = 0xf4;
+/// A loss report (adaptive FEC): how many groups the receiver saw lose 0, 1, 2, 3 or more of
+/// their shards. The low byte is the kind, the high byte the report's version. Versions before
+/// 0.15.0 ignore it, and a sender that never hears one never sends extra parity.
+const KIND_REPORT: u8 = 0xf5;
+const REPORT_VERSION: u8 = 1;
+/// Sequence number, kind, two spare bytes, conversation, groups and five loss counts.
+const REPORT_LEN: usize = 4 + 2 + 2 + 4 + 4 + 5 * 4;
+/// Most extra parity rows a group can have.
+const MAX_EXTRA: usize = 3;
 const PAWS: u32 = u32::MAX / SHARDS * SHARDS;
 // Row ten of V(11,10) * inverse(V(10,10)), GF(256), polynomial 0x11d.
 const PARITY_COEFFICIENTS: [u8; DATA] = [129, 150, 175, 184, 210, 196, 254, 232, 3, 2];
+// Rows eleven to thirteen of V(14,10) * inverse(V(10,10)) (the same construction, so row ten is
+// the parity above). Every square submatrix of rows ten to thirteen is invertible, so any
+// `n` lost data shards of a group, full or partial, are repaired by any `n` of its parities.
+const EXTRA_COEFFICIENTS: [[u8; DATA]; MAX_EXTRA] = [
+    [150, 129, 184, 175, 196, 210, 232, 254, 2, 3],
+    [191, 214, 98, 10, 6, 111, 223, 183, 5, 4],
+    [214, 191, 10, 98, 111, 6, 183, 223, 4, 5],
+];
+/// The coefficients of parity row `row`: 0 is the group's own parity, 1..=3 the extra ones.
+fn parity_row(row: usize) -> &'static [u8; DATA] {
+    if row == 0 { &PARITY_COEFFICIENTS } else { &EXTRA_COEFFICIENTS[row - 1] }
+}
 /// Groups the decoder keeps open. A shard delayed behind a few later groups must still find
 /// its group, or a repair it would allow is lost.
 const MAX_GROUPS: usize = 8;
@@ -91,6 +117,10 @@ pub struct FecOptions {
     /// for those few is sent, so a loss among them is repaired at once instead of waiting for a
     /// retransmission (the end of every transfer, and short requests and answers). 0 = off.
     pub partial_flush_ms: u64,
+    /// Most parity packets per group of 10 (1..=4). With more than 1, extra parity is added as
+    /// the peer reports losses that one parity cannot repair, and removed again once the losses
+    /// stop. Both ends need 0.15.0 or later for any extra parity to be sent; 1 = never.
+    pub parity_max: u8,
     /// Most packets resent at once (per interval) because their retransmission timer expired
     /// (0 = no limit). Without a limit a timeout resends the whole window in one burst.
     pub resend_burst: u32,
@@ -103,6 +133,16 @@ pub struct FecOptions {
     pub pacer: bool,
     pub adaptive: crate::adaptive::AdaptiveOptions,
     pub tcp_fallback: crate::packet_lane::Options,
+    /// FEC-UDP: moves between a range of ports now and then (see `udp_hop`). Both ends must have
+    /// it, with the same ports.
+    pub hopping: crate::udp_hop::Options,
+    /// FEC-UDP: before each session, finds the largest packet that gets through both ways (up to
+    /// `mtu`) and uses it, instead of losing every full-size packet on a path that carries less.
+    /// A server before 0.15.0 does not answer, and `mtu` is used as it is.
+    pub mtu_discovery: bool,
+    /// Plain KCP (the `kcp` carrier on this path): its settings, and no FEC envelope.
+    #[serde(skip)]
+    pub plain: Option<crate::config::KcpOptions>,
     #[serde(skip)]
     pub packet_lane_key: Option<crate::packet_lane::Key>,
     #[serde(skip)]
@@ -137,10 +177,14 @@ impl Default for FecOptions {
             knock_ttl_sec: 30,
             session_expire_sec: 60,
             partial_flush_ms: 10,
+            parity_max: 4,
             resend_burst: 128,
             pacer: false,
             adaptive: crate::adaptive::AdaptiveOptions::default(),
             tcp_fallback: crate::packet_lane::Options::default(),
+            hopping: crate::udp_hop::Options::default(),
+            mtu_discovery: true,
+            plain: None,
             packet_lane_key: None,
             parallax_lanes_key: None,
             lane_silence: None,
@@ -181,6 +225,7 @@ impl FecOptions {
         self.tuner.validate()?;
         self.adaptive.validate()?;
         self.tcp_fallback.validate()?;
+        self.hopping.validate()?;
         ensure!(!self.adaptive.enabled || (!self.pacer && self.tuner.mode == FecTunerMode::Off && self.congestion_control != Some(true)), "adaptive controller owns pacing/windows; disable fec.pacer, auto tuner and legacy congestion_control");
         ensure!(
             (5..=3600).contains(&self.peer_idle_sec)
@@ -200,6 +245,10 @@ impl FecOptions {
         ensure!(
             self.partial_flush_ms <= 1000,
             "fec partial_flush_ms must be 0..1000"
+        );
+        ensure!(
+            (1..=1 + MAX_EXTRA as u8).contains(&self.parity_max),
+            "fec parity_max must be 1..4"
         );
         ensure!(
             self.resend_burst <= 8192,
@@ -241,9 +290,38 @@ impl FecOptions {
         };
         // Reserve room for the optional authenticated hopping envelope before
         // constructing KCP/FEC shards. Never rely on a too-large raw send failing.
-        if raw && self.packet_hopping_enabled {mtu.saturating_sub(crate::port_hop::OVERHEAD).max(256)}else{mtu}
+        if raw && self.packet_hopping_enabled {mtu.saturating_sub(crate::port_hop::OVERHEAD).max(256)}
+        else if !raw && self.hopping.enabled {mtu.saturating_sub(crate::udp_hop::OVERHEAD).max(256)}
+        else{mtu}
+    }
+    /// Bytes the envelope puts in front of each KCP packet: none for plain KCP.
+    fn envelope_room(&self) -> usize {
+        if self.plain.is_some() { 0 } else { 8 }
+    }
+    /// The settings that carry a plain KCP tunnel on this path (port hopping or MTU discovery).
+    pub fn for_kcp(kcp: &crate::config::KcpOptions) -> Self {
+        Self {
+            mtu: kcp.mtu,
+            knock: false,
+            max_peers: kcp.max_sessions.clamp(1, 4096),
+            max_peers_per_ip: kcp.max_sessions_per_ip.min(4096),
+            socket_buf_bytes: kcp.socket_buf_bytes.clamp(256 * 1024, 64 * 1024 * 1024),
+            session_expire_sec: kcp.session_expire_sec,
+            peer_idle_sec: kcp.session_expire_sec.max(60),
+            partial_flush_ms: 0,
+            parity_max: 1,
+            hopping: kcp.hopping.clone(),
+            mtu_discovery: kcp.mtu_discovery,
+            plain: Some(kcp.clone()),
+            ..Self::default()
+        }
     }
     fn kcp(&self, raw: bool) -> KcpConfig {
+        if let Some(plain) = &self.plain {
+            let mut config = crate::kcp_carrier::configuration(plain);
+            config.mtu = self.envelope_mtu(false);
+            return config;
+        }
         let gaming = self.profile == FecProfile::Gaming;
         let cap = if gaming { 1024 } else { 8192 };
         let wnd_size = if self.tuner.mode == FecTunerMode::Auto {
@@ -323,6 +401,9 @@ enum NetworkSocket {
     },
     /// Parallax packet mode: packets over authenticated TCP lanes.
     Lanes(crate::parallax_lanes::Lanes),
+    /// FEC-UDP or KCP with port hopping.
+    HopClient(crate::udp_hop::Client),
+    HopServer(crate::udp_hop::Server),
 }
 impl NetworkSocket {
     /// Parallax packet lanes: whether the session behind `peer` was heard (padding too) within
@@ -333,7 +414,7 @@ impl NetworkSocket {
             _ => false,
         }
     }
-    fn payload_limit(&self)->Option<usize>{match self{Self::Udp(_)=>None,Self::Raw(socket)=>Some(socket.max_payload()),Self::Multipath{raw,..}=>raw.payload_limit(),Self::Lanes(_)=>Some(crate::parallax_lanes::MAX_PACKET)}}
+    fn payload_limit(&self)->Option<usize>{match self{Self::Udp(_)=>None,Self::Raw(socket)=>Some(socket.max_payload()),Self::Multipath{raw,..}=>raw.payload_limit(),Self::Lanes(_)=>Some(crate::parallax_lanes::MAX_PACKET),Self::HopClient(_)|Self::HopServer(_)=>None}}
     fn lane_active(&self)->bool {
         match self {Self::Multipath{lane,last_raw,idle,..}=>lane.connected()&&last_raw.lock().unwrap_or_else(|e|e.into_inner()).elapsed()>=*idle,_=>false}
     }
@@ -350,6 +431,8 @@ impl NetworkSocket {
                 } else {Box::pin(raw.send_to(data,peer)).await}
             }
             Self::Lanes(lanes) => lanes.send_to(data, peer).await,
+            Self::HopClient(client) => client.send(data).await,
+            Self::HopServer(server) => server.send_to(data, peer).await,
         }
     }
     /// Receives the datagrams that are waiting: up to 64 from a UDP socket in one system call,
@@ -382,6 +465,8 @@ impl NetworkSocket {
                 incoming.slot_mut()[..size].copy_from_slice(&packet[..size]);
                 Ok(incoming.finish_one(size, Some(source)))
             }
+            Self::HopClient(client) => client.recv_batch(incoming).await,
+            Self::HopServer(server) => server.recv_batch(incoming).await,
         }
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -391,6 +476,8 @@ impl NetworkSocket {
             Self::Raw(socket) => Ok(socket.local_addr()),
             Self::Multipath {raw,..}=>raw.local_addr(),
             Self::Lanes(lanes) => Ok(lanes.local_addr()),
+            Self::HopClient(client) => client.local_addr(),
+            Self::HopServer(server) => Ok(server.local_addr()),
         }
     }
     fn set_socket_buffer_bytes(&self, bytes: usize) -> io::Result<()> {
@@ -401,6 +488,8 @@ impl NetworkSocket {
             Self::Multipath {raw,..}=>raw.set_socket_buffer_bytes(bytes),
             // Lanes are TCP connections with their own kernel buffers.
             Self::Lanes(_) => Ok(()),
+            Self::HopClient(client) => client.set_buffers(bytes),
+            Self::HopServer(server) => server.set_buffers(bytes),
         }
     }
 
@@ -492,6 +581,8 @@ fn gf_inverse(a: u8) -> u8 {
 struct FecEncoder {
     next: u32,
     shards: Vec<Vec<u8>>,
+    /// Extra parity rows to add to each group from now on (0..=3; adaptive FEC sets it).
+    extra: usize,
 }
 impl FecEncoder {
     fn encode(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
@@ -502,27 +593,54 @@ impl FecEncoder {
         let mut output = vec![self.envelope(TYPE_DATA, &shard)];
         self.shards.push(shard);
         if self.shards.len() == DATA {
-            let mut parity = vec![0; self.shards.iter().map(Vec::len).max().unwrap_or(0)];
-            for (index, shard) in self.shards.iter().enumerate() {
-                multiply_add(&mut parity, shard, PARITY_COEFFICIENTS[index]);
-            }
-            output.push(self.envelope(TYPE_PARITY, &parity));
+            let base = self.next - DATA as u32;
+            let extra = self.extra_parities(base);
+            output.push(self.envelope(TYPE_PARITY, &self.parity(0)));
+            output.extend(extra);
             self.shards.clear();
         }
         output
     }
-    /// Ends a group that is not full with a parity packet for the shards it has, or `None` when
-    /// there are none. The next data packet starts a new group (the unused slots are skipped).
-    fn flush(&mut self) -> Option<Vec<u8>> {
+    /// The parity of the group's shards for parity row `row`.
+    fn parity(&self, row: usize) -> Vec<u8> {
+        let mut parity = vec![0; self.shards.iter().map(Vec::len).max().unwrap_or(0)];
+        let coefficients = parity_row(row);
+        for (index, shard) in self.shards.iter().enumerate() {
+            multiply_add(&mut parity, shard, coefficients[index]);
+        }
+        parity
+    }
+    /// The extra parity packets of the group that starts at `base` (its shards so far).
+    fn extra_parities(&self, base: u32) -> Vec<Vec<u8>> {
+        let count = self.shards.len();
+        if count == 0 || self.shards[0].len() < 6 {
+            return Vec::new();
+        }
+        (1..=self.extra.min(MAX_EXTRA))
+            .map(|row| {
+                let mut parity = self.parity(row);
+                // These rows do not sum to one, so the conversation is put where a data shard
+                // has it, for demultiplexing; the repair restores it (it is the same in every
+                // shard of a session).
+                parity[2..6].copy_from_slice(&self.shards[0][2..6]);
+                let mut packet = Vec::with_capacity(parity.len() + 6);
+                packet.extend((base + DATA as u32).to_le_bytes());
+                packet.extend([KIND_EXTRA, (row as u8) << 4 | count as u8]);
+                packet.extend_from_slice(&parity);
+                packet
+            })
+            .collect()
+    }
+    /// Ends a group that is not full with a parity packet for the shards it has (and its extra
+    /// parities), or nothing when there are none. The next data packet starts a new group (the
+    /// unused slots are skipped).
+    fn flush(&mut self) -> Vec<Vec<u8>> {
         let count = self.shards.len();
         // Every KCP packet has its 24-byte header; the conversation is at shard bytes 2..6.
         if count == 0 || self.shards[0].len() < 6 {
-            return None;
+            return Vec::new();
         }
-        let mut parity = vec![0; self.shards.iter().map(Vec::len).max().unwrap_or(0)];
-        for (index, shard) in self.shards.iter().enumerate() {
-            multiply_add(&mut parity, shard, PARITY_COEFFICIENTS[index]);
-        }
+        let mut parity = self.parity(0);
         // A full row of coefficients sums to one, so a full group's parity carries the
         // conversation where a data shard has it; a partial row does not. The conversation is
         // the same in every shard (one KCP session per sink), so those four bytes are not needed
@@ -533,13 +651,15 @@ impl FecEncoder {
         packet.extend((base + DATA as u32).to_le_bytes());
         packet.extend([KIND_PARTIAL, count as u8]);
         packet.extend_from_slice(&parity);
+        let mut output = vec![packet];
+        output.extend(self.extra_parities(base));
         // A group never crosses PAWS (a multiple of SHARDS), so `base + SHARDS` is at most PAWS.
         self.next = base + SHARDS;
         if self.next == PAWS {
             self.next = 0;
         }
         self.shards.clear();
-        Some(packet)
+        output
     }
     fn envelope(&mut self, kind: u16, shard: &[u8]) -> Vec<u8> {
         let mut packet = Vec::with_capacity(shard.len() + 6);
@@ -555,80 +675,181 @@ impl FecEncoder {
 }
 struct FecGroup {
     id: u32,
+    /// Data shards 0..10, then the group's own parity.
     shards: [Option<Vec<u8>>; 11],
+    /// Extra parities, rows 1..=3.
+    extra: [Option<Vec<u8>>; MAX_EXTRA],
     delivered: [bool; 10],
-    /// How many data shards the parity covers: 10, or fewer for a partial parity.
-    covered: usize,
+    /// Which of the data shards and the group's own parity arrived (not repaired), bit per slot.
+    arrived: u16,
+    /// How many data shards the parities cover: 10, or fewer for a partial group; `None` until
+    /// a parity said so.
+    covered: Option<usize>,
 }
 impl FecGroup {
     fn new(id: u32) -> Self {
         Self {
             id,
             shards: std::array::from_fn(|_| None),
+            extra: std::array::from_fn(|_| None),
             delivered: [false; 10],
-            covered: DATA,
+            arrived: 0,
+            covered: None,
         }
     }
+    /// How many of this group's data shards and own parity were lost on the way, as far as the
+    /// receiver can tell (a partial group whose parities were all lost counts up to the last data
+    /// shard that arrived).
+    fn losses(&self) -> usize {
+        let covered = self.covered.unwrap_or_else(|| {
+            (0..DATA).rev().find(|&slot| self.arrived & 1 << slot != 0).map_or(0, |slot| slot + 1)
+        });
+        let data = (0..covered).filter(|&slot| self.arrived & 1 << slot == 0).count();
+        data + usize::from(self.arrived & 1 << DATA == 0)
+    }
 }
-/// What an envelope is: `Some(None)` a data shard, `Some(Some(n))` a parity covering the first
-/// `n` data shards of its group, `None` nothing this version reads.
-fn envelope_kind(seq: u32, kind: u16) -> Option<Option<usize>> {
+/// What an envelope is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Envelope {
+    Data,
+    /// The group's own parity, covering its first `n` data shards.
+    Parity(usize),
+    /// Extra parity row `row` (1..=3), covering the first `covered` data shards.
+    Extra { row: usize, covered: usize },
+    Report,
+}
+/// What an envelope is, or `None` for nothing this version reads.
+fn envelope_kind(seq: u32, kind: u16) -> Option<Envelope> {
     let slot = (seq % SHARDS) as usize;
     let [low, high] = kind.to_le_bytes();
-    if seq >= PAWS {
+    if low == KIND_REPORT && high == REPORT_VERSION {
+        Some(Envelope::Report)
+    } else if seq >= PAWS {
         None
     } else if slot < DATA && kind == TYPE_DATA {
-        Some(None)
+        Some(Envelope::Data)
     } else if slot == DATA && kind == TYPE_PARITY {
-        Some(Some(DATA))
+        Some(Envelope::Parity(DATA))
     } else if slot == DATA && low == KIND_PARTIAL && (1..DATA).contains(&usize::from(high)) {
-        Some(Some(usize::from(high)))
+        Some(Envelope::Parity(usize::from(high)))
+    } else if slot == DATA && low == KIND_EXTRA {
+        let (row, covered) = (usize::from(high >> 4), usize::from(high & 0x0f));
+        ((1..=MAX_EXTRA).contains(&row) && (1..=DATA).contains(&covered))
+            .then_some(Envelope::Extra { row, covered })
     } else {
         None
     }
 }
+
+/// Losses per group seen by a receiver: how many groups lost 0, 1, 2, 3, or 4 and more of their
+/// data shards and own parity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LossCounts([u32; 5]);
+impl LossCounts {
+    fn groups(&self) -> u32 {
+        self.0.iter().sum()
+    }
+    fn add(&mut self, losses: usize) {
+        let bucket = &mut self.0[losses.min(4)];
+        *bucket = bucket.saturating_add(1);
+    }
+}
+
+/// A loss report for the conversation `conversation`.
+fn report_packet(conversation: u32, counts: &LossCounts) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(REPORT_LEN);
+    packet.extend(0u32.to_le_bytes());
+    packet.extend([KIND_REPORT, REPORT_VERSION, 0, 0]);
+    packet.extend(conversation.to_le_bytes());
+    packet.extend(counts.groups().to_le_bytes());
+    for count in counts.0 {
+        packet.extend(count.to_le_bytes());
+    }
+    packet
+}
+
+/// The loss counts in a report packet (already matched to its conversation).
+fn read_report(packet: &[u8]) -> Option<LossCounts> {
+    if packet.len() < REPORT_LEN {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    let counts = LossCounts(std::array::from_fn(|index| word(16 + 4 * index)));
+    (counts.groups() == word(12)).then_some(counts)
+}
+
 #[derive(Default)]
 struct FecDecoder {
     groups: VecDeque<FecGroup>,
+    /// Losses of the groups that left the window since the last report.
+    losses: LossCounts,
+    /// Plain KCP: packets are KCP packets as they are.
+    plain: bool,
 }
 impl FecDecoder {
+    fn new(plain: bool) -> Self {
+        Self { plain, ..Self::default() }
+    }
     fn decode(&mut self, packet: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+        if self.plain {
+            return if plain_conversation(packet, mtu).is_some() { vec![packet.to_vec()] } else { vec![] };
+        }
         if packet.len() < 8 || packet.len() > mtu {
             return vec![];
         }
         let seq = u32::from_le_bytes(packet[0..4].try_into().unwrap());
         let kind = u16::from_le_bytes(packet[4..6].try_into().unwrap());
         let slot = (seq % SHARDS) as usize;
-        let Some(parity_covers) = envelope_kind(seq, kind) else {
+        let Some(envelope) = envelope_kind(seq, kind) else {
             return vec![];
         };
-        if parity_covers.is_none() && shard_payload(&packet[6..]).is_none() {
-            return vec![];
-        }
-        if parity_covers.is_some_and(|covered| covered < DATA && packet.len() < 12) {
-            return vec![];
+        match envelope {
+            Envelope::Report => return vec![],
+            Envelope::Data if shard_payload(&packet[6..]).is_none() => return vec![],
+            Envelope::Parity(covered) if covered < DATA && packet.len() < 12 => return vec![],
+            Envelope::Extra { .. } if packet.len() < 12 => return vec![],
+            _ => {}
         }
         let id = seq / SHARDS;
         let index = if let Some(index) = self.groups.iter().position(|g| g.id == id) {
             index
         } else {
-            if self.groups.len() == MAX_GROUPS {
-                self.groups.pop_front();
+            if self.groups.len() == MAX_GROUPS
+                && let Some(old) = self.groups.pop_front()
+            {
+                self.losses.add(old.losses());
             }
             self.groups.push_back(FecGroup::new(id));
             self.groups.len() - 1
         };
         let group = &mut self.groups[index];
-        if group.shards[slot].is_some() {
+        let place = match envelope {
+            Envelope::Extra { row, .. } => &mut group.extra[row - 1],
+            _ => &mut group.shards[slot],
+        };
+        if place.is_some() {
             return vec![];
         }
-        group.shards[slot] = Some(packet[6..].to_vec());
-        if let Some(covered) = parity_covers {
-            group.covered = covered;
+        *place = Some(packet[6..].to_vec());
+        match envelope {
+            Envelope::Parity(covered) | Envelope::Extra { covered, .. } => {
+                if group.covered.is_some_and(|known| known != covered) {
+                    // Parities that disagree on the group: repair nothing from this one.
+                    match envelope {
+                        Envelope::Extra { row, .. } => group.extra[row - 1] = None,
+                        _ => group.shards[slot] = None,
+                    }
+                    return vec![];
+                }
+                group.covered = Some(covered);
+            }
+            _ => {}
         }
-        let covered = group.covered;
+        if !matches!(envelope, Envelope::Extra { .. }) {
+            group.arrived |= 1 << slot;
+        }
         let mut output = Vec::new();
-        if slot < DATA {
+        if slot < DATA && envelope == Envelope::Data {
             output.push(
                 shard_payload(group.shards[slot].as_ref().unwrap())
                     .unwrap()
@@ -636,41 +857,110 @@ impl FecDecoder {
             );
             group.delivered[slot] = true;
         }
-        let missing: Vec<_> = (0..covered)
-            .filter(|&i| group.shards[i].is_none())
-            .collect();
-        if missing.len() == 1 && group.shards[DATA].is_some() {
-            let parity = group.shards[DATA].as_ref().unwrap();
-            let lost = missing[0];
-            let mut recovered = parity.clone();
-            for (index, shard) in group.shards[..covered].iter().enumerate() {
-                if let Some(shard) = shard {
-                    if shard.len() > recovered.len() {
-                        return output;
-                    }
-                    multiply_add(&mut recovered, shard, PARITY_COEFFICIENTS[index]);
-                }
-            }
-            let inverse = gf_inverse(PARITY_COEFFICIENTS[lost]);
-            let row = &multiplication_table()[usize::from(inverse)];
-            for byte in &mut recovered {
-                *byte = row[usize::from(*byte)];
-            }
-            if covered < DATA {
-                // The partial parity carries the conversation itself at these bytes.
-                recovered[2..6].copy_from_slice(&parity[2..6]);
-            }
-            if let Some(payload) = shard_payload(&recovered) {
-                if !group.delivered[lost] {
-                    output.push(payload.to_vec());
-                    group.delivered[lost] = true;
-                }
-                group.shards[lost] = Some(recovered);
-            }
-        }
+        repair(group, &mut output);
         output
     }
+    /// The losses counted since the last call, and starts counting again.
+    fn take_losses(&mut self) -> LossCounts {
+        std::mem::take(&mut self.losses)
+    }
 }
+
+/// Repairs the lost data shards of `group` when it has as many parities as lost shards, and adds
+/// those not yet delivered to `output`.
+fn repair(group: &mut FecGroup, output: &mut Vec<Vec<u8>>) {
+    let covered = group.covered.unwrap_or(DATA);
+    let missing: Vec<usize> = (0..covered).filter(|&i| group.shards[i].is_none()).collect();
+    if missing.is_empty() {
+        return;
+    }
+    // The parities at hand, as (row, bytes).
+    let parities: Vec<(usize, &Vec<u8>)> = group.shards[DATA]
+        .iter()
+        .map(|parity| (0, parity))
+        .chain(group.extra.iter().enumerate().filter_map(|(index, parity)| parity.as_ref().map(|p| (index + 1, p))))
+        .take(missing.len())
+        .collect();
+    if parities.len() < missing.len() {
+        return;
+    }
+    let length = parities[0].1.len();
+    if length < 6
+        || parities.iter().any(|(_, parity)| parity.len() != length)
+        || group.shards[..covered].iter().flatten().any(|shard| shard.len() > length)
+    {
+        return;
+    }
+    // Every shard of a session carries the same conversation at bytes 2..6. A partial or extra
+    // parity has it put there instead of its own bytes, so a repair with one of them restores
+    // those bytes from it; a full group's own parity is the true sum there.
+    let substituted = covered < DATA || parities.iter().any(|(row, _)| *row > 0);
+    let conversation: [u8; 4] = parities[0].1[2..6].try_into().unwrap();
+    // What each parity holds of the lost shards alone: the parity minus the shards at hand.
+    let mut residuals: Vec<Vec<u8>> = parities
+        .iter()
+        .map(|(row, parity)| {
+            let mut residual = (*parity).clone();
+            let coefficients = parity_row(*row);
+            for (index, shard) in group.shards[..covered].iter().enumerate() {
+                if let Some(shard) = shard {
+                    multiply_add(&mut residual, shard, coefficients[index]);
+                }
+            }
+            residual
+        })
+        .collect();
+    // residual[r] = sum over lost k of coefficient(row r, lost k) * shard k: solve for the shards.
+    let matrix: Vec<Vec<u8>> = parities
+        .iter()
+        .map(|(row, _)| missing.iter().map(|&lost| parity_row(*row)[lost]).collect())
+        .collect();
+    let Some(inverse) = invert(matrix) else {
+        return;
+    };
+    for (k, &lost) in missing.iter().enumerate() {
+        let mut recovered = vec![0; length];
+        for (r, residual) in residuals.iter_mut().enumerate() {
+            multiply_add(&mut recovered, residual, inverse[k][r]);
+        }
+        if substituted {
+            recovered[2..6].copy_from_slice(&conversation);
+        }
+        if let Some(payload) = shard_payload(&recovered) {
+            if !group.delivered[lost] {
+                output.push(payload.to_vec());
+                group.delivered[lost] = true;
+            }
+            group.shards[lost] = Some(recovered);
+        }
+    }
+}
+
+/// The inverse of a square matrix over GF(256), or `None` when it has none.
+fn invert(mut matrix: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let size = matrix.len();
+    let mut inverse: Vec<Vec<u8>> = (0..size).map(|i| (0..size).map(|j| u8::from(i == j)).collect()).collect();
+    for column in 0..size {
+        let pivot = (column..size).find(|&row| matrix[row][column] != 0)?;
+        matrix.swap(column, pivot);
+        inverse.swap(column, pivot);
+        let scale = gf_inverse(matrix[column][column]);
+        for value in matrix[column].iter_mut().chain(inverse[column].iter_mut()) {
+            *value = gf_multiply(*value, scale);
+        }
+        for row in 0..size {
+            let factor = matrix[row][column];
+            if row != column && factor != 0 {
+                for j in 0..size {
+                    matrix[row][j] ^= gf_multiply(factor, matrix[column][j]);
+                    inverse[row][j] ^= gf_multiply(factor, inverse[column][j]);
+                }
+            }
+        }
+    }
+    Some(inverse)
+}
+
 fn shard_payload(shard: &[u8]) -> Option<&[u8]> {
     if shard.len() < 2 {
         return None;
@@ -685,15 +975,274 @@ fn fec_conversation(packet: &[u8], mtu: usize) -> Option<u32> {
     }
     let seq = u32::from_le_bytes(packet[..4].try_into().ok()?);
     let kind = u16::from_le_bytes(packet[4..6].try_into().ok()?);
-    let parity_covers = envelope_kind(seq, kind)?;
-    if parity_covers.is_none() && shard_payload(&packet[6..])?.len() < 24 {
+    let envelope = envelope_kind(seq, kind)?;
+    if envelope == Envelope::Data && shard_payload(&packet[6..])?.len() < 24 {
         return None;
     }
     // All KCP packets in a FEC group share a conversation. The parity row
     // sums to one in GF(256), so these four bytes are preserved in parity;
-    // a partial parity carries them as they are.
+    // a partial or extra parity and a report carry them as they are.
     let conversation = u32::from_le_bytes(packet[8..12].try_into().ok()?);
     (conversation != 0).then_some(conversation)
+}
+
+/// Whether `packet` is a loss report.
+fn is_report(packet: &[u8]) -> bool {
+    packet.len() >= 6 && packet[4] == KIND_REPORT && packet[5] == REPORT_VERSION
+}
+
+/// The conversation of a plain KCP packet (no FEC envelope): its first four bytes, when the
+/// command byte after them is one of KCP's (push, ack, window ask, window tell).
+fn plain_conversation(packet: &[u8], mtu: usize) -> Option<u32> {
+    if packet.len() < 24 || packet.len() > mtu || !(81..=84).contains(&packet[4]) {
+        return None;
+    }
+    let conversation = u32::from_le_bytes(packet[..4].try_into().ok()?);
+    (conversation != 0).then_some(conversation)
+}
+/// The conversation of a packet, with or without the FEC envelope.
+fn conversation_of(packet: &[u8], mtu: usize, plain: bool) -> Option<u32> {
+    if plain { plain_conversation(packet, mtu) } else { fec_conversation(packet, mtu) }
+}
+
+/// MTU discovery: a probe. Its fifth byte is neither a FEC kind nor a KCP command, so earlier
+/// FEC-UDP versions ignore it; a plain KCP server before 0.15.0 would not, which is why plain
+/// KCP probes only where both ends turned discovery on.
+const PROBE: u8 = 0xf6;
+/// The client asks: answer me with a packet of this size.
+const PROBE_ASK: u8 = 1;
+/// The server's answer, as large as the question.
+const PROBE_ANSWER: u8 = 2;
+/// The client tells the size it settled on, which the server then uses for its session too.
+const PROBE_SETTLE: u8 = 3;
+/// Id, marker, type, length, settled size and two spare bytes.
+const PROBE_HEADER: usize = 12;
+/// How long a client trusts what it found for a server, and a server what a client settled on.
+const PROBE_KEEP: Duration = Duration::from_secs(600);
+/// How long a client waits for answers before it keeps the configured size.
+const PROBE_WAIT: Duration = Duration::from_millis(1500);
+/// After the first answer, how long a client waits for answers to larger probes.
+const PROBE_LINGER: Duration = Duration::from_millis(400);
+/// Sizes tried below the configured one (whole UDP payloads).
+const PROBE_SIZES: [usize; 15] = [1472, 1450, 1400, 1350, 1300, 1280, 1240, 1200, 1150, 1100, 1000, 900, 800, 700, 600];
+
+/// A probe packet of `size` bytes. The bytes after the header are not all zero, like any other
+/// encrypted traffic.
+fn probe_packet(id: u32, kind: u8, size: usize, settled: u16) -> Vec<u8> {
+    let size = size.max(PROBE_HEADER);
+    let mut packet = Vec::with_capacity(size);
+    packet.extend(id.to_le_bytes());
+    packet.extend([PROBE, kind]);
+    packet.extend((size as u16).to_le_bytes());
+    packet.extend(settled.to_le_bytes());
+    packet.extend([0, 0]);
+    let mut state = u64::from(id) | 1;
+    while packet.len() < size {
+        // xorshift: filler only, nothing depends on it.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        packet.push(state as u8);
+    }
+    packet
+}
+/// The id, type and settled size of a probe packet.
+fn read_probe(packet: &[u8]) -> Option<(u32, u8, u16)> {
+    if packet.len() < PROBE_HEADER || packet[4] != PROBE || !(PROBE_ASK..=PROBE_SETTLE).contains(&packet[5]) {
+        return None;
+    }
+    if usize::from(u16::from_le_bytes(packet[6..8].try_into().ok()?)) != packet.len() {
+        return None;
+    }
+    let id = u32::from_le_bytes(packet[..4].try_into().ok()?);
+    (id != 0).then(|| (id, packet[5], u16::from_le_bytes(packet[8..10].try_into().unwrap())))
+}
+/// The sizes a client tries: the configured one, then smaller ones down to 600.
+fn probe_sizes(configured: usize) -> Vec<usize> {
+    std::iter::once(configured).chain(PROBE_SIZES.iter().copied().filter(|&size| size < configured)).collect()
+}
+type FoundSizes = Mutex<HashMap<SocketAddr, (Option<usize>, Instant)>>;
+fn found_sizes() -> &'static FoundSizes {
+    static FOUND: OnceLock<FoundSizes> = OnceLock::new();
+    FOUND.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// MTU discovery: the largest packet (up to `configured`) that reaches `peer` and comes back the
+/// same size, or `None` when no probe was answered (a server before 0.15.0, or probes blocked):
+/// the configured size is then used as before. What was found is kept for ten minutes, and told
+/// to the server each time. On plain UDP the probes leave from a socket of their own, so a server
+/// that takes them for something else (a plain KCP server before 0.15.0 starts a session for any
+/// new address) never mixes them up with the tunnel's own packets.
+async fn discover_mtu(network: &NetworkSocket, peer: SocketAddr, configured: usize, local: Option<&str>) -> Option<usize> {
+    let own;
+    let network = match network {
+        NetworkSocket::Udp(_) => {
+            let socket = crate::carrier::udp_for_peer(peer, local).await.ok()?;
+            socket.connect(peer).await.ok()?;
+            own = NetworkSocket::Udp(socket);
+            &own
+        }
+        other => other,
+    };
+    let known = {
+        let mut found = found_sizes().lock().unwrap_or_else(|e| e.into_inner());
+        found.retain(|_, (_, when)| when.elapsed() < PROBE_KEEP);
+        found.get(&peer).map(|(size, _)| *size)
+    };
+    let size = match known {
+        Some(size) => size,
+        None => {
+            let size = probe(network, peer, configured).await;
+            found_sizes().lock().unwrap_or_else(|e| e.into_inner()).insert(peer, (size, Instant::now()));
+            if let Some(size) = size
+                && size < configured
+            {
+                tracing::info!(peer = %peer, size, configured, "path MTU: smaller packets than configured get through; using the smaller size");
+            }
+            size
+        }
+    };
+    if let Some(size) = size {
+        let settle = probe_packet(probe_id(), PROBE_SETTLE, PROBE_HEADER, size as u16);
+        for _ in 0..3 {
+            let _ = network.send_to(&settle, peer).await;
+        }
+    }
+    size
+}
+fn probe_id() -> u32 {
+    let mut bytes = [0u8; 4];
+    let _ = rustls::crypto::ring::default_provider().secure_random.fill(&mut bytes);
+    u32::from_le_bytes(bytes).max(1)
+}
+async fn probe(network: &NetworkSocket, peer: SocketAddr, configured: usize) -> Option<usize> {
+    let sizes = probe_sizes(configured);
+    let base = probe_id().min(u32::MAX - 64);
+    for _ in 0..2 {
+        for (index, &size) in sizes.iter().enumerate() {
+            let _ = network.send_to(&probe_packet(base + index as u32, PROBE_ASK, size, 0), peer).await;
+        }
+    }
+    let started = Instant::now();
+    let mut first: Option<Instant> = None;
+    let mut best: Option<usize> = None;
+    let mut received = Incoming::new();
+    loop {
+        let mut until = started + PROBE_WAIT;
+        if let Some(first) = first {
+            until = until.min(first + PROBE_LINGER);
+        }
+        if best == Some(configured) || Instant::now() >= until {
+            break;
+        }
+        let Ok(Ok(count)) = tokio::time::timeout_at(until, network.recv_batch(&mut received)).await else {
+            break;
+        };
+        for index in 0..count {
+            let (packet, _) = received.packet(index);
+            let Some((id, PROBE_ANSWER, _)) = read_probe(packet) else { continue };
+            let Some(&size) = id.checked_sub(base).and_then(|index| sizes.get(index as usize)) else { continue };
+            if packet.len() == size {
+                best = Some(best.map_or(size, |best: usize| best.max(size)));
+                first.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+    best
+}
+
+/// Adaptive FEC on the sending side: how many extra parities each group gets, from the peer's
+/// loss reports.
+struct ParityControl {
+    /// Extra parity rows the sender may use at most (`parity_max - 1`).
+    most: usize,
+    state: Mutex<ParityState>,
+    /// The extra parity rows in use now, for the encoder.
+    extra: AtomicUsize,
+}
+#[derive(Default)]
+struct ParityState {
+    /// Recent reports, each older one counting a fifth less.
+    recent: [f64; 5],
+    /// Reports in a row that would take fewer extra parities than are in use.
+    calm: u32,
+    /// When the last report came (`None` before the first: the peer may not send any).
+    heard: Option<Instant>,
+}
+/// A sender stops adding extra parity when it hears no report for this long.
+const REPORT_SILENCE: Duration = Duration::from_secs(30);
+/// Receivers report this often (when groups arrived).
+const REPORT_EVERY: Duration = Duration::from_secs(1);
+/// Reports in a row that must call for fewer extra parities before one is removed.
+const CALM_REPORTS: u32 = 10;
+/// One more parity costs about a tenth more packets; it is added only when it would repair at
+/// least this share of groups (those that lose exactly one packet more than the parities in use
+/// cover), which otherwise wait a round trip for a resend. Measured on a real Iran path whose
+/// losses come in bursts (3.8% of groups lost three or more), aiming to repair nearly every group
+/// took three extra parities: 26% more packets for no more speed.
+const WORTH_A_PARITY: f64 = 0.03;
+impl ParityControl {
+    fn new(parity_max: u8) -> Self {
+        Self {
+            most: usize::from(parity_max.saturating_sub(1)).min(MAX_EXTRA),
+            state: Mutex::new(ParityState::default()),
+            extra: AtomicUsize::new(0),
+        }
+    }
+    /// Extra parity rows for the next group: none until a report was heard recently.
+    fn extra(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.heard.is_none_or(|heard| heard.elapsed() > REPORT_SILENCE) {
+            return 0;
+        }
+        self.extra.load(Ordering::Relaxed)
+    }
+    fn on_report(&self, counts: &LossCounts) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.heard = Some(Instant::now());
+        if counts.groups() == 0 || self.most == 0 {
+            return;
+        }
+        for (recent, &count) in state.recent.iter_mut().zip(&counts.0) {
+            *recent = *recent * 0.8 + f64::from(count);
+        }
+        let total: f64 = state.recent.iter().sum();
+        if total < 20.0 {
+            return;
+        }
+        // One parity at a time, while the next one would repair enough groups: going from `n` to
+        // `n + 1` extra repairs the groups that lost exactly `n + 2` (four or more for the last).
+        let mut wanted = 0;
+        while wanted < self.most && state.recent[(wanted + 2).min(4)] / total >= WORTH_A_PARITY {
+            wanted += 1;
+        }
+        let current = self.extra.load(Ordering::Relaxed);
+        let next = if wanted > current {
+            state.calm = 0;
+            wanted
+        } else if wanted < current {
+            state.calm += 1;
+            if state.calm >= CALM_REPORTS {
+                state.calm = 0;
+                current - 1
+            } else {
+                current
+            }
+        } else {
+            state.calm = 0;
+            current
+        };
+        if next != current {
+            self.extra.store(next, Ordering::Relaxed);
+            let percent = |from: usize| 100.0 * state.recent[from..].iter().sum::<f64>() / total;
+            tracing::info!(
+                extra = next,
+                losing_1 = format!("{:.1}%", percent(1)),
+                losing_2 = format!("{:.1}%", percent(2)),
+                losing_3 = format!("{:.1}%", percent(3)),
+                "fec: extra parity per group of 10 changed (share of groups that lost 1, 2, 3 or more packets on the way here)"
+            );
+        }
+    }
 }
 
 /// Sets the receive and send buffers of a UDP socket. The kernel caps the value at
@@ -1004,6 +1553,10 @@ struct FecSink {
     /// Wakes the flush task when a group was left partial (`None` when partial flush is off).
     partial: Option<Arc<tokio::sync::Notify>>,
     _flush_task: Option<TaskGuard>,
+    /// Adaptive FEC: how many extra parities each group gets.
+    control: Arc<ParityControl>,
+    /// Plain KCP: packets go out as they are, without the FEC envelope.
+    plain: bool,
 }
 impl std::fmt::Debug for FecSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1020,6 +1573,7 @@ impl FecSink {
         activity: Arc<Activity>,
         partial_flush: Option<Duration>,
         queue_limit: usize,
+        control: Arc<ParityControl>,
     ) -> Self {
         let (delayed, mut queue) = mpsc::channel::<Vec<u8>>(queue_limit.max(1));
         let socket = outside.clone();
@@ -1045,6 +1599,7 @@ impl FecSink {
                     outside.clone(),
                     peer,
                     delay,
+                    control.clone(),
                 ));
                 (Some(notify), Some(TaskGuard(task)))
             }
@@ -1062,6 +1617,8 @@ impl FecSink {
             _delay_task: TaskGuard(task),
             partial,
             _flush_task: flush_task,
+            control,
+            plain: false,
         }
     }
 }
@@ -1074,24 +1631,26 @@ async fn flush_partial_groups(
     outside: Arc<NetworkSocket>,
     peer: SocketAddr,
     delay: Duration,
+    control: Arc<ParityControl>,
 ) {
     loop {
         notify.notified().await;
         loop {
             let seen = state.lock().unwrap_or_else(|e| e.into_inner()).batches;
             tokio::time::sleep(delay).await;
-            let parity = {
+            let parities = {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.batches != seen && !state.encoder.shards.is_empty() {
                     // Still sending: the group may fill up by itself.
                     continue;
                 }
+                state.encoder.extra = control.extra();
                 state.encoder.flush()
             };
-            if let Some(parity) = parity
-                && let Err(error) = outside.send_to(&parity, peer).await
-            {
-                tracing::debug!(%error, "fec partial parity not sent");
+            for parity in parities {
+                if let Err(error) = outside.send_to(&parity, peer).await {
+                    tracing::debug!(%error, "fec partial parity not sent");
+                }
             }
             break;
         }
@@ -1106,6 +1665,7 @@ impl PacketSink for FecSink {
             batches,
         } = &mut *state;
         *batches += 1;
+        encoder.extra = self.control.extra();
         let now = Instant::now();
         for packet in packets.iter() {
             let packet = &packet[..packet.len().min(self.mtu)];
@@ -1114,6 +1674,10 @@ impl PacketSink for FecSink {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .observe(packet, true, now);
+            }
+            if self.plain {
+                encoded.push(packet);
+                continue;
             }
             for out in encoder.encode(packet) {
                 encoded.push(&out);
@@ -1138,6 +1702,10 @@ impl PacketSink for FecSink {
             #[cfg(target_os = "linux")]
             NetworkSocket::Raw(_) => 0,
             NetworkSocket::Multipath {..} | NetworkSocket::Lanes(_) => 0,
+            // Hopping: straight onto the socket while it takes packets; the rest wait in the queue
+            // (which also makes the moves to new ports).
+            NetworkSocket::HopClient(client) => encoded.iter().take_while(|packet| client.try_send(packet).unwrap_or(false)).count(),
+            NetworkSocket::HopServer(server) => encoded.iter().take_while(|packet| server.try_send_to(packet, self.peer).unwrap_or(false)).count(),
         };
         for packet in encoded.iter().skip(sent) {
             if self.delayed.try_send(packet.to_vec()).is_err() {
@@ -1162,7 +1730,15 @@ impl PacketSink for FecSink {
 }
 
 pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
-    path.fec.validate()?;
+    connect_with(path, path.fec.clone()).await
+}
+/// A plain KCP tunnel on this path: the `kcp` carrier with port hopping or MTU discovery. The
+/// packets are KCP packets as they are, so it also reaches a plain KCP server.
+pub async fn connect_kcp(path: &ClientPath) -> Result<BoxIo> {
+    connect_with(path, FecOptions::for_kcp(&path.kcp)).await
+}
+async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxIo> {
+    options.validate()?;
     if path.transport == Transport::Mirage {
         crate::mirage::validate(path.raw.as_ref())?;
     }
@@ -1170,13 +1746,14 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
         path.transport,
         Transport::FecRaw | Transport::FecRawGaming | Transport::Mirage
     );
-    let mut options = path.fec.clone();
     options.packet_hopping_enabled=path.raw.as_ref().is_some_and(|raw|raw.hopping.enabled);
     if path.transport == Transport::FecRawGaming {
         options.profile = FecProfile::Gaming;
     }
     let lanes = path.transport == Transport::Parallax;
-    if lanes {
+    let hopping = !raw && !lanes && options.hopping.enabled;
+    if lanes || hopping {
+        // Hopping packets are authenticated; the knock would only tell the port away.
         options.knock = false;
     }
     let peer = if raw {
@@ -1212,6 +1789,10 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
         )?;
         let source = client.source();
         (NetworkSocket::Lanes(crate::parallax_lanes::Lanes::Client(client)), source)
+    } else if hopping {
+        let client = crate::udp_hop::Client::open(peer, &options.hopping, path.local_address.as_deref()).await?;
+        let address = client.peer();
+        (NetworkSocket::HopClient(client), address)
     } else {
         let socket = crate::carrier::udp_for_peer(peer, path.local_address.as_deref()).await?;
         socket.connect(peer).await?;
@@ -1221,6 +1802,16 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
     if let Some(limit)=outside.payload_limit(){mtu=mtu.min(limit);ensure!(mtu>=512,"raw Mirage overhead leaves less than the minimum 512-byte FEC MTU; reduce padding/redundancy or increase interface MTU");}
     if raw{let outer=mtu+100+if options.packet_hopping_enabled{crate::port_hop::OVERHEAD}else{0};options.mtu=outer;options.peer_mtu=Some(outer);}
     outside.set_socket_buffer_bytes(options.initial_buffer())?;
+    // Packets may arrive as large as configured (a server that missed what was settled).
+    let receive_mtu = mtu;
+    if !raw && !lanes && options.mtu_discovery
+        && let Some(found) = discover_mtu(&outside, peer, mtu, path.local_address.as_deref()).await
+    {
+        mtu = found.min(mtu);
+    }
+    let plain = options.plain.is_some();
+    let mut kcp = options.kcp(raw);
+    kcp.mtu = mtu - options.envelope_room();
     let measurements = tuning::Measurements::shared(&options);
     let registry = TuningRegistry::default();
     if let Some(stats) = &measurements {
@@ -1229,17 +1820,20 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
             .unwrap_or_else(|e| e.into_inner())
             .insert(0, stats.clone());
     }
-    let sink = Arc::new(FecSink::new(
+    let control = Arc::new(ParityControl::new(options.parity_max));
+    let mut sink = FecSink::new(
         outside.clone(),
         peer,
         mtu,
         measurements.clone(),
         Arc::new(Activity::default()),
-        options.partial_flush(),
+        if plain { None } else { options.partial_flush() },
         options.send_queue(raw),
-    ));
+        control.clone(),
+    );
+    sink.plain = plain;
     let stream =
-        KcpStream::connect_with_sink(&options.kcp(raw), sink).context("open fec KCP session")?;
+        KcpStream::connect_with_sink(&kcp, Arc::new(sink)).context("open fec KCP session")?;
     let conversation = stream.session().conv().await;
     let session = stream.shared_session();
     let buffers = tuning::SocketBuffers::shared(registry, options.initial_buffer());
@@ -1263,10 +1857,25 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
     let task = tokio::spawn(async move {
         // Datagrams are read in batches: one system call moves up to 64 of them.
         let mut received = Incoming::new();
-        let mut decoder = FecDecoder::default();
+        let mut decoder = FecDecoder::new(plain);
         let mut inputs: Vec<Vec<u8>> = Vec::new();
+        let mut reports = tokio::time::interval(REPORT_EVERY);
+        reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let count = match outside.recv_batch(&mut received).await {
+            let result = tokio::select! {
+                result = outside.recv_batch(&mut received) => result,
+                _ = reports.tick() => {
+                    // Adaptive FEC: tell the server how the groups it sent arrived.
+                    let losses = decoder.take_losses();
+                    if losses.groups() > 0
+                        && let Err(error) = outside.send_to(&report_packet(conversation, &losses), peer).await
+                    {
+                        tracing::debug!(%error, "fec loss report not sent");
+                    }
+                    continue;
+                }
+            };
+            let count = match result {
                 Ok(count) => count,
                 // A connected UDP socket reports an ICMP "port unreachable" (the server restarting,
                 // a blip on the path) as an error on the next receive. That is one lost datagram,
@@ -1291,10 +1900,16 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
             };
             for index in 0..count {
                 let (packet, _) = received.packet(index);
-                if fec_conversation(packet, mtu) != Some(conversation) {
+                if conversation_of(packet, receive_mtu, plain) != Some(conversation) {
                     continue;
                 }
-                for out in decoder.decode(packet, mtu) {
+                if is_report(packet) {
+                    if let Some(counts) = read_report(packet) {
+                        control.on_report(&counts);
+                    }
+                    continue;
+                }
+                for out in decoder.decode(packet, receive_mtu) {
                     if let Some(stats) = &receive_measurements {
                         stats.lock().unwrap_or_else(|e| e.into_inner()).observe(
                             &out,
@@ -1325,6 +1940,8 @@ pub async fn connect(path: &ClientPath) -> Result<BoxIo> {
 struct Peer {
     session: Arc<KcpSession>,
     decoder: FecDecoder,
+    /// Adaptive FEC for what this server sends to the peer.
+    control: Arc<ParityControl>,
     /// Decoded KCP packets of the current round, waiting to be input together.
     inbox: Vec<Vec<u8>>,
     activity: Arc<Activity>,
@@ -1357,12 +1974,19 @@ pub struct FecListener {
 }
 impl FecListener {
     pub async fn bind(settings: &Listener) -> Result<Self> {
-        settings.fec.validate()?;
+        Self::bind_with(settings, settings.fec.clone()).await
+    }
+    /// A plain KCP listener on this path: the `kcp` carrier with port hopping or MTU discovery.
+    /// Plain KCP clients reach it too.
+    pub async fn bind_kcp(settings: &Listener) -> Result<Self> {
+        Self::bind_with(settings, FecOptions::for_kcp(&settings.kcp)).await
+    }
+    async fn bind_with(settings: &Listener, mut options: FecOptions) -> Result<Self> {
+        options.validate()?;
         let raw = matches!(
             settings.transport,
             Transport::FecRaw | Transport::FecRawGaming | Transport::Mirage
         );
-        let mut options = settings.fec.clone();
         options.packet_hopping_enabled=settings.raw.as_ref().is_some_and(|raw|raw.hopping.enabled);
         if settings.transport == Transport::Mirage {
             crate::mirage::validate(settings.raw.as_ref())?;
@@ -1371,7 +1995,8 @@ impl FecListener {
             options.profile = FecProfile::Gaming;
         }
         let lanes = settings.transport == Transport::Parallax;
-        if raw || lanes {
+        let hopping = !raw && !lanes && options.hopping.enabled;
+        if raw || lanes || hopping {
             options.knock = false;
         }
         let mut mtu = options.envelope_mtu(raw);
@@ -1392,6 +2017,12 @@ impl FecListener {
                 )
                 .await?,
             ))
+        } else if hopping {
+            NetworkSocket::HopServer(
+                crate::udp_hop::Server::bind(&settings.addr, &options.hopping, options.peer_limit(), options.max_peers_per_ip)
+                    .await
+                    .context("bind the hopping UDP ports")?,
+            )
         } else {
             NetworkSocket::Udp(
                 UdpSocket::bind(&settings.addr)
@@ -1431,12 +2062,20 @@ impl FecListener {
             let outside = task_outside;
             let options = task_options;
             let kcp = options.kcp(raw);
+            let plain = options.plain.is_some();
+            let room = options.envelope_room();
+            // MTU discovery: what each client settled on (by address), and how many probes each
+            // address had answered lately.
+            let mut settled: HashMap<IpAddr, (usize, Instant)> = HashMap::new();
+            let mut answered: HashMap<IpAddr, (u32, Instant)> = HashMap::new();
             let mut peers: HashMap<(SocketAddr, u32), Peer> = HashMap::new();
             let mut next_id = 0u64;
             let mut knocks: HashMap<IpAddr, Instant> = HashMap::new();
             let mut received = Incoming::new();
             let mut knock_buffer = [0; 64];
             let mut cleanup = tokio::time::interval(Duration::from_secs(5));
+            let mut reports = tokio::time::interval(REPORT_EVERY);
+            reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let result: io::Result<()> = tokio::select! {
                     count=outside.recv_batch(&mut received)=>async {
@@ -1444,8 +2083,31 @@ impl FecListener {
                         for index in 0..count? {
                             let (packet,source)=received.packet(index);
                             let Some(remote)=source else {continue;};
-                            let Some(conversation)=fec_conversation(packet,mtu) else {continue;};
+                            if let Some((id,kind,size))=read_probe(packet) {
+                                if options.knock && !knocks.contains_key(&remote.ip()) { continue; }
+                                if kind==PROBE_ASK && packet.len()<=mtu {
+                                    // At most 64 answers a second to one address, each no larger than
+                                    // its question.
+                                    let entry=answered.entry(remote.ip()).or_insert((0,Instant::now()));
+                                    if entry.1.elapsed()>=Duration::from_secs(1) { *entry=(0,Instant::now()); }
+                                    if entry.0<64 {
+                                        entry.0+=1;
+                                        let answer=probe_packet(id,PROBE_ANSWER,packet.len(),0);
+                                        if let Err(error)=outside.send_to(&answer,remote).await { tracing::debug!(%error,"probe answer not sent"); }
+                                    }
+                                } else if kind==PROBE_SETTLE && usize::from(size)>=512 {
+                                    if settled.len()>=4096 && !settled.contains_key(&remote.ip()) { settled.retain(|_,(_,when)|when.elapsed()<PROBE_KEEP); }
+                                    if settled.len()<4096 { settled.insert(remote.ip(),(usize::from(size).min(mtu),Instant::now())); }
+                                }
+                                continue;
+                            }
+                            let Some(conversation)=conversation_of(packet,mtu,plain) else {continue;};
                             let key=(remote,conversation);
+                            if is_report(packet) {
+                                // Adaptive FEC: how the peer received what this server sent.
+                                if let (Some(peer),Some(counts))=(peers.get(&key),read_report(packet)) { peer.control.on_report(&counts); }
+                                continue;
+                            }
                             if !peers.contains_key(&key) {
                                 if options.knock && !knocks.contains_key(&remote.ip()) { continue; }
                                 if peers.len()>=options.peer_limit() { continue; }
@@ -1453,14 +2115,21 @@ impl FecListener {
                                     && peers.keys().filter(|(address,_)|address.ip()==remote.ip()).count()>=options.max_peers_per_ip {
                                     continue;
                                 }
-                                let mut decoder=FecDecoder::default();
+                                let mut decoder=FecDecoder::new(plain);
                                 let packets=decoder.decode(packet,mtu);
                                 if packets.iter().all(|p|p.len()<24) { continue; }
                                 let id=next_id; next_id+=1;
                                 let measurements=tuning::Measurements::shared(&options);
                                 let activity=Arc::new(Activity::default());
-                                let sink=Arc::new(FecSink::new(outside.clone(),remote,mtu,measurements.clone(),activity.clone(),options.partial_flush(),options.send_queue(raw)));
-                                let socket=match KcpSocket::with_sink(&kcp,conversation,sink,kcp.stream) {
+                                let control=Arc::new(ParityControl::new(options.parity_max));
+                                // MTU discovery: send no larger than this client settled on.
+                                let peer_mtu=settled.get(&remote.ip()).filter(|(_,when)|when.elapsed()<PROBE_KEEP).map_or(mtu,|(size,_)|(*size).min(mtu));
+                                let mut peer_kcp=kcp;
+                                peer_kcp.mtu=peer_mtu-room;
+                                let mut sink=FecSink::new(outside.clone(),remote,peer_mtu,measurements.clone(),activity.clone(),if plain {None} else {options.partial_flush()},options.send_queue(raw),control.clone());
+                                sink.plain=plain;
+                                let sink=Arc::new(sink);
+                                let socket=match KcpSocket::with_sink(&peer_kcp,conversation,sink,peer_kcp.stream) {
                                     Ok(socket)=>socket,
                                     Err(error)=>{ tracing::debug!(%error,"fec session not created"); continue; }
                                 };
@@ -1472,7 +2141,7 @@ impl FecListener {
                                 task_population.fetch_add(1,Ordering::Relaxed);
                                 // The peer owns the registry entry and the population count from here
                                 // on, so a refused session cleans up by being dropped.
-                                let mut peer=Peer {session,decoder,inbox:Vec::new(),activity,measurements:measurements.clone(),id,
+                                let mut peer=Peer {session,decoder,control,inbox:Vec::new(),activity,measurements:measurements.clone(),id,
                                     registry:task_registry.clone(),population:task_population.clone()};
                                 if accept_tx.try_send((stream,measurements,remote)).is_err() { continue; }
                                 for packet in packets { if packet.len()>=24 {
@@ -1517,10 +2186,23 @@ impl FecListener {
                         }
                         Ok(())
                     }.await,
+                    // Adaptive FEC: tell every peer how the groups it sent arrived.
+                    _=reports.tick()=>{
+                        // A report that is not sent is like one lost on the way: the next follows.
+                        for ((remote,conversation),peer) in peers.iter_mut() {
+                            let losses=peer.decoder.take_losses();
+                            if losses.groups()>0 && let Err(error)=outside.send_to(&report_packet(*conversation,&losses),*remote).await {
+                                tracing::debug!(%error,"fec loss report not sent");
+                            }
+                        }
+                        Ok(())
+                    },
                     // Packet lanes that still hear their keepalives keep an idle session's entry.
                     _=cleanup.tick()=>{ let idle=Duration::from_secs(options.peer_idle_sec);
                         peers.retain(|key,p|p.activity.idle()<idle||outside.heard_within(key.0,idle));
-                        knocks.retain(|_,time|time.elapsed()<Duration::from_secs(options.knock_ttl_sec)); Ok(()) },
+                        knocks.retain(|_,time|time.elapsed()<Duration::from_secs(options.knock_ttl_sec));
+                        settled.retain(|_,(_,when)|when.elapsed()<PROBE_KEEP);
+                        answered.retain(|_,(_,when)|when.elapsed()<Duration::from_secs(5)); Ok(()) },
                 };
                 if let Err(error) = result {
                     // A single bad datagram or a transient send/recv error (e.g. an unrelated
@@ -1738,8 +2420,8 @@ mod tests {
                 packets.extend(encoder.encode(&packet));
                 sent.push(packet);
             }
-            let parity = encoder.flush().expect("a partial parity");
-            assert!(encoder.flush().is_none(), "the group was ended");
+            let parity = encoder.flush().into_iter().next().expect("a partial parity");
+            assert!(encoder.flush().is_empty(), "the group was ended");
             assert_eq!(fec_conversation(&parity, 1350), Some(conversation));
             assert_eq!(u32::from_le_bytes(parity[..4].try_into().unwrap()), 21);
             assert_eq!(parity[4..6], [KIND_PARTIAL, count as u8]);
@@ -1764,7 +2446,7 @@ mod tests {
             }
         }
         // Nothing to end: no packet.
-        assert!(FecEncoder::default().flush().is_none());
+        assert!(FecEncoder::default().flush().is_empty());
     }
 
     #[test]
@@ -1773,7 +2455,7 @@ mod tests {
         for _ in 0..3 {
             encoder.encode(&kcp_packet(7, b"abc"));
         }
-        let parity = encoder.flush().unwrap();
+        let parity = encoder.flush().remove(0);
         for count in [0u8, 10, 11, 255] {
             let mut bad = parity.clone();
             bad[5] = count;
@@ -1798,6 +2480,7 @@ mod tests {
             Arc::new(Activity::default()),
             Some(Duration::from_millis(10)),
             256,
+            Arc::new(ParityControl::new(1)),
         );
         let mut batch = Outgoing::default();
         for index in 0..3 {
@@ -1833,6 +2516,7 @@ mod tests {
             Arc::new(Activity::default()),
             None,
             8,
+            Arc::new(ParityControl::new(1)),
         );
         assert!(!sink.congested(), "an empty queue is not congested");
         // Fill the delayed queue directly (as a packet the socket would not take right away
@@ -1976,5 +2660,623 @@ mod tests {
         options.tuner.mode = FecTunerMode::Auto;
         options.tuner.max_window_bytes = 256 * 1024;
         assert!(options.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod adaptive_fec_tests {
+    use super::*;
+
+    fn kcp_packet(conversation: u32, index: usize) -> Vec<u8> {
+        let mut packet = vec![(index * 37 + 11) as u8; 24 + (index * 53) % 300];
+        packet[..4].copy_from_slice(&conversation.to_le_bytes());
+        packet[4] = index as u8;
+        packet
+    }
+
+    /// Every way of choosing `k` of `items`.
+    fn choose(items: &[usize], k: usize) -> Vec<Vec<usize>> {
+        if k == 0 {
+            return vec![vec![]];
+        }
+        let mut out = Vec::new();
+        for (position, &item) in items.iter().enumerate() {
+            for mut rest in choose(&items[position + 1..], k - 1) {
+                rest.insert(0, item);
+                out.push(rest);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn extra_parity_repairs_as_many_lost_shards_as_there_are_parities() {
+        let conversation = 0x5a5a_0102_u32;
+        for extra in 1..=MAX_EXTRA {
+            let mut encoder = FecEncoder { extra, ..FecEncoder::default() };
+            let sent: Vec<Vec<u8>> = (0..DATA).map(|index| kcp_packet(conversation, index)).collect();
+            let packets: Vec<Vec<u8>> = sent.iter().flat_map(|packet| encoder.encode(packet)).collect();
+            assert_eq!(packets.len(), DATA + 1 + extra);
+            for packet in &packets {
+                assert_eq!(fec_conversation(packet, 1500), Some(conversation), "every parity names the conversation");
+            }
+            // Lose any `lost` of the 11 + extra packets: all data arrives while lost <= 1 + extra.
+            let all: Vec<usize> = (0..packets.len()).collect();
+            for lost in 1..=1 + extra {
+                for gone in choose(&all, lost) {
+                    let mut decoder = FecDecoder::default();
+                    let mut received = Vec::new();
+                    for (index, packet) in packets.iter().enumerate() {
+                        if !gone.contains(&index) {
+                            received.extend(decoder.decode(packet, 1500));
+                        }
+                    }
+                    let mut sorted = received.clone();
+                    sorted.sort();
+                    let mut expected = sent.clone();
+                    expected.sort();
+                    assert_eq!(sorted, expected, "extra {extra}, lost {gone:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_group_with_extra_parity_repairs_several_losses() {
+        let conversation = 0x0102_0304_u32;
+        for count in 1..DATA {
+            for extra in 1..=MAX_EXTRA {
+                let mut encoder = FecEncoder { extra, ..FecEncoder::default() };
+                let sent: Vec<Vec<u8>> = (0..count).map(|index| kcp_packet(conversation, index)).collect();
+                let mut packets: Vec<Vec<u8>> = sent.iter().flat_map(|packet| encoder.encode(packet)).collect();
+                let parities = encoder.flush();
+                assert_eq!(parities.len(), 1 + extra);
+                packets.extend(parities);
+                let data: Vec<usize> = (0..count).collect();
+                for lost in 1..=count.min(1 + extra) {
+                    for gone in choose(&data, lost) {
+                        let mut decoder = FecDecoder::default();
+                        let mut received = Vec::new();
+                        for (index, packet) in packets.iter().enumerate() {
+                            if !gone.contains(&index) {
+                                received.extend(decoder.decode(packet, 1500));
+                            }
+                        }
+                        assert_eq!(received.len(), count, "count {count}, extra {extra}, lost {gone:?}");
+                        for index in &gone {
+                            assert!(received.contains(&sent[*index]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn more_losses_than_parities_repair_nothing_wrong() {
+        let mut encoder = FecEncoder { extra: 1, ..FecEncoder::default() };
+        let sent: Vec<Vec<u8>> = (0..DATA).map(|index| kcp_packet(9, index)).collect();
+        let packets: Vec<Vec<u8>> = sent.iter().flat_map(|packet| encoder.encode(packet)).collect();
+        let mut decoder = FecDecoder::default();
+        let mut received = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            if ![0, 1, 2].contains(&index) {
+                received.extend(decoder.decode(packet, 1500));
+            }
+        }
+        assert_eq!(received.len(), DATA - 3);
+        assert!(received.iter().all(|packet| sent.contains(packet)));
+    }
+
+    #[test]
+    fn the_first_parity_is_unchanged_by_extra_parity() {
+        let sent: Vec<Vec<u8>> = (0..DATA).map(|index| kcp_packet(3, index)).collect();
+        let mut plain = FecEncoder::default();
+        let mut adaptive = FecEncoder { extra: 3, ..FecEncoder::default() };
+        let a: Vec<Vec<u8>> = sent.iter().flat_map(|packet| plain.encode(packet)).collect();
+        let b: Vec<Vec<u8>> = sent.iter().flat_map(|packet| adaptive.encode(packet)).collect();
+        assert_eq!(a[..], b[..DATA + 1], "older versions read the same data and parity");
+        for extra in &b[DATA + 1..] {
+            assert_eq!(extra[4], KIND_EXTRA);
+            assert_eq!(u32::from_le_bytes(extra[..4].try_into().unwrap()), DATA as u32);
+        }
+    }
+
+    #[test]
+    fn extra_parity_kinds_out_of_range_are_ignored() {
+        let mut encoder = FecEncoder { extra: 1, ..FecEncoder::default() };
+        let packets: Vec<Vec<u8>> = (0..DATA).flat_map(|index| encoder.encode(&kcp_packet(5, index))).collect();
+        let extra = packets.last().unwrap().clone();
+        for high in [0x0a, 0x40 | 5, 0x10, 0x1b, 0xff] {
+            let mut bad = extra.clone();
+            bad[5] = high;
+            assert_eq!(fec_conversation(&bad, 1500), None, "{high:#x}");
+            assert!(FecDecoder::default().decode(&bad, 1500).is_empty());
+        }
+        let mut misplaced = extra.clone();
+        misplaced[..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(fec_conversation(&misplaced, 1500), None, "not in the parity slot");
+    }
+
+    #[test]
+    fn a_report_carries_the_loss_counts_and_its_conversation() {
+        let counts = LossCounts([90, 6, 3, 1, 0]);
+        let packet = report_packet(0x1234_5678, &counts);
+        assert_eq!(packet.len(), REPORT_LEN);
+        assert!(is_report(&packet));
+        assert_eq!(fec_conversation(&packet, 1500), Some(0x1234_5678));
+        assert_eq!(read_report(&packet), Some(counts));
+        assert!(FecDecoder::default().decode(&packet, 1500).is_empty(), "never handed to KCP");
+        let mut wrong = packet.clone();
+        wrong[12] ^= 1;
+        assert_eq!(read_report(&wrong), None, "the total must match the counts");
+        assert_eq!(read_report(&packet[..REPORT_LEN - 1]), None);
+        let mut other_version = packet.clone();
+        other_version[5] = 2;
+        assert!(!is_report(&other_version));
+        assert_eq!(fec_conversation(&other_version, 1500), None);
+    }
+
+    #[test]
+    fn the_decoder_counts_the_losses_of_each_group() {
+        let mut encoder = FecEncoder::default();
+        let mut decoder = FecDecoder::default();
+        // Group g loses g % 4 of its data shards; the parity always arrives.
+        for group in 0..(MAX_GROUPS + 8) {
+            for index in 0..DATA {
+                let packets = encoder.encode(&kcp_packet(1, index));
+                if index < group % 4 {
+                    // The data shard is lost; a parity (when this was the tenth) still arrives.
+                    for packet in &packets[1..] {
+                        decoder.decode(packet, 1500);
+                    }
+                } else {
+                    for packet in &packets {
+                        decoder.decode(packet, 1500);
+                    }
+                }
+            }
+        }
+        // The first 8 groups left the window: losses 0, 1, 2, 3, 0, 1, 2, 3.
+        assert_eq!(decoder.take_losses(), LossCounts([2, 2, 2, 2, 0]));
+        assert_eq!(decoder.take_losses().groups(), 0, "taken");
+    }
+
+    #[test]
+    fn extra_parity_follows_the_reports() {
+        let control = ParityControl::new(4);
+        assert_eq!(control.extra(), 0, "nothing before the peer reports");
+        let clean = LossCounts([100, 0, 0, 0, 0]);
+        control.on_report(&clean);
+        assert_eq!(control.extra(), 0, "a clean link needs none");
+        // A tenth of the groups lose two shards: one extra parity repairs them.
+        control.on_report(&LossCounts([80, 10, 10, 0, 0]));
+        assert_eq!(control.extra(), 1);
+        // Losses of three in a group too: two.
+        control.on_report(&LossCounts([60, 20, 10, 10, 0]));
+        assert_eq!(control.extra(), 2);
+        // Clean again: one less only after ten calm reports in a row.
+        for _ in 0..CALM_REPORTS * 3 {
+            control.on_report(&clean);
+        }
+        assert!(control.extra() < 2);
+        for _ in 0..CALM_REPORTS * 20 {
+            control.on_report(&clean);
+        }
+        assert_eq!(control.extra(), 0);
+        // Never more than parity_max allows.
+        let limited = ParityControl::new(2);
+        for _ in 0..5 {
+            limited.on_report(&LossCounts([10, 10, 30, 30, 30]));
+        }
+        assert_eq!(limited.extra(), 1);
+        let off = ParityControl::new(1);
+        off.on_report(&LossCounts([10, 10, 30, 30, 30]));
+        assert_eq!(off.extra(), 0);
+    }
+
+    /// 3% random loss: a group of 11 loses two or more about 4% of the time, three or more about
+    /// 0.4%: one extra parity is enough, and the controller must settle there.
+    #[test]
+    fn random_loss_of_three_percent_settles_on_one_extra_parity() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut lost = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % 1000 < 30
+        };
+        let control = ParityControl::new(4);
+        control.on_report(&LossCounts::default());
+        let mut encoder = FecEncoder::default();
+        let mut decoder = FecDecoder::default();
+        let mut histogram = LossCounts::default();
+        for round in 0..200 {
+            for index in 0..110 {
+                encoder.extra = control.extra();
+                for packet in encoder.encode(&kcp_packet(7, index)) {
+                    if !lost() {
+                        decoder.decode(&packet, 1500);
+                    }
+                }
+            }
+            let counts = decoder.take_losses();
+            for (total, count) in histogram.0.iter_mut().zip(counts.0) {
+                *total += count;
+            }
+            control.on_report(&counts);
+            let _ = round;
+        }
+        let groups = f64::from(histogram.groups());
+        let share: Vec<f64> = histogram.0.iter().map(|&count| f64::from(count) / groups).collect();
+        assert!((0.66..0.77).contains(&share[0]), "{share:?}");
+        assert!(share[3] + share[4] < 0.01, "{share:?}");
+        assert_eq!(control.extra(), 1, "{share:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extra_parity_stops_when_reports_stop() {
+        let control = ParityControl::new(4);
+        for _ in 0..3 {
+            control.on_report(&LossCounts([50, 25, 25, 0, 0]));
+        }
+        assert_eq!(control.extra(), 1);
+        tokio::time::advance(REPORT_SILENCE + Duration::from_secs(1)).await;
+        assert_eq!(control.extra(), 0, "an old peer, or one that went quiet");
+    }
+
+    /// A lossy relay between a client and a listener: every group loses two packets, which one
+    /// parity cannot repair. Once the reports flow, the data needs fewer KCP resends.
+    #[tokio::test]
+    async fn a_lossy_path_gets_extra_parity_end_to_end() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut listener_settings: Listener = serde_json::from_value(serde_json::json!({
+            "addr": "127.0.0.1:0", "transport": "fec-udp", "fec": {"knock": false}
+        }))?;
+        listener_settings.fec.knock = false;
+        let mut listener = FecListener::bind(&listener_settings).await?;
+        let server = listener.local_addr();
+        // The relay drops the 3rd and 7th packet of every 12 in each direction.
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let relay_address = relay.local_addr()?;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+        upstream.connect(server).await?;
+        tokio::spawn(async move {
+            let mut client = None;
+            let (mut up, mut down) = (0u64, 0u64);
+            let mut a = vec![0; 2048];
+            let mut b = vec![0; 2048];
+            loop {
+                tokio::select! {
+                    Ok((size, from)) = relay.recv_from(&mut a) => {
+                        client = Some(from);
+                        up += 1;
+                        if up % 12 != 3 && up % 12 != 7 { let _ = upstream.send(&a[..size]).await; }
+                    }
+                    Ok(size) = upstream.recv(&mut b) => {
+                        down += 1;
+                        if let Some(client) = client && down % 12 != 3 && down % 12 != 7 {
+                            let _ = relay.send_to(&b[..size], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        let path: ClientPath = serde_json::from_value(serde_json::json!({
+            "addr": relay_address.to_string(), "transport": "fec-udp", "fec": {"knock": false}
+        }))?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let size = stream.read(&mut buffer).await?;
+                if size == 0 {
+                    break;
+                }
+                stream.write_all(&buffer[..size]).await?;
+            }
+            anyhow::Ok(())
+        });
+        let mut client = connect(&path).await?;
+        let block: Vec<u8> = (0..256 * 1024u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut back = vec![0; block.len()];
+        for _ in 0..4 {
+            client.write_all(&block).await?;
+            timeout(Duration::from_secs(30), client.read_exact(&mut back)).await??;
+            assert_eq!(back, block);
+        }
+        drop(client);
+        server_task.abort();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn key() -> crate::udp_hop::Key {
+        crate::udp_hop::Key::new(zeroize::Zeroizing::new([9; 32]))
+    }
+
+    /// Echoes everything on every stream the listener accepts.
+    fn echo(mut listener: FecListener) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(mut stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    while let Ok(size) = stream.read(&mut buffer).await {
+                        if size == 0 || stream.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    async fn round_trip(stream: &mut BoxIo, bytes: usize) -> Result<()> {
+        let block: Vec<u8> = (0..bytes as u32).map(|i| (i * 7 % 253) as u8).collect();
+        let mut back = vec![0; block.len()];
+        // In pieces, as the tunnel writes: the KCP library refuses one write larger than its window.
+        for piece in block.chunks(16 * 1024) {
+            stream.write_all(piece).await?;
+        }
+        timeout(Duration::from_secs(30), stream.read_exact(&mut back)).await??;
+        ensure!(back == block, "echo differs");
+        Ok(())
+    }
+
+    /// A relay that drops every datagram larger than `largest` bytes, both ways.
+    async fn narrow_relay(server: SocketAddr, largest: usize) -> Result<SocketAddr> {
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = relay.local_addr()?;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+        upstream.connect(server).await?;
+        tokio::spawn(async move {
+            let mut client = None;
+            let mut a = vec![0; 4096];
+            let mut b = vec![0; 4096];
+            loop {
+                tokio::select! {
+                    Ok((size, from)) = relay.recv_from(&mut a) => {
+                        client = Some(from);
+                        if size <= largest { let _ = upstream.send(&a[..size]).await; }
+                    }
+                    Ok(size) = upstream.recv(&mut b) => {
+                        if let Some(client) = client && size <= largest {
+                            let _ = relay.send_to(&b[..size], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(address)
+    }
+
+    #[tokio::test]
+    async fn a_narrow_path_is_found_and_used() -> Result<()> {
+        let settings: Listener = serde_json::from_value(serde_json::json!({
+            "addr": "127.0.0.1:0", "transport": "fec-udp", "fec": {"knock": false}
+        }))?;
+        let listener = FecListener::bind(&settings).await?;
+        let relay = narrow_relay(listener.local_addr(), 1100).await?;
+        let server = echo(listener);
+        let path: ClientPath = serde_json::from_value(serde_json::json!({
+            "addr": relay.to_string(), "transport": "fec-udp", "fec": {"knock": false}
+        }))?;
+        let mut stream = timeout(Duration::from_secs(10), connect(&path)).await??;
+        round_trip(&mut stream, 512 * 1024).await?;
+        let found = found_sizes().lock().unwrap().get(&relay).map(|(size, _)| *size);
+        assert_eq!(found, Some(Some(1100)), "the largest size that got through both ways");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_probes_keeps_the_configured_size() -> Result<()> {
+        // A socket that swallows everything stands for an older server.
+        let silent = UdpSocket::bind("127.0.0.1:0").await?;
+        let network = NetworkSocket::Udp(UdpSocket::bind("127.0.0.1:0").await?);
+        let started = Instant::now();
+        assert_eq!(probe(&network, silent.local_addr()?, 1350).await, None);
+        assert!(started.elapsed() <= PROBE_WAIT + Duration::from_millis(500));
+        Ok(())
+    }
+
+    #[test]
+    fn probes_are_recognised_only_whole() {
+        let packet = probe_packet(77, PROBE_ASK, 900, 0);
+        assert_eq!(packet.len(), 900);
+        assert_eq!(read_probe(&packet), Some((77, PROBE_ASK, 0)));
+        assert_eq!(read_probe(&packet[..899]), None, "a cut probe");
+        assert_eq!(fec_conversation(&packet, 1500), None, "not an envelope this or an older version reads");
+        assert_eq!(plain_conversation(&packet, 1500), None, "not a KCP packet");
+        let settle = probe_packet(5, PROBE_SETTLE, 0, 1200);
+        assert_eq!(read_probe(&settle), Some((5, PROBE_SETTLE, 1200)));
+        assert_eq!(read_probe(&probe_packet(0, PROBE_ASK, 600, 0)), None, "id 0");
+        assert_eq!(probe_sizes(1350), vec![1350, 1300, 1280, 1240, 1200, 1150, 1100, 1000, 900, 800, 700, 600]);
+    }
+
+    #[tokio::test]
+    async fn fec_udp_hops_ports_and_keeps_its_session() -> Result<()> {
+        let mut settings: Listener = serde_json::from_value(serde_json::json!({
+            "addr": "127.0.0.1:0", "transport": "fec-udp",
+            "fec": {"hopping": {"enabled": true, "first_port": 0, "last_port": 0, "every_min_sec": 5, "every_max_sec": 5}}
+        }))?;
+        // A free run of 33 ports for the tunnel port and its 32 hopping ports.
+        let base = loop {
+            let probe = UdpSocket::bind("127.0.0.1:0").await?;
+            let port = probe.local_addr()?.port();
+            drop(probe);
+            if port < 60_000 {
+                let mut held = Vec::new();
+                for next in port..=port + 32 {
+                    match UdpSocket::bind(("127.0.0.1", next)).await {
+                        Ok(socket) => held.push(socket),
+                        Err(_) => break,
+                    }
+                }
+                if held.len() == 33 {
+                    break port;
+                }
+            }
+        };
+        settings.addr = format!("127.0.0.1:{base}");
+        settings.fec.hopping.key = Some(key());
+        let server = echo(FecListener::bind(&settings).await?);
+        let mut path: ClientPath = serde_json::from_value(serde_json::json!({
+            "addr": settings.addr, "transport": "fec-udp",
+            "fec": {"hopping": {"enabled": true, "every_min_sec": 5, "every_max_sec": 5}}
+        }))?;
+        path.fec.hopping.key = Some(key());
+        let mut stream = timeout(Duration::from_secs(10), connect(&path)).await??;
+        let moves = crate::transport_metrics::HOP_CHANGES.load(Ordering::Relaxed);
+        round_trip(&mut stream, 256 * 1024).await?;
+        // Keep the session busy across a move (every 5 s).
+        let until = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < until {
+            round_trip(&mut stream, 32 * 1024).await?;
+        }
+        assert!(crate::transport_metrics::HOP_CHANGES.load(Ordering::Relaxed) > moves, "moved at least once");
+        round_trip(&mut stream, 256 * 1024).await?;
+        // A client without the key gets nothing through.
+        let mut stranger = path.clone();
+        stranger.fec.hopping.key = Some(crate::udp_hop::Key::new(zeroize::Zeroizing::new([1; 32])));
+        stranger.fec.mtu_discovery = false;
+        let mut other = connect(&stranger).await?;
+        other.write_all(b"hello").await?;
+        let mut byte = [0u8; 1];
+        assert!(timeout(Duration::from_secs(2), other.read(&mut byte)).await.is_err(), "nothing comes back");
+        server.abort();
+        Ok(())
+    }
+
+    fn kcp_listener(addr: &str, kcp: serde_json::Value) -> Result<Listener> {
+        Ok(serde_json::from_value(serde_json::json!({"addr": addr, "transport": "kcp", "kcp": kcp}))?)
+    }
+    fn kcp_path(addr: &str, kcp: serde_json::Value) -> Result<ClientPath> {
+        Ok(serde_json::from_value(serde_json::json!({"addr": addr, "transport": "kcp", "kcp": kcp}))?)
+    }
+
+    #[tokio::test]
+    async fn plain_kcp_on_this_path_reaches_a_plain_kcp_server() -> Result<()> {
+        // The KCP library's own listener, as every version before 0.15.0 runs it.
+        let settings = kcp_listener("127.0.0.1:0", serde_json::json!({}))?;
+        let mut acceptor = crate::kcp_carrier::Acceptor::bind(&settings).await?;
+        let crate::kcp_carrier::Acceptor::Kcp(listener) = &acceptor else { panic!("the library's listener") };
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            while let Ok(incoming) = acceptor.accept().await {
+                let crate::kcp_carrier::Incoming::Kcp(mut stream, _) = incoming else { continue };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    while let Ok(size) = stream.read(&mut buffer).await {
+                        if size == 0 || stream.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let path = kcp_path(&address.to_string(), serde_json::json!({}))?;
+        let mut stream = timeout(Duration::from_secs(10), connect_kcp(&path)).await??;
+        round_trip(&mut stream, 512 * 1024).await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kcp_discovery_against_a_plain_kcp_server_still_connects() -> Result<()> {
+        // The KCP library's own listener, as a server before 0.15.0 runs it: it takes the probes
+        // for a session of their own, on their own socket, and the tunnel's session is untouched.
+        let settings = kcp_listener("127.0.0.1:0", serde_json::json!({}))?;
+        let mut acceptor = crate::kcp_carrier::Acceptor::bind(&settings).await?;
+        let crate::kcp_carrier::Acceptor::Kcp(listener) = &acceptor else { panic!("the library's listener") };
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            while let Ok(incoming) = acceptor.accept().await {
+                let crate::kcp_carrier::Incoming::Kcp(mut stream, _) = incoming else { continue };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    while let Ok(size) = stream.read(&mut buffer).await {
+                        if size == 0 || stream.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let path = kcp_path(&address.to_string(), serde_json::json!({"mtu_discovery": true}))?;
+        let mut stream = timeout(Duration::from_secs(10), connect_kcp(&path)).await??;
+        round_trip(&mut stream, 256 * 1024).await?;
+        assert_eq!(found_sizes().lock().unwrap().get(&address).map(|(size, _)| *size), Some(None), "no answers");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plain_kcp_client_reaches_this_path() -> Result<()> {
+        let settings = kcp_listener("127.0.0.1:0", serde_json::json!({"mtu_discovery": true}))?;
+        let listener = FecListener::bind_kcp(&settings).await?;
+        let address = listener.local_addr();
+        let server = echo(listener);
+        let mut stream: BoxIo = Box::new(
+            crate::kcp_carrier::connect(&address.to_string(), &crate::config::KcpOptions::default(), None).await?,
+        );
+        round_trip(&mut stream, 512 * 1024).await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kcp_with_discovery_finds_a_narrow_path() -> Result<()> {
+        let settings = kcp_listener("127.0.0.1:0", serde_json::json!({"mtu_discovery": true}))?;
+        let listener = FecListener::bind_kcp(&settings).await?;
+        let relay = narrow_relay(listener.local_addr(), 1000).await?;
+        let server = echo(listener);
+        let path = kcp_path(&relay.to_string(), serde_json::json!({"mtu_discovery": true}))?;
+        assert!(path.kcp.own_path());
+        let mut stream = timeout(Duration::from_secs(10), connect_kcp(&path)).await??;
+        round_trip(&mut stream, 512 * 1024).await?;
+        assert_eq!(found_sizes().lock().unwrap().get(&relay).map(|(size, _)| *size), Some(Some(1000)));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kcp_hops_ports() -> Result<()> {
+        let hopping = serde_json::json!({"enabled": true, "first_port": 0, "last_port": 0, "every_min_sec": 5, "every_max_sec": 5});
+        let base = loop {
+            let probe = UdpSocket::bind("127.0.0.1:0").await?;
+            let port = probe.local_addr()?.port();
+            drop(probe);
+            if port < 60_000 {
+                let mut held = Vec::new();
+                for next in port..=port + 32 {
+                    match UdpSocket::bind(("127.0.0.1", next)).await {
+                        Ok(socket) => held.push(socket),
+                        Err(_) => break,
+                    }
+                }
+                if held.len() == 33 {
+                    break port;
+                }
+            }
+        };
+        let mut settings = kcp_listener(&format!("127.0.0.1:{base}"), serde_json::json!({"hopping": hopping, "mtu_discovery": true}))?;
+        settings.kcp.hopping.key = Some(key());
+        let server = echo(FecListener::bind_kcp(&settings).await?);
+        let mut path = kcp_path(&settings.addr, serde_json::json!({"hopping": hopping, "mtu_discovery": true}))?;
+        path.kcp.hopping.key = Some(key());
+        let mut stream = timeout(Duration::from_secs(10), connect_kcp(&path)).await??;
+        let until = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < until {
+            round_trip(&mut stream, 64 * 1024).await?;
+        }
+        round_trip(&mut stream, 512 * 1024).await?;
+        server.abort();
+        Ok(())
     }
 }

@@ -108,6 +108,10 @@ impl Acceptor {
             Ok(Self::Xhttp(
                 crate::xhttp_carrier::Acceptor::bind(listener).await?,
             ))
+        } else if listener.transport == Transport::Kcp && listener.kcp.own_path() {
+            Ok(Self::Fec(Box::new(
+                crate::fec_carrier::FecListener::bind_kcp(listener).await?,
+            )))
         } else if listener.transport == Transport::Kcp {
             let socket = tokio::net::UdpSocket::bind(&listener.addr)
                 .await

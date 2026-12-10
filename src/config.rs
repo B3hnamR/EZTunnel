@@ -274,6 +274,13 @@ pub struct KcpOptions {
     /// Most packets resent at once (per `interval_ms`) because their retransmission timer expired
     /// (0 = no limit).
     pub resend_burst: u32,
+    /// Moves between a range of ports now and then (see `udp_hop`). Both ends must have it, with
+    /// the same ports; needs 0.15.0 or later on both servers.
+    pub hopping: crate::udp_hop::Options,
+    /// Before each session, finds the largest packet that gets through both ways (up to `mtu`).
+    /// Both servers need 0.15.0 or later: a plain KCP server before it would take the probes for
+    /// a new session. New KCP tunnels turn it on.
+    pub mtu_discovery: bool,
 }
 
 impl Default for KcpOptions {
@@ -296,11 +303,18 @@ impl Default for KcpOptions {
             congestion_control: false,
             socket_buf_bytes: 4 * 1024 * 1024,
             resend_burst: 128,
+            hopping: crate::udp_hop::Options::default(),
+            mtu_discovery: false,
         }
     }
 }
 
 impl KcpOptions {
+    /// Whether the tunnel runs on EZTunnel's own packet path (needed for port hopping and MTU
+    /// discovery) instead of the plain KCP library's.
+    pub fn own_path(&self) -> bool {
+        self.hopping.enabled || self.mtu_discovery
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             (512..=9000).contains(&self.mtu),
@@ -331,6 +345,7 @@ impl KcpOptions {
             self.resend_burst <= 8192,
             "kcp resend_burst must be 0..8192"
         );
+        self.hopping.validate()?;
         Ok(())
     }
 }
@@ -674,6 +689,10 @@ pub struct PortMap {
     /// service must expect it. Off when absent. Needs EZTunnel 0.7.1 or later on both servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<u8>,
+    /// This port's own download and upload cap (beside the tunnel's `speed_limit`). Absent or 0
+    /// = none. Takes effect on the server the users connect to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit: Option<crate::rate::SpeedLimit>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1011,6 +1030,10 @@ pub struct Config {
     /// Data limit per period (off by default).
     #[serde(default, skip_serializing_if = "is_default_quota")]
     pub quota: Quota,
+    /// Speed limit for everything this tunnel carries to and from its users: forwarded ports and
+    /// SOCKS5 (off by default). Takes effect on the server the users connect to.
+    #[serde(default, skip_serializing_if = "crate::rate::SpeedLimit::is_none")]
+    pub speed_limit: crate::rate::SpeedLimit,
 }
 
 fn is_default_schedule(value: &Schedule) -> bool {
@@ -1707,6 +1730,8 @@ impl Config {
             listener.fec.parallax_lanes_key = Some(crate::parallax_lanes::Key::new(key.parallax_lanes_key()));
             listener.fec.lane_silence = Some(crate::parallax_lanes::silence_for(self.timeouts.probe_sec));
             listener.fec.packet_lane_key = Some(crate::packet_lane::Key::new(key.packet_lane_key()));
+            listener.fec.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
+            listener.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             if let Some(raw)=&mut listener.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
         }
         for path in &mut self.paths {
@@ -1718,6 +1743,8 @@ impl Config {
             path.fec.parallax_lanes_key = Some(crate::parallax_lanes::Key::new(key.parallax_lanes_key()));
             path.fec.lane_silence = Some(crate::parallax_lanes::silence_for(self.timeouts.probe_sec));
             path.fec.packet_lane_key = Some(crate::packet_lane::Key::new(key.packet_lane_key()));
+            path.fec.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
+            path.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             if let Some(raw)=&mut path.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
         }
         Ok(())
@@ -1791,6 +1818,12 @@ impl Config {
                 ensure!(!raw.hopping.enabled||raw_fec,"adaptive hopping currently requires a raw FEC carrier");
                 ensure!(!raw.hopping.enabled||shared_key,"adaptive hopping requires tunnel_key or tunnel_key_file");
             }
+            ensure!(!fec.hopping.enabled||transport==Transport::FecUdp,"fec.hopping is for fec-udp tunnels (raw carriers have raw.hopping)");
+            ensure!(!fec.hopping.enabled||shared_key,"port hopping requires tunnel_key or tunnel_key_file");
+        }
+        for (transport,kcp) in self.listeners.iter().map(|entry|(entry.transport,&entry.kcp)).chain(self.paths.iter().map(|entry|(entry.transport,&entry.kcp))) {
+            ensure!(!kcp.hopping.enabled||transport==Transport::Kcp,"kcp.hopping is for kcp tunnels");
+            ensure!(!kcp.hopping.enabled||shared_key,"port hopping requires tunnel_key or tunnel_key_file");
         }
         ensure!(
             self.crypto_level == 1 && self.crypto_min == 1,
@@ -1908,6 +1941,14 @@ impl Config {
         self.queues.validate()?;
         self.schedule.validate()?;
         self.quota.validate()?;
+        self.speed_limit.validate("speed_limit")?;
+        for listener in &self.listeners {
+            for map in &listener.maps {
+                if let Some(limit) = &map.speed_limit {
+                    limit.validate(&format!("speed_limit of the port {}", map.bind))?;
+                }
+            }
+        }
         ensure!(
             crate::stealth::valid_version(self.wire_version),
             "wire_version must be 1, 2 or 3"

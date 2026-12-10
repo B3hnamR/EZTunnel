@@ -102,7 +102,19 @@
       days: String(data.quota.period_days),
       values,
       tunnel: (data.tunnel_ports ?? []).map((c) => (c.port == null ? "" : String(c.port))),
-      carrier: { ...(data.carrier ?? {}), pool: data.carrier?.pool == null ? null : String(data.carrier.pool), game: data.carrier?.game ? { ...data.carrier.game } : null },
+      carrier: {
+        ...(data.carrier ?? {}),
+        pool: data.carrier?.pool == null ? null : String(data.carrier.pool),
+        game: data.carrier?.game ? { ...data.carrier.game } : null,
+        hopping: data.carrier?.hopping ? { ...data.carrier.hopping, first: String(data.carrier.hopping.first), last: String(data.carrier.hopping.last) } : null,
+      },
+      speed: data.speed_limit
+        ? {
+            down: mbpsText(data.speed_limit.download),
+            up: mbpsText(data.speed_limit.upload),
+            ports: data.speed_limit.ports.map((p) => ({ ...p, down: mbpsText(p.download), up: mbpsText(p.upload) })),
+          }
+        : null,
     };
     limitOn = data.quota.limit_gb > 0;
     if (limitOn) lastLimit = String(data.quota.limit_gb);
@@ -227,6 +239,35 @@
   const portsError = $derived(screen?.ports && !chips.length ? t("portsErr") : "");
   const restartError = $derived(!whole(form.restart) || +plain(form.restart) > 8760 ? t("restartErr") : "");
 
+  // Speed limits: Mbit/s, empty or 0 = none.
+  function mbpsText(v) {
+    return v > 0 ? String(v) : "";
+  }
+  /** A typed speed as a number (0 = none), or NaN when it is not one. */
+  function mbps(text) {
+    const s = plain(text).replace(",", ".");
+    if (s === "") return 0;
+    const v = Number(s);
+    return Number.isFinite(v) && (v === 0 || (v >= 0.1 && v <= 100000)) ? v : NaN;
+  }
+  const speedError = $derived.by(() => {
+    const sp = form.speed;
+    if (!sp) return "";
+    const all = [sp.down, sp.up, ...sp.ports.flatMap((p) => [p.down, p.up])];
+    return all.some((v) => Number.isNaN(mbps(v))) ? t("spdErr") : "";
+  });
+  const mbpsName = (v) => (v > 0 ? t("spdMbps", num(v)) : t("spdNone"));
+
+  // Port hopping: a range of 1 to 256 ports from 1024 up.
+  const hopError = $derived.by(() => {
+    const h = form.carrier?.hopping;
+    if (!h?.on) return "";
+    const a = plain(h.first), b = plain(h.last);
+    if (!whole(a) || !whole(b)) return t("hopErr");
+    const first = +a, last = +b;
+    return first < 1024 || last < first || last - first >= 256 || last > 65535 ? t("hopErr") : "";
+  });
+
   // The port between the two servers, one per carrier.
   const tunnelCarriers = $derived(screen?.tunnel_ports ?? []);
   const tunnelEditable = $derived(tunnelCarriers.some((c) => c.port != null && !c.fixed));
@@ -288,8 +329,23 @@
       const same = g.on === was.game.on && (!g.on || (+g.port === was.game.port && +g.copies === was.game.copies && (g.iran_address ?? "") === (was.game.iran_address ?? "")));
       if (!same) carrier.game = g.on ? { on: true, port: +g.port, copies: +g.copies, iran_address: g.iran_address || null } : { on: false };
     }
+    if (was.hopping && now.hopping && !hopError) {
+      const h = now.hopping;
+      const same = h.on === was.hopping.on && (!h.on || (+plain(h.first) === was.hopping.first && +plain(h.last) === was.hopping.last));
+      if (!same) carrier.hopping = h.on ? { on: true, first: +plain(h.first), last: +plain(h.last) } : { on: false };
+    }
+    if (was.mtu_discovery != null && now.mtu_discovery !== was.mtu_discovery) carrier.mtu_discovery = now.mtu_discovery;
     if (Object.keys(carrier).length) out.carrier = carrier;
     if (tunnelChange) out.tunnel_ports = tunnelChange;
+    const sp = form.speed;
+    if (sp && screen.speed_limit && !speedError) {
+      const was = screen.speed_limit;
+      const ports = sp.ports.map((p) => ({ bind: p.bind, type: p.type, download: mbps(p.down), upload: mbps(p.up) }));
+      const portsSame = ports.every((p, i) => p.download === was.ports[i].download && p.upload === was.ports[i].upload);
+      if (mbps(sp.down) !== was.download || mbps(sp.up) !== was.upload || !portsSame) {
+        out.speed_limit = { download: mbps(sp.down), upload: mbps(sp.up), ports };
+      }
+    }
     const settings = [];
     for (const s of screen.settings) {
       const value = settingValue(s);
@@ -327,6 +383,18 @@
     if (c.carrier?.tls_profile) rows.push([t("chTlsLook"), t(screen.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic"), t(c.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic")]);
     if (c.carrier?.game) rows.push([t("chGame"), screen.carrier.game.on ? `${t("chOn")} · ${screen.carrier.game.copies}× · ${screen.carrier.game.port}` : t("chOff"), c.carrier.game.on ? `${t("chOn")} · ${c.carrier.game.copies}× · ${c.carrier.game.port}` : t("chOff")]);
     if (c.carrier?.tls_fragment != null) rows.push([t("chTlsFrag"), screen.carrier.tls_fragment ? t("chOn") : t("chOff"), c.carrier.tls_fragment ? t("chOn") : t("chOff")]);
+    const hopName = (h) => (h.on ? `${t("chOn")} · ${h.first}-${h.last}` : t("chOff"));
+    if (c.carrier?.hopping) rows.push([t("hopH"), hopName(screen.carrier.hopping), hopName(c.carrier.hopping)]);
+    if (c.carrier?.mtu_discovery != null) rows.push([t("mtuH"), screen.carrier.mtu_discovery ? t("chOn") : t("chOff"), c.carrier.mtu_discovery ? t("chOn") : t("chOff")]);
+    if (c.speed_limit) {
+      const was = screen.speed_limit;
+      const pair = (d, u) => `${mbpsName(d)} ↓ · ${mbpsName(u)} ↑`;
+      if (c.speed_limit.download !== was.download || c.speed_limit.upload !== was.upload) rows.push([t("spdTunnel"), pair(was.download, was.upload), pair(c.speed_limit.download, c.speed_limit.upload)]);
+      for (const [i, p] of c.speed_limit.ports.entries()) {
+        const old = was.ports[i];
+        if (p.download !== old.download || p.upload !== old.upload) rows.push([t("spdPort", p.bind, p.type), pair(old.download, old.upload), pair(p.download, p.upload)]);
+      }
+    }
     if (c.restart_hours != null) rows.push([t("chRestart"), t("restartEveryT", String(screen.restart_hours ?? 0)), t("restartEveryT", String(c.restart_hours))]);
     for (const s of c.settings ?? []) {
       const old = screen.settings.find((x) => x.name === s.name && x.place === s.place);
@@ -342,7 +410,7 @@
   const poolError = $derived(poolChanged && (!whole(form.carrier.pool) || +plain(form.carrier.pool) < 1 || +plain(form.carrier.pool) > 16) ? t("poolErr") : "");
   /** Speed modes exist for KCP and FEC carriers, and for Parallax in packet mode. */
   const speedShown = $derived(screen?.carrier?.speed != null || (screen?.carrier?.parallax_mode != null && form.carrier?.parallax_mode === "packet"));
-  const invalid = $derived(Boolean(tunnelError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
+  const invalid = $derived(Boolean(tunnelError || hopError || speedError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
   const portsChanged = $derived(Boolean(changes.ports || changes.proxy_protocol != null));
 
   function failureText(status) {
@@ -363,16 +431,28 @@
       // A new tunnel port goes to the other end too. Its carriers are read first, so nothing is
       // saved here when the other end cannot take the same ports.
       const sent = kind === "edit" ? changes : null;
+      // Port hopping must match too: it goes to the other end the same way.
       const alsoThere = [];
-      if (sent?.tunnel_ports) {
+      if (sent?.tunnel_ports || sent?.carrier?.hopping) {
         for (const o of onlineOthers) {
           const there = await getEditable(o.name, o.server);
-          const list = there.data?.tunnel_ports ?? [];
-          if (there.status !== 200 || list.length !== sent.tunnel_ports.length) {
-            problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
-            return;
+          const body = {};
+          if (sent.tunnel_ports) {
+            const list = there.data?.tunnel_ports ?? [];
+            if (there.status !== 200 || list.length !== sent.tunnel_ports.length) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            body.tunnel_ports = sent.tunnel_ports.map((p, i) => (p == null || list[i].fixed ? null : p));
           }
-          alsoThere.push({ ...o, ports: sent.tunnel_ports.map((p, i) => (p == null || list[i].fixed ? null : p)) });
+          if (sent.carrier?.hopping) {
+            if (there.status !== 200 || there.data?.carrier?.hopping == null) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            body.carrier = { hopping: sent.carrier.hopping };
+          }
+          alsoThere.push({ ...o, body });
         }
       }
       const { status, data } = kind === "undo" ? await undoEdit(name, server) : await saveEdit(name, sent, server);
@@ -386,7 +466,7 @@
           pending[otherKey] = "edit";
           let answer;
           try {
-            answer = await saveEdit(o.name, { tunnel_ports: o.ports }, o.server);
+            answer = await saveEdit(o.name, o.body, o.server);
           } catch {
             answer = { status: 504, data: null };
           } finally {
@@ -400,7 +480,7 @@
             return;
           }
         }
-        say(t("tpBothT", name));
+        say(t(sent.tunnel_ports ? "tpBothT" : "hopBothT", name));
         shut();
         return;
       }
@@ -552,6 +632,30 @@
             {/if}
           </section>
         {/if}
+        {#if screen.carrier?.hopping}
+          <section class="ed-sec" aria-labelledby="ed-hop-h">
+            <header><h3 id="ed-hop-h">{t("hopH")}</h3>{#if changes.carrier?.hopping || changes.carrier?.mtu_discovery != null}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
+            <p class="muted small m0">{t("hopHelp")}</p>
+            <label class="switch mt12"><input type="checkbox" role="switch" bind:checked={form.carrier.hopping.on} />{t("hopOn")}</label>
+            {#if form.carrier.hopping.on}
+              <div class="ed-grid">
+                <div><label class="flabel" for="ed-hop1">{t("hopFirst")}</label><input id="ed-hop1" class="input ltr" inputmode="numeric" bind:value={form.carrier.hopping.first} aria-invalid={Boolean(hopError)} aria-describedby="ed-hop-note" /></div>
+                <div><label class="flabel" for="ed-hop2">{t("hopLast")}</label><input id="ed-hop2" class="input ltr" inputmode="numeric" bind:value={form.carrier.hopping.last} aria-invalid={Boolean(hopError)} aria-describedby="ed-hop-note" /></div>
+              </div>
+            {/if}
+            {#if hopError}
+              <p id="ed-hop-note" class="small m0 bad-t" aria-live="polite">{hopError}</p>
+            {:else if changes.carrier?.hopping && onlineOthers.length}
+              <div id="ed-hop-note" class="note info" role="note"><Icon name="route" /><span>{t("hopBoth", onlineOthers.map((o) => `${o.name} · ${o.serverName}`).join(", "))}</span></div>
+            {:else if changes.carrier?.hopping}
+              <div id="ed-hop-note" class="note warn" role="note"><Icon name="warn" /><span>{t("hopAlone")}</span></div>
+            {/if}
+            {#if screen.carrier.mtu_discovery != null}
+              <label class="chk mt12"><input type="checkbox" bind:checked={form.carrier.mtu_discovery} /><span>{t("mtuOn")}</span></label>
+              <p class="muted small m0">{t("mtuHelp")}</p>
+            {/if}
+          </section>
+        {/if}
         {#if screen.ports}
           <section class="ed-sec" aria-labelledby="ed-ports-h">
             <header><h3 id="ed-ports-h">{t("fwdPorts")}</h3>{#if portsChanged}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
@@ -598,6 +702,25 @@
             {#if screen.ports.several_addresses}
               <div class="note warn" role="note"><Icon name="warn" /><span>{t("severalAddr")}</span></div>
             {/if}
+          </section>
+        {/if}
+
+        {#if form.speed}
+          <section class="ed-sec" aria-labelledby="ed-speed-h">
+            <header><h3 id="ed-speed-h">{t("spdH")}</h3>{#if changes.speed_limit}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
+            <p class="muted small m0">{t("spdHelp")}</p>
+            <div class="spd-grid mt12" role="group" aria-label={t("spdH")}>
+              <span class="flabel"></span><span class="flabel">{t("spdDown")}</span><span class="flabel">{t("spdUp")}</span>
+              <span class="spd-name">{t("spdTunnel")}</span>
+              <div class="unit-in"><input class="input ltr" inputmode="decimal" placeholder={t("spdNone")} aria-label={`${t("spdTunnel")} · ${t("spdDown")}`} bind:value={form.speed.down} /><span>{t("mbpsU")}</span></div>
+              <div class="unit-in"><input class="input ltr" inputmode="decimal" placeholder={t("spdNone")} aria-label={`${t("spdTunnel")} · ${t("spdUp")}`} bind:value={form.speed.up} /><span>{t("mbpsU")}</span></div>
+              {#each form.speed.ports as p}
+                <span class="spd-name ltr">{p.bind} <span class="muted">{p.type}</span></span>
+                <div class="unit-in"><input class="input ltr" inputmode="decimal" placeholder={t("spdNone")} aria-label={`${p.bind} · ${t("spdDown")}`} bind:value={p.down} /><span>{t("mbpsU")}</span></div>
+                <div class="unit-in"><input class="input ltr" inputmode="decimal" placeholder={t("spdNone")} aria-label={`${p.bind} · ${t("spdUp")}`} bind:value={p.up} /><span>{t("mbpsU")}</span></div>
+              {/each}
+            </div>
+            {#if speedError}<p class="small m0 bad-t" aria-live="polite">{speedError}</p>{/if}
           </section>
         {/if}
 

@@ -24,6 +24,7 @@ pub fn options_of(transport: Transport) -> Value {
         "speed": crate::manager::speed::applies(transport, false),
         "parallax": transport == Transport::Parallax,
         "game": !plan::is_raw(transport),
+        "hopping": plan::uses_udp(transport),
     })
 }
 
@@ -244,6 +245,21 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
             speed_of(word)?
         }
     };
+    // Port hopping: {"first", "last"}, or true for the 32 ports after the tunnel port.
+    let hopping = match &form["hopping"] {
+        Value::Null | Value::Bool(false) => None,
+        value => {
+            offered("hopping", "hopping")?;
+            let (first, last) = if value == &Value::Bool(true) {
+                plan::default_hopping(tunnel_port).context("the tunnel port is too high for the default hopping ports; give the range")?
+            } else {
+                let port = |key: &str| value[key].as_u64().and_then(|p| u16::try_from(p).ok());
+                (port("first").context("the first hopping port is missing")?, port("last").context("the last hopping port is missing")?)
+            };
+            ensure!(first >= 1024 && last >= first && last - first < 256, "hopping ports must be 1 to 256 ports from 1024 up");
+            Some((first, last))
+        }
+    };
     let pool = match &form["pool"] {
         Value::Null => None,
         value => Some(
@@ -295,6 +311,7 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
         plan.tcp_congestion = congestion.clone();
         plan.fec_pacer = flag("fec_pacer");
         plan.speed = speed;
+        plan.hopping = hopping;
         if game.is_some() {
             plan.set_game(true);
             plan.game = game.clone();

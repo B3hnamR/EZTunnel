@@ -57,6 +57,8 @@ export async function copyForm(x, server) {
   if (dialer.pool != null) form.pool = String(dialer.pool);
   if (dialer.tls_profile) form.tls_profile = dialer.tls_profile;
   if (dialer.tls_fragment != null) form.tls_fragment = dialer.tls_fragment;
+  // Port hopping: the copy hops too, over the ports after its own tunnel port.
+  if (carrier.hopping?.on) form.hopping = true;
   // The live view also says when Game mode is on (an older server's edit screen may not).
   const game = screens.map((s) => s.screen.carrier?.game).find((g) => g?.on) ?? (x.game ? { copies: x.game.copies } : null);
   if (game) {

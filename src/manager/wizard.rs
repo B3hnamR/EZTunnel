@@ -1066,7 +1066,61 @@ fn connection(plan: &mut Plan) -> Result<()> {
         };
         plan.tunnel_port = ask_free_port(&port_prompt, plan.tunnel_port, &[protocol])?;
     }
+    if super::plan::uses_udp(plan.transport) {
+        plan.hopping = ask_hopping(plan.tunnel_port, !plan.dials(), plan.hopping)?;
+    }
     Ok(())
+}
+
+/// What port hopping is for, shown before asking about it.
+pub(super) const HOPPING_NOTE: &str = "Port hopping: the server also listens on a range of UDP ports, and the other end moves
+to a new port of the range every 30 to 120 seconds (and at once when the path stalls).
+Turn it on when the UDP tunnel slows down or stops after a few minutes and comes back on
+a new port: some filters throttle or block one long UDP flow. Leave it off otherwise.
+Both servers need it with the same ports, and the range must be open in the firewall.";
+
+/// Asks whether to hop ports and over which range; `listening` checks that the range is free here.
+pub(super) fn ask_hopping(tunnel_port: u16, listening: bool, current: Option<(u16, u16)>) -> Result<Option<(u16, u16)>> {
+    ui::note(HOPPING_NOTE);
+    if !ui::confirm("Use port hopping?", current.is_some())? {
+        return Ok(None);
+    }
+    let default = current.or_else(|| super::plan::default_hopping(tunnel_port));
+    let default_text = default.map(|(first, last)| format!("{first}-{last}"));
+    loop {
+        let text = ui::ask("Hopping ports (first-last, up to 256)", default_text.as_deref(), |text: &String| {
+            parse_range(text).map(|_| ())
+        })?;
+        let (first, last) = parse_range(&text).map_err(|e| anyhow::anyhow!(e))?;
+        // The tunnel port may be inside the range: it is listened on once.
+        if listening {
+            let busy: Vec<u16> = (first..=last)
+                .filter(|port| *port != tunnel_port && super::service::port_busy(*port, "udp"))
+                .collect();
+            if !busy.is_empty() {
+                ui::fail(&format!(
+                    "{} of these ports {} already in use here ({}); choose another range.",
+                    busy.len(),
+                    if busy.len() == 1 { "is" } else { "are" },
+                    busy.iter().take(5).map(u16::to_string).collect::<Vec<_>>().join(", ")
+                ));
+                continue;
+            }
+        }
+        return Ok(Some((first, last)));
+    }
+}
+
+/// A port range typed as `first-last` (or one port).
+pub(super) fn parse_range(text: &str) -> std::result::Result<(u16, u16), String> {
+    let text = text.trim();
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    let first = first.trim().parse::<u16>().map_err(|_| "type the ports as first-last, for example 40000-40031".to_string())?;
+    let last = last.trim().parse::<u16>().map_err(|_| "type the ports as first-last, for example 40000-40031".to_string())?;
+    if first < 1024 || last < first || last - first >= 256 {
+        return Err("1 to 256 ports, from 1024 up".to_string());
+    }
+    Ok((first, last))
 }
 
 /// Stream mode is Parallax as it always was; packet mode carries the tunnel's packets over several
@@ -1662,8 +1716,14 @@ pub(crate) fn offer_firewall(store: &Store, name: &str) -> Result<()> {
         .iter()
         .map(|(p, proto)| format!("{p}/{proto}"))
         .collect();
+    // A hopping range is many ports: name the first few and count the rest.
+    let shown = if list.len() > 8 {
+        format!("{} and {} more ports", list[..6].join(", "), list.len() - 6)
+    } else {
+        list.join(", ")
+    };
     if ui::confirm(
-        &format!("The ufw firewall is on. Open {}?", list.join(", ")),
+        &format!("The ufw firewall is on. Open {shown}?"),
         true,
     )? {
         for (port, protocol) in ports {

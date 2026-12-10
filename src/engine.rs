@@ -1068,6 +1068,8 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                 tracing::info!(carriers = %order.join(" > "), "failover: carriers in order of preference");
                 tasks.spawn(failover.clone().watch(stats.clone(), fresh_ms));
             }
+            // Speed limit: one cap for everything this tunnel carries to and from its users.
+            let speed = Arc::new(crate::rate::Caps::new(&config.speed_limit));
             for (listener, local) in config.listeners.clone().into_iter().zip(locals) {
                 let front = match &failover {
                     Some(failover) => Sessions::Failover(failover.clone()),
@@ -1085,6 +1087,7 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                     users.clone(),
                     stats.clone(),
                     gaming.clone(),
+                    speed.clone(),
                 ));
             }
             if let Some(addr) = &config.socks5 {
@@ -1099,6 +1102,7 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                     Tuning::from_config(&config),
                     stats.clone(),
                     gaming.clone(),
+                    crate::rate::Limit::of(&[&speed]),
                 ));
             }
         }
@@ -1165,6 +1169,7 @@ async fn server_listener(
     users: Arc<PendingLimiter>,
     stats: Arc<Stats>,
     gaming: Option<Arc<crate::gaming::Hub>>,
+    speed: Arc<crate::rate::Caps>,
 ) -> Result<()> {
     let mut socket = if config.server_dials {
         None
@@ -1183,6 +1188,8 @@ async fn server_listener(
     let allowed = Arc::new(allowed);
     let mut maps = JoinSet::new();
     for map in listener.maps.clone() {
+        // The tunnel's cap and this port's own.
+        let rate = crate::rate::Limit::of(&[&speed, &crate::rate::Caps::new(&map.speed_limit.unwrap_or_default())]);
         match map.kind {
             MapKind::Tcp => {
                 maps.spawn(tcp_map(
@@ -1194,6 +1201,7 @@ async fn server_listener(
                     config.max_streams,
                     Tuning::from_config(&config),
                     stats.clone(),
+                    rate,
                 ));
             }
             MapKind::Udp => {
@@ -1206,6 +1214,7 @@ async fn server_listener(
                     Tuning::from_config(&config),
                     stats.clone(),
                     gaming.clone(),
+                    rate,
                 ));
             }
         }
@@ -2017,6 +2026,7 @@ async fn relay_tcp(
     mut rx: mpsc::Receiver<Frame>,
     idle: Option<Duration>,
     opening: Opening,
+    rate: &crate::rate::Limit,
 ) -> Result<()> {
     let opened = AtomicBool::new(matches!(opening, Opening::Open));
     // The receive window is widened only once the far side knows the stream: the credit frames
@@ -2040,6 +2050,7 @@ async fn relay_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             touch();
+            rate.upload(count).await;
             session.send_data(id, buffer[..count].to_vec()).await?;
             session
                 .stats
@@ -2058,6 +2069,7 @@ async fn relay_tcp(
                     bail!("target rejected: {message}")
                 }
                 Some(Frame::Data { data, .. }) => {
+                    rate.download(data.len()).await;
                     write.write_all(&data).await?;
                     touch();
                     session
@@ -2145,7 +2157,7 @@ async fn target_stream(
                     .context("write the PROXY protocol header")?;
             }
             session.send(Frame::Opened { id }).await?;
-            relay_tcp(socket, session, id, rx, tuning.tcp_idle, Opening::Open).await
+            relay_tcp(socket, session, id, rx, tuning.tcp_idle, Opening::Open, &crate::rate::Limit::none()).await
         }
         StreamKind::Udp => {
             let addr = crate::dial::udp_address(target, tuning.connect).await?;
@@ -2244,6 +2256,7 @@ async fn tcp_map(
     limit: usize,
     tuning: Tuning,
     stats: Arc<Stats>,
+    rate: crate::rate::Limit,
 ) -> Result<()> {
     let listener = TcpListener::bind(&bind)
         .await
@@ -2274,6 +2287,7 @@ async fn tcp_map(
                 let Ok((id, mut rx)) = session.register(None) else { stats.refuse_stream(); continue; };
                 let guard = StreamGuard { session: session.clone(), id };
                 let target = target.clone();
+                let rate = rate.clone();
                 tasks.spawn(async move {
                     let (_permit, _guard, _user) = (permit, guard, user_slot);
                     session_scope(&session, close_stream(&session, id, async {
@@ -2285,7 +2299,7 @@ async fn tcp_map(
                             await_open(&mut rx, tuning.open).await?;
                             Opening::Open
                         };
-                        relay_tcp(socket, &session, id, rx, tuning.tcp_idle, opening).await
+                        relay_tcp(socket, &session, id, rx, tuning.tcp_idle, opening, &rate).await
                     })).await
                 });
             }
@@ -2311,6 +2325,7 @@ async fn udp_map(
     tuning: Tuning,
     stats: Arc<Stats>,
     gaming: Option<Arc<crate::gaming::Hub>>,
+    rate: crate::rate::Limit,
 ) -> Result<()> {
     let socket = Arc::new(
         UdpSocket::bind(&bind)
@@ -2337,6 +2352,8 @@ async fn udp_map(
                     Err(error) => { backoff.failed("UDP receive", error).await?; continue; }
                 };
                 if count > DATA_SIZE { oversize_datagram(&stats, count); continue; }
+                // Over the speed limit: dropped, as a slower link would.
+                if !rate.try_upload(count) { stats.udp_dropped.fetch_add(1, Ordering::Relaxed); continue; }
                 match peers.get(&peer) {
                     Some(sender) if !sender.is_closed() => {
                         queue_datagram(sender, &buffer[..count], &stats);
@@ -2358,6 +2375,7 @@ async fn udp_map(
                         queue_datagram(&tx,&buffer[..count],&stats);peers.insert(peer,tx);
                         let (hub,socket,target)=(hub.clone(),socket.clone(),target.clone());
                         let stats=stats.clone();
+                        let rate=rate.clone();
                         tasks.spawn(async move {
                             let _user=user_slot;
                             let(flow,mut replies)=hub.register().await?;
@@ -2378,7 +2396,9 @@ async fn udp_map(
                                             heard=Instant::now();
                                         }
                                         reply=replies.recv()=>{
-                                            let Some(data)=reply else{break;};socket.send_to(&data,peer).await?;
+                                            let Some(data)=reply else{break;};
+                                            if !rate.try_download(data.len()) { stats.udp_dropped.fetch_add(1,Ordering::Relaxed); continue; }
+                                            socket.send_to(&data,peer).await?;
                                             stats.bytes_from_peer.fetch_add(data.len() as u64,Ordering::Relaxed);heard=Instant::now();
                                         }
                                         _=time::sleep_until(deadline)=>break,
@@ -2398,6 +2418,7 @@ async fn udp_map(
                 queue_datagram(&tx, &buffer[..count], &stats);
                 peers.insert(peer, tx);
                 let (socket, target) = (socket.clone(), target.clone());
+                let rate = rate.clone();
                     // A flow opened before direct negotiation stays on its
                     // original reliable target socket; never switch it midflight.
                     tasks.spawn(async move {
@@ -2436,7 +2457,11 @@ async fn udp_map(
                                         bail!("UDP target rejected: {message}")
                                     }
                                     Some(Frame::Data { data, .. }) => {
-                                        socket.send_to(&data, peer).await?;
+                                        if rate.try_download(data.len()) {
+                                            socket.send_to(&data, peer).await?;
+                                        } else {
+                                            session.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         session.stats.bytes_from_peer.fetch_add(data.len()as u64,Ordering::Relaxed);
                                         *activity.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
                                         credit.consumed(&session, id).await?;
@@ -2470,6 +2495,7 @@ async fn socks_listener(
     tuning: Tuning,
     stats: Arc<Stats>,
     gaming:Option<Arc<crate::gaming::Hub>>,
+    rate: crate::rate::Limit,
 ) -> Result<()> {
     let listener = TcpListener::bind(&bind)
         .await
@@ -2488,8 +2514,8 @@ async fn socks_listener(
                 let crowded=pool.crowded()||local_reserve_reached(permits.available_permits(),limit);
                 let Some(user_slot) = users.try_enter_when(Some(user.ip()), crowded) else { stats.refuse_stream(); continue; };
                 let Ok(permit) = permits.clone().try_acquire_owned() else { stats.refuse_stream(); continue; };
-                let (pool, stats, stream_users,gaming) = (pool.clone(), stats.clone(), users.clone(),gaming.clone());
-                tasks.spawn(async move { let (_permit, _user) = (permit, user_slot); socks_stream(socket, pool, stream_users, limit, tuning, stats,gaming).await });
+                let (pool, stats, stream_users,gaming,rate) = (pool.clone(), stats.clone(), users.clone(),gaming.clone(),rate.clone());
+                tasks.spawn(async move { let (_permit, _user) = (permit, user_slot); socks_stream(socket, pool, stream_users, limit, tuning, stats,gaming,rate).await });
             }
             result = tasks.join_next(), if !tasks.is_empty() => { log_forward_result(result); }
         }
@@ -2591,6 +2617,7 @@ async fn socks_stream(
     tuning: Tuning,
     stats: Arc<Stats>,
     gaming:Option<Arc<crate::gaming::Hub>>,
+    rate: crate::rate::Limit,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let command = time::timeout(tuning.connect, socks_request(&mut socket))
@@ -2642,7 +2669,7 @@ async fn socks_stream(
                 Opening::Open
             };
             socks_reply(&mut socket, 0).await?;
-            relay_tcp(socket, &session, id, rx, tuning.tcp_idle, opening).await
+            relay_tcp(socket, &session, id, rx, tuning.tcp_idle, opening, &rate).await
         }),
     )
     .await

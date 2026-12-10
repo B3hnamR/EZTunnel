@@ -293,6 +293,11 @@ pub struct Plan {
     pub backups: Vec<(Transport, u16)>,
     /// Failover: every healthy carrier takes new users at once (written on the Iran end only).
     pub spread: bool,
+    /// FEC-UDP and KCP: port hopping over this range of ports (first, last). Both servers have it.
+    pub hopping: Option<(u16, u16)>,
+    /// KCP: MTU discovery (new KCP tunnels have it; a code from an older tunnel without it keeps
+    /// it off, or that tunnel's plain KCP server would take the probes for a session).
+    pub kcp_mtu_discovery: bool,
 }
 
 /// Game mode: the users' UDP (port maps and SOCKS UDP) skips the tunnel's ordered stream and goes
@@ -367,6 +372,134 @@ pub fn uses_udp(transport: Transport) -> bool {
     matches!(transport, Transport::Kcp | Transport::FecUdp)
 }
 
+/// The `hopping` block of a FEC-UDP or KCP end.
+pub fn hopping_json(first: u16, last: u16) -> Value {
+    json!({"enabled": true, "first_port": first, "last_port": last})
+}
+
+/// The hopping range of a tunnel's first carrier (first, last), when it hops.
+pub fn hopping_of(config: &Value) -> Option<(u16, u16)> {
+    let key = if config["mode"] == "server" { "listeners" } else { "paths" };
+    let entry = &config[key][0];
+    let block = match entry["transport"].as_str() {
+        Some("fec-udp") => &entry["fec"]["hopping"],
+        Some("kcp") => &entry["kcp"]["hopping"],
+        _ => return None,
+    };
+    if block["enabled"] != true {
+        return None;
+    }
+    let base = entry["addr"].as_str()?.rsplit_once(':')?.1.parse::<u16>().ok()?;
+    let options: crate::udp_hop::Options = serde_json::from_value(block.clone()).ok()?;
+    let range = options.ports(base).ok()?;
+    Some((*range.start(), *range.end()))
+}
+
+/// The default hopping range for a tunnel port: the 32 ports after it.
+pub fn default_hopping(port: u16) -> Option<(u16, u16)> {
+    (port <= u16::MAX - 32).then(|| (port + 1, port + 32))
+}
+
+/// Where a tunnel keeps its FEC-UDP or KCP options: the entries' key and the block's name, for a
+/// tunnel with one carrier of those (a failover tunnel's carriers are left as they are).
+fn udp_block(config: &Value) -> Option<(&'static str, &'static str)> {
+    if config["failover"]["enabled"] == true {
+        return None;
+    }
+    let key = if config["mode"] == "server" { "listeners" } else { "paths" };
+    match config[key][0]["transport"].as_str()? {
+        "fec-udp" => Some((key, "fec")),
+        "kcp" => Some((key, "kcp")),
+        _ => None,
+    }
+}
+
+/// Whether port hopping and MTU discovery can be changed on this tunnel.
+pub fn has_udp_options(config: &Value) -> bool {
+    udp_block(config).is_some()
+}
+
+/// Turns port hopping on over `range`, or off.
+pub fn set_hopping(config: &mut Value, range: Option<(u16, u16)>) -> Result<()> {
+    let (key, block) = udp_block(config).context("port hopping is for FEC-UDP and KCP tunnels")?;
+    let entry = &mut config[key][0];
+    match range {
+        Some((first, last)) => entry[block]["hopping"] = hopping_json(first, last),
+        None => {
+            if let Some(options) = entry[block].as_object_mut() {
+                options.remove("hopping");
+            }
+        }
+    }
+    tidy_block(entry, block);
+    Ok(())
+}
+
+/// Whether MTU discovery is on (FEC-UDP has it unless turned off; KCP only when turned on).
+pub fn mtu_discovery_of(config: &Value) -> Option<bool> {
+    let (key, block) = udp_block(config)?;
+    let value = &config[key][0][block]["mtu_discovery"];
+    Some(if block == "fec" { value != false } else { value == true })
+}
+
+pub fn set_mtu_discovery(config: &mut Value, on: bool) -> Result<()> {
+    let (key, block) = udp_block(config).context("MTU discovery is for FEC-UDP and KCP tunnels")?;
+    let entry = &mut config[key][0];
+    // Only what differs from the default is written.
+    let default = block == "fec";
+    if on == default {
+        if let Some(options) = entry[block].as_object_mut() {
+            options.remove("mtu_discovery");
+        }
+    } else {
+        entry[block]["mtu_discovery"] = json!(on);
+    }
+    tidy_block(entry, block);
+    Ok(())
+}
+
+/// Drops a transport block left empty.
+fn tidy_block(entry: &mut Value, block: &str) {
+    if entry[block].as_object().is_some_and(|options| options.is_empty())
+        && let Some(entry) = entry.as_object_mut()
+    {
+        entry.remove(block);
+    }
+}
+
+/// A speed limit as (download, upload) Mbit/s, 0 for none.
+pub fn speed_of(value: &Value) -> (f64, f64) {
+    (value["download_mbps"].as_f64().unwrap_or(0.0), value["upload_mbps"].as_f64().unwrap_or(0.0))
+}
+
+/// Writes a speed limit block, or removes it when both are 0.
+pub fn set_speed(holder: &mut Value, download: f64, upload: f64) {
+    if download == 0.0 && upload == 0.0 {
+        if let Some(object) = holder.as_object_mut() {
+            object.remove("speed_limit");
+        }
+    } else {
+        let mut limit = Map::new();
+        if download > 0.0 {
+            limit.insert("download_mbps".into(), json!(download));
+        }
+        if upload > 0.0 {
+            limit.insert("upload_mbps".into(), json!(upload));
+        }
+        holder["speed_limit"] = Value::Object(limit);
+    }
+}
+
+/// A speed for people: "no limit", "50 Mbit/s".
+pub fn speed_text(mbps: f64) -> String {
+    if mbps == 0.0 { "no limit".into() } else { format!("{} Mbit/s", trim_number(mbps)) }
+}
+fn trim_number(value: f64) -> String {
+    let text = format!("{value:.1}");
+    text.strip_suffix(".0").unwrap_or(&text).to_string()
+}
+
+
 impl Plan {
     pub fn new(key: String, side: Side, direction: Direction, transport: Transport) -> Self {
         Self {
@@ -408,6 +541,8 @@ impl Plan {
             game: None,
             backups: Vec::new(),
             spread: false,
+            hopping: None,
+            kcp_mtu_discovery: true,
         }
     }
 
@@ -600,8 +735,23 @@ impl Plan {
         if self.low_delay && self.transport == Transport::FecRaw {
             fec.insert("profile".into(), json!("gaming"));
         }
+        if let Some((first, last)) = self.hopping.filter(|_| self.transport == Transport::FecUdp) {
+            fec.insert("hopping".into(), hopping_json(first, last));
+        }
         if !fec.is_empty() {
             entry.insert("fec".into(), Value::Object(fec));
+        }
+        if self.transport == Transport::Kcp {
+            let kcp = entry.entry("kcp").or_insert_with(|| json!({}));
+            if self.kcp_mtu_discovery {
+                kcp["mtu_discovery"] = json!(true);
+            }
+            if let Some((first, last)) = self.hopping {
+                kcp["hopping"] = hopping_json(first, last);
+            }
+            if kcp.as_object().is_some_and(|object| object.is_empty()) {
+                entry.remove("kcp");
+            }
         }
         if self.transport == Transport::Parallax
             && self.parallax_mode == crate::parallax_carrier::Mode::Packet
@@ -1376,7 +1526,8 @@ mod tests {
                             "fec"
                         };
                         match mode {
-                            SpeedMode::Default => assert!(entry.get(key).is_none()),
+                            // Default writes no timing (a new KCP tunnel has MTU discovery).
+                            SpeedMode::Default => assert!(entry[key].get("interval_ms").is_none()),
                             SpeedMode::Fast3 => assert_eq!(entry[key]["interval_ms"], 10),
                             _ => assert!(entry[key]["interval_ms"].as_u64().unwrap() >= 20),
                         }

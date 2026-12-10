@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.15.0 (2026-12-10)
+
+### FEC-UDP and KCP
+
+- **Adaptive FEC** (`fec.parity_max`, default 4): each side reports once a second how many of the
+  packets in every group of 10 it lost, and the sender adds 1 to 3 extra repair packets per group
+  while one more would repair at least 3 in 100 groups, and removes them once the losses stop. Any
+  `n` lost packets of a group are repaired by any `n` of its repair packets, so fewer packets wait a
+  round trip for a resend. A server before 0.15.0 sends no reports, so it gets no extra packets.
+  `fec.parity_max: 1` keeps one repair packet as before. Each change is logged.
+- **Port hopping** (`fec.hopping` / `kcp.hopping`, off by default): the server also listens on a
+  range of UDP ports (the 32 after the tunnel port unless set), and the other end moves to a new
+  local port and a new port of the range every 30 to 120 seconds, and at once when the path stalls.
+  Every packet is authenticated with a key derived from the tunnel key, and a replayed packet cannot
+  move the answers elsewhere. For filters that slow down or block one long UDP flow. Both servers
+  need it with the same ports.
+- **MTU discovery** (`fec.mtu_discovery`, on by default; `kcp.mtu_discovery`, on in new KCP tunnels):
+  before each session the connecting end finds the largest packet that gets through both ways (up
+  to the configured MTU) and both ends use it. A tunnel on a path that drops full-size packets
+  connects and carries data instead of stalling. A server before 0.15.0 does not answer, and the
+  configured MTU is used as before.
+- A KCP tunnel with port hopping or MTU discovery runs on EZTunnel's own packet path; its packets
+  are the same KCP packets, so it still reaches a KCP end of an older version.
+
+### Speed limits
+
+- `speed_limit` caps the download and upload of everything a tunnel carries for its users
+  (forwarded ports and SOCKS5), and a forwarded port's own `speed_limit` caps that port on top, in
+  Mbit/s, on the server the users connect to. TCP slows down to the cap; UDP over it is dropped.
+
+### Terminal manager and dashboard
+
+- Manager: **Manage tunnels → Port hopping**, **MTU discovery** and **Speed limit**; the new-tunnel
+  questions ask about port hopping for FEC-UDP and KCP, and the pairing code carries it. The
+  manager's firewall offer and the dashboard's firewall check include the hopping ports.
+- Dashboard: the edit screen has **Port hopping** (saved on both ends together), **MTU discovery** and
+  **Speed limit** (the whole tunnel and each port); the new-tunnel form has a port hopping choice,
+  and **Copy** keeps it. `fec.parity_max` is in the advanced settings of both.
+
 ## 0.14.0 (2026-12-09)
 
 ### Less overhead

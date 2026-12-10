@@ -841,6 +841,9 @@ pub fn listening_ports(config: &Config) -> Vec<(u16, &'static str)> {
                             "tcp"
                         },
                     );
+                    for port in hopping_ports(listener.transport, &listener.fec, &listener.kcp, &listener.addr) {
+                        add(&format!("0.0.0.0:{port}"), "udp");
+                    }
                 }
                 for map in &listener.maps {
                     add(
@@ -864,11 +867,35 @@ pub fn listening_ports(config: &Config) -> Vec<(u16, &'static str)> {
                             "tcp"
                         },
                     );
+                    for port in hopping_ports(path.transport, &path.fec, &path.kcp, &path.addr) {
+                        add(&format!("0.0.0.0:{port}"), "udp");
+                    }
                 }
             }
         }
     }
     ports
+}
+
+/// The extra UDP ports a listening FEC-UDP or KCP end with port hopping listens on.
+pub fn hopping_ports(
+    transport: crate::config::Transport,
+    fec: &crate::fec_carrier::FecOptions,
+    kcp: &crate::config::KcpOptions,
+    addr: &str,
+) -> Vec<u16> {
+    let hopping = match transport {
+        crate::config::Transport::FecUdp => &fec.hopping,
+        crate::config::Transport::Kcp => &kcp.hopping,
+        _ => return Vec::new(),
+    };
+    let Some(base) = addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()) else {
+        return Vec::new();
+    };
+    if !hopping.enabled {
+        return Vec::new();
+    }
+    hopping.ports(base).map(|range| range.filter(|port| *port != base).collect()).unwrap_or_default()
 }
 
 /// Whether something else already listens on a local port.

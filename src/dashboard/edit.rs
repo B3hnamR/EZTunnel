@@ -84,6 +84,7 @@ pub fn editable(config: &Value) -> Result<Value> {
             "period_days": config["quota"]["period_days"].as_u64().unwrap_or(30),
         },
         "settings": settings,
+        "speed_limit": speed_limits(config),
         "restart_hours": config["schedule"]["restart_every_hours"].as_u64().unwrap_or(0),
         // Sized on the server that runs the tunnel (an agent answers for its own server).
         "presets": crate::manager::presets::listed(config, crate::manager::presets::Capacity::here()),
@@ -126,7 +127,44 @@ fn carrier_of(config: &Value, scope: &Scope) -> Value {
                 "copies": crate::manager::plan::GAME_COPIES, "iran_address": null}),
         }),
         "game_needs_iran_address": crate::manager::tune::game_asks_iran_ip(config),
+        // FEC-UDP and KCP: port hopping (both servers the same) and MTU discovery.
+        "hopping": crate::manager::plan::has_udp_options(config).then(|| {
+            let port = tunnel_port(config, scope);
+            match crate::manager::plan::hopping_of(config) {
+                Some((first, last)) => json!({"on": true, "first": first, "last": last}),
+                None => {
+                    let (first, last) = crate::manager::plan::default_hopping(port).unwrap_or((40000, 40031));
+                    json!({"on": false, "first": first, "last": last})
+                }
+            }
+        }),
+        "mtu_discovery": crate::manager::plan::mtu_discovery_of(config),
     })
+}
+
+/// The speed limits the users of this tunnel get (Iran end, with forwarded ports or SOCKS5):
+/// the whole tunnel's, and each port's.
+fn speed_limits(config: &Value) -> Value {
+    let maps = config["listeners"][0]["maps"].as_array().cloned().unwrap_or_default();
+    if config["mode"] != "server" || (maps.is_empty() && !config["socks5"].is_string()) {
+        return Value::Null;
+    }
+    let (download, upload) = crate::manager::plan::speed_of(&config["speed_limit"]);
+    let ports: Vec<Value> = maps
+        .iter()
+        .map(|map| {
+            let (download, upload) = crate::manager::plan::speed_of(&map["speed_limit"]);
+            json!({"bind": map["bind"], "type": map["type"], "download": download, "upload": upload})
+        })
+        .collect();
+    json!({"download": download, "upload": upload, "ports": ports})
+}
+
+/// A speed from the screen: 0 (none) or 0.1 to 100000 Mbit/s.
+fn speed_value(value: &Value, what: &str) -> Result<f64> {
+    let mbps = if value.is_null() { 0.0 } else { value.as_f64().with_context(|| format!("{what} must be a number"))? };
+    ensure!(mbps == 0.0 || (0.1..=100_000.0).contains(&mbps), "{what} must be 0 (no limit) or 0.1 to 100000 Mbit/s");
+    Ok(mbps)
 }
 
 fn game_offered(config: &Value, scope: &Scope) -> bool {
@@ -204,6 +242,22 @@ fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
             _ => bail!("the TLS look must be classic or chrome"),
         }
     }
+    if let Some(hopping) = carrier.get("hopping").filter(|v| !v.is_null()) {
+        ensure!(has("hopping"), "port hopping is for FEC-UDP and KCP tunnels");
+        let range = if hopping["on"].as_bool().unwrap_or(false) {
+            let first = hopping["first"].as_u64().and_then(|p| u16::try_from(p).ok()).context("the first hopping port is missing")?;
+            let last = hopping["last"].as_u64().and_then(|p| u16::try_from(p).ok()).context("the last hopping port is missing")?;
+            ensure!(first >= 1024 && last >= first && last - first < 256, "hopping ports must be 1 to 256 ports from 1024 up");
+            Some((first, last))
+        } else {
+            None
+        };
+        crate::manager::plan::set_hopping(config, range)?;
+    }
+    if let Some(on) = carrier.get("mtu_discovery").filter(|v| !v.is_null()) {
+        ensure!(has("mtu_discovery"), "MTU discovery is for FEC-UDP and KCP tunnels");
+        crate::manager::plan::set_mtu_discovery(config, on.as_bool().context("mtu_discovery must be true or false")?)?;
+    }
     if let Some(on) = carrier.get("tls_fragment").filter(|v| !v.is_null()) {
         ensure!(has("tls_fragment"), "TLS fragmentation applies to the connecting side of a TLS carrier only");
         let entry = &mut config[key][0];
@@ -269,6 +323,22 @@ pub fn apply(config: &Value, changes: &Value) -> Result<Value> {
             }
         } else {
             edited["quota"] = json!({"limit_gb": limit, "period_days": days});
+        }
+    }
+    if let Some(limits) = changes.get("speed_limit").filter(|l| !l.is_null()) {
+        ensure!(!speed_limits(config).is_null(), "speed limits are set on the Iran server of a tunnel with forwarded ports or SOCKS5");
+        let download = speed_value(&limits["download"], "the download limit")?;
+        let upload = speed_value(&limits["upload"], "the upload limit")?;
+        crate::manager::plan::set_speed(&mut edited, download, upload);
+        for port in limits["ports"].as_array().into_iter().flatten() {
+            let bind = port["bind"].as_str().context("a port limit without its port")?;
+            let map = edited["listeners"][0]["maps"]
+                .as_array_mut()
+                .and_then(|maps| maps.iter_mut().find(|m| m["bind"] == bind && m["type"] == port["type"]))
+                .with_context(|| format!("{bind} is not a forwarded port of this tunnel"))?;
+            let download = speed_value(&port["download"], "a port's download limit")?;
+            let upload = speed_value(&port["upload"], "a port's upload limit")?;
+            crate::manager::plan::set_speed(map, download, upload);
         }
     }
     if let Some(version) = changes.get("proxy_protocol").filter(|p| !p.is_null()) {
@@ -367,6 +437,46 @@ mod tests {
         let foreign = json!({"mode": "client", "tunnel_key": iran()["tunnel_key"], "allowed_targets": ["127.0.0.1:443"],
             "paths": [{"addr": "203.0.113.10:7000", "transport": "tcp"}]});
         assert!(editable(&foreign).unwrap()["ports"].is_null());
+    }
+
+    #[test]
+    fn speed_limits_hopping_and_mtu_discovery_are_edited_from_the_dashboard() {
+        let iran = iran();
+        let screen = editable(&iran).unwrap();
+        assert_eq!(screen["speed_limit"]["download"], 0.0);
+        assert_eq!(screen["speed_limit"]["ports"].as_array().unwrap().len(), 2);
+        assert!(screen["carrier"]["hopping"].is_null(), "TCP has no port hopping");
+        let capped = apply(&iran, &json!({"speed_limit": {"download": 100, "upload": 0,
+            "ports": [{"bind": "0.0.0.0:443", "type": "tcp", "download": 20, "upload": 5}]}})).unwrap();
+        assert_eq!(capped["speed_limit"]["download_mbps"], 100.0);
+        assert!(capped["speed_limit"].get("upload_mbps").is_none());
+        assert_eq!(capped["listeners"][0]["maps"][0]["speed_limit"]["download_mbps"], 20.0);
+        assert!(capped["listeners"][0]["maps"][1].get("speed_limit").is_none());
+        assert_eq!(editable(&capped).unwrap()["speed_limit"]["ports"][0]["upload"], 5.0);
+        let cleared = apply(&capped, &json!({"speed_limit": {"download": 0, "upload": 0,
+            "ports": [{"bind": "0.0.0.0:443", "type": "tcp", "download": 0, "upload": 0}]}})).unwrap();
+        assert!(cleared.get("speed_limit").is_none() && cleared["listeners"][0]["maps"][0].get("speed_limit").is_none());
+        assert!(apply(&iran, &json!({"speed_limit": {"download": 0.01}})).is_err());
+        assert!(apply(&iran, &json!({"speed_limit": {"ports": [{"bind": "0.0.0.0:1", "type": "tcp", "download": 5}]}})).is_err());
+        // A foreign end has nothing to cap.
+        let foreign = json!({"mode": "client", "tunnel_key": iran["tunnel_key"], "allowed_targets": ["127.0.0.1:443"],
+            "paths": [{"addr": "203.0.113.10:7000", "transport": "kcp"}]});
+        assert!(editable(&foreign).unwrap()["speed_limit"].is_null());
+        assert!(apply(&foreign, &json!({"speed_limit": {"download": 5}})).is_err());
+        // KCP: hopping and MTU discovery.
+        let carrier = &editable(&foreign).unwrap()["carrier"];
+        assert_eq!(carrier["hopping"]["on"], false);
+        assert_eq!(carrier["hopping"]["first"], 7001);
+        assert_eq!(carrier["mtu_discovery"], false);
+        let hopping = apply(&foreign, &json!({"carrier": {"hopping": {"on": true, "first": 42000, "last": 42031}, "mtu_discovery": true}})).unwrap();
+        assert_eq!(hopping["paths"][0]["kcp"]["hopping"]["first_port"], 42000);
+        assert_eq!(hopping["paths"][0]["kcp"]["mtu_discovery"], true);
+        let carrier = &editable(&hopping).unwrap()["carrier"];
+        assert_eq!((carrier["hopping"]["on"].clone(), carrier["hopping"]["last"].clone()), (json!(true), json!(42031)));
+        let off = apply(&hopping, &json!({"carrier": {"hopping": {"on": false}, "mtu_discovery": false}})).unwrap();
+        assert!(off["paths"][0].get("kcp").is_none(), "nothing left to write");
+        assert!(apply(&foreign, &json!({"carrier": {"hopping": {"on": true, "first": 500, "last": 600}}})).is_err());
+        assert!(apply(&iran, &json!({"carrier": {"mtu_discovery": true}})).is_err(), "TCP has none");
     }
 
     #[test]

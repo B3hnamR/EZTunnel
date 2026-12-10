@@ -154,6 +154,10 @@ impl TunnelKey {
     pub(crate) fn port_hop_key(&self) -> Zeroizing<[u8; 32]> {
         self.derive("authenticated raw port hopping v1")
     }
+
+    pub(crate) fn udp_hop_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive("udp port hopping v1 authentication")
+    }
     pub(crate) fn mirage_key(&self)->Zeroizing<[u8;32]>{self.derive("Mirage v2 packet admission")}
 
     /// The certificate and key that a TLS listener presents and a TLS dialer pins.

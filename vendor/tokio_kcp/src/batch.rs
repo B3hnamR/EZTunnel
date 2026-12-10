@@ -240,6 +240,40 @@ impl Incoming {
         }
     }
 
+    /// Starts an empty batch, for a source that hands datagrams over one by one (`push`).
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    /// Adds a datagram after the others; false (and nothing added) when the batch is full.
+    pub fn push(&mut self, data: &[u8], source: Option<SocketAddr>) -> bool {
+        if self.count == MAX_BATCH {
+            return false;
+        }
+        let length = data.len().min(SLOT_SIZE);
+        let start = self.count * SLOT_SIZE;
+        self.buffer[start..start + length].copy_from_slice(&data[..length]);
+        self.lengths[self.count] = length;
+        self.sources[self.count] = source;
+        self.count += 1;
+        true
+    }
+
+    /// How many datagrams the batch holds.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the batch is empty.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether another datagram would not fit.
+    pub fn is_full(&self) -> bool {
+        self.count == MAX_BATCH
+    }
+
     /// Room for one datagram, for a source that delivers them one by one; follow it with `finish_one`.
     pub fn slot_mut(&mut self) -> &mut [u8] {
         &mut self.buffer[..SLOT_SIZE]
