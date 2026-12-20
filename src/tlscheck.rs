@@ -17,7 +17,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener};
 pub async fn client_hello(mut path: ClientPath) -> Result<ClientHello> {
     ensure!(
         path.transport.uses_tls(),
-        "this path does not use TLS (wss, https or xhttps)"
+        "this path does not use TLS (wss, https, xhttps, grpc or http2)"
     );
     // Keep the name the real connection would send.
     if path.server_name.is_none() {
@@ -97,7 +97,7 @@ pub fn path_of(config: &Config) -> Result<ClientPath> {
             .find(|listener| config.server_dials && listener.transport.uses_tls())
             .map(|listener| listener.dial_path(config.timeouts.server_dial_sec)),
     }
-    .context("this tunnel has no TLS path that dials (wss, https or xhttps)")
+    .context("this tunnel has no TLS path that dials (wss, https, xhttps, grpc or http2)")
 }
 
 /// What `eztunnel tlscheck` prints.

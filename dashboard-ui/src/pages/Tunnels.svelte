@@ -9,8 +9,10 @@
   import State from "./State.svelte";
   import { live } from "../lib/live.svelte.js";
   import { t, num, pct, amount, duration, rate } from "../lib/i18n.svelte.js";
-  import { tunnelState, transportLabel, shownTransport, isUp, linkState, own } from "../lib/view.js";
-  import LinkLine from "../lib/LinkLine.svelte";
+  import { tunnelState, transportLabel, shownTransport, isUp, own } from "../lib/view.js";
+  import Stream from "../lib/Stream.svelte";
+  import FlowKey from "../lib/FlowKey.svelte";
+  import RowMenu from "../lib/RowMenu.svelte";
   import { pending, pendingKey, confirmAction, confirmRestartAll, say } from "../lib/actions.svelte.js";
   import { copyForm } from "../lib/copytunnel.js";
   import LogPanel from "../lib/LogPanel.svelte";
@@ -19,10 +21,25 @@
   import NewTunnelPanel from "../lib/NewTunnelPanel.svelte";
   import BulkPanel from "../lib/BulkPanel.svelte";
   import ServerPicker from "../lib/ServerPicker.svelte";
-  import { fleet, fleetSeries, serverById, LOCAL } from "../lib/servers.svelte.js";
+  import { fleet, fleetSeries, serverById, LOCAL, serverName } from "../lib/servers.svelte.js";
 
   /** Which server's tunnels: this one, or a joined server's id. */
   let { server = LOCAL } = $props();
+
+  /** The menu of one row in the list: everything the card's buttons do. */
+  function rowActions(x) {
+    const up = isUp(x), busy = locked(x.name), pair = x.pair ?? null;
+    return [
+      { icon: "tunnels", label: t("open"), href: `#/tunnel?t=${encodeURIComponent(x.name)}${remote ? `&s=${encodeURIComponent(server)}` : ""}` },
+      up ? { icon: "restart", label: t("restart"), off: busy, run: () => confirmAction(x.name, "restart", server, pair) } : { icon: "play", label: t("start"), off: busy || Boolean(x.error), run: () => confirmAction(x.name, "start", server, pair) },
+      ...(up ? [{ icon: "stop", label: t("stop"), off: busy, run: () => confirmAction(x.name, "stop", server, pair) }] : []),
+      { icon: "edit", label: t("edit"), off: busy || Boolean(x.error), run: () => (editFor = x.name) },
+      { icon: "logs", label: t("logs"), run: () => (logFor = x.name) },
+      { icon: "copy", label: t("copyT"), off: Boolean(copying) || Boolean(x.error), run: () => copyTunnel(x) },
+      null,
+      { icon: "trash", label: t("delete"), danger: true, off: busy, run: () => (deleteFor = { name: x.name, pair }) },
+    ];
+  }
   const remote = $derived(server !== LOCAL);
   const remoteServer = $derived(remote ? serverById(server) : null);
 
@@ -35,7 +52,7 @@
   let creating = $state(false);
 
   // Cards or a compact list; remembered per browser.
-  let view = $state((() => { try { return localStorage.getItem("ezv") === "list" ? "list" : "cards"; } catch { return "cards"; } })());
+  let view = $state((() => { try { return localStorage.getItem("ezv") === "cards" ? "cards" : "list"; } catch { return "list"; } })());
   function setView(v) {
     view = v;
     try { localStorage.setItem("ezv", v); } catch { /* private window */ }
@@ -158,7 +175,7 @@
 {/if}
 {#if remote ? remoteServer?.online : live.snapshot}
   {#if tunnels.length === 0}
-    {#if remote}<div class="panel act-empty"><b>{t("noTunnelLogsT")}</b></div>{:else}<Empty />{/if}
+    {#if remote}<div class="panel act-empty"><b>{t("noTunnelsOn", serverName(server))}</b></div>{:else}<Empty />{/if}
     {#if remote}<div class="row-flex mt12"><button class="btn primary" onclick={() => { copyPrefill = null; creating = true; }} aria-haspopup="dialog"><Icon name="plus" />{t("newTunnel")}</button></div>{/if}
   {:else}
     <div class="row-flex mb16 tbar">
@@ -199,6 +216,7 @@
     {:else if view === "list"}
       {@render list()}
     {:else}
+    <FlowKey />
     <div class="tgrid">
       {#each shown as x, i (x.name)}
         {@const [mark, label] = tunnelState(x)}
@@ -214,7 +232,7 @@
             </div>
             <State {mark} {label} />
           </div>
-          <LinkLine from={t(x.side || "iran")} to={x.link} state={linkState(x)} label={isUp(x) && x.rtt_ms != null ? `${num(x.rtt_ms)} ms` : ""} />
+          <div class="tc-route"><b>{t(x.side || "iran")}</b><Stream down={x.down_bps ?? 0} up={x.up_bps ?? 0} loss={x.loss_pct ?? 0} {mark} /><b class="ltr">{x.link}</b></div>
           {#if x.error}
             <div class="note bad" role="note"><Icon name="warn" /><span>{t("unreadable")} <span class="ltr">{x.error}</span></span></div>
           {:else}
@@ -273,8 +291,8 @@
             </button>
             <button class="btn" onclick={() => (logFor = x.name)} aria-haspopup="dialog"><Icon name="logs" />{t("logs")}<span class="sr"> {x.name}</span></button>
             <button class="btn" onclick={() => copyTunnel(x)} disabled={Boolean(copying) || Boolean(x.error)} aria-haspopup="dialog" aria-busy={copying === x.name}><Icon name="copy" />{t("copyT")}<span class="sr"> {x.name}</span></button>
-            <button class="btn danger del-btn" onclick={() => (deleteFor = { name: x.name, pair: x.pair ?? null })} disabled={locked(x.name)} aria-haspopup="dialog" aria-busy={doing(x.name, "delete")}>
-              <Icon name="trash" />{doing(x.name, "delete") ? t("deleting") : t("delete")}<span class="sr"> {x.name}</span>
+            <button class="btn danger icon del-btn" title={t("delete")} onclick={() => (deleteFor = { name: x.name, pair: x.pair ?? null })} disabled={locked(x.name)} aria-haspopup="dialog" aria-busy={doing(x.name, "delete")}>
+              <Icon name="trash" /><span class="sr">{doing(x.name, "delete") ? t("deleting") : t("delete")} {x.name}</span>
             </button>
           </div>
         </article>
@@ -321,9 +339,7 @@
             <input type="checkbox" role="switch" checked={up} disabled={locked(x.name) || Boolean(x.error)} aria-label="{up ? t('stop') : t('start')} {x.name}"
               onclick={(e) => { e.preventDefault(); confirmAction(x.name, up ? "stop" : "start", server, x.pair ?? null); }} />
           </label>
-          <button class="btn ghost icon" onclick={() => (logFor = x.name)} title={t("logs")} aria-label="{t('logs')} {x.name}" aria-haspopup="dialog"><Icon name="logs" /></button>
-          <button class="btn ghost icon" onclick={() => (editFor = x.name)} disabled={locked(x.name) || Boolean(x.error)} title={t("edit")} aria-label="{t('edit')} {x.name}" aria-haspopup="dialog"><Icon name="edit" /></button>
-          <button class="btn ghost icon" onclick={() => copyTunnel(x)} disabled={Boolean(copying) || Boolean(x.error)} title={t("copyT")} aria-label="{t('copyT')} {x.name}" aria-haspopup="dialog"><Icon name="copy" /></button>
+          <RowMenu label="{t('actionsOf')} {x.name}" items={rowActions(x)} />
         </span>
       </div>
     {/each}

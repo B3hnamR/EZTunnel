@@ -1,5 +1,10 @@
 //! Firewall rules for the raw TCP carriers (`fec-raw`, `fec-raw-gaming`, and `tun` with the
-//! `tcp` profile).
+//! `tcp` profile) and for raw packets that look like ping (the `icmp` profile).
+//!
+//! The kernel answers every ping-shaped packet it receives, with the same content, although the
+//! tunnel has read it: the other server would get each of its packets back. One rule drops those
+//! answers towards that server only. The tunnel's own packets do not pass this rule (a packet
+//! socket sends them), so nothing of the tunnel is lost.
 //!
 //! These carriers build TCP packets themselves and never open a socket, so the kernel sees
 //! segments for a port nobody listens on. It answers with TCP resets, which confuse NATs and
@@ -38,6 +43,8 @@ pub struct RawEndpoint {
     pub peer: Option<Ipv4Addr>,
     /// The service port and the client's source port.
     pub ports: Vec<u16>,
+    /// Ping-shaped packets: the kernel's answers are dropped, and the ports do not matter.
+    pub icmp: bool,
 }
 
 fn carries_raw(transport: Transport) -> bool {
@@ -62,7 +69,10 @@ pub fn endpoints(config: &Config) -> Option<RawTcp> {
                 .filter(|p| carries_raw(p.transport))
                 .filter_map(|p| p.raw.as_ref()),
         )
-        .filter(|raw| raw.profile == RawProfile::Tcp && !raw.proto58_mode)
+        .filter(|raw| {
+            let spoofed = raw.spoof_src_ip.is_some() || raw.spoof_dst_ip.is_some() || raw.mirage.is_some();
+            !raw.proto58_mode && (raw.profile == RawProfile::Tcp || raw.profile == RawProfile::Icmp && !spoofed)
+        })
         .map(|raw| {
             // The same default the packet encoder uses for the client's source port.
             let source = raw.source_port.unwrap_or(if raw.l4_port == u16::MAX {
@@ -78,6 +88,7 @@ pub fn endpoints(config: &Config) -> Option<RawTcp> {
             RawEndpoint {
                 peer: (!spoofed).then_some(raw.peer_ip),
                 ports,
+                icmp: raw.profile == RawProfile::Icmp,
             }
         })
         .collect();
@@ -132,6 +143,14 @@ fn endpoint_rules(raw: &RawEndpoint, owner: &str) -> Vec<Rule> {
         "--comment".to_string(),
         format!("eztunnel:{owner}"),
     ];
+    if raw.icmp {
+        let Some(peer) = raw.peer else { return rules };
+        let mut spec = vec!["-p".to_string(), "icmp".into(), "-d".into(), peer.to_string()];
+        spec.extend(tag);
+        spec.extend(["--icmp-type", "echo-reply", "-j", "DROP"].map(str::to_string));
+        rules.push(Rule { table: "mangle", chain: "OUTPUT", spec });
+        return rules;
+    }
     for port in &raw.ports {
         let mut track = vec!["-p".to_string(), "tcp".to_string()];
         let mut reset = track.clone();
@@ -184,7 +203,7 @@ fn unit_path(name: &str) -> String {
 pub fn unit_text(name: &str, raw: &RawTcp) -> String {
     let mut text = format!(
         "[Unit]
-Description=EZTunnel firewall rules for the raw TCP packets of {name}
+Description=EZTunnel firewall rules for the raw packets of {name}
 Before=eztunnel-{name}.service
 PartOf=eztunnel-{name}.service
 After=network-pre.target
@@ -391,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn only_raw_tcp_tunnels_need_the_rules() {
+    fn only_raw_tcp_and_ping_tunnels_need_the_rules() {
         for transport in ["fec-raw", "fec-raw-gaming", "tun"] {
             let found = endpoints(&config(transport, tcp_raw(json!({})))).unwrap();
             assert_eq!(
@@ -401,7 +420,12 @@ mod tests {
             );
             assert_eq!(found.endpoints[0].ports, vec![4443, 4444], "{transport}");
         }
-        for profile in ["udp", "icmp", "gre", "ipip", "raw"] {
+        // Ping-shaped packets need one, unless another address is sent or expected.
+        let ping = tcp_raw(json!({"profile": "icmp"}));
+        assert!(endpoints(&config("fec-raw", ping)).unwrap().endpoints[0].icmp);
+        let spoofed = tcp_raw(json!({"profile": "icmp", "spoof_src_ip": "198.51.100.1"}));
+        assert_eq!(endpoints(&config("fec-raw", spoofed)), None);
+        for profile in ["udp", "gre", "ipip", "raw"] {
             let raw = tcp_raw(json!({"profile": profile}));
             assert_eq!(endpoints(&config("fec-raw", raw)), None, "{profile}");
         }
@@ -445,6 +469,7 @@ mod tests {
             endpoints: vec![RawEndpoint {
                 peer: peer.map(|p| p.parse().unwrap()),
                 ports: ports.to_vec(),
+                icmp: false,
             }],
         }
     }

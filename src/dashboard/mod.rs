@@ -5,6 +5,9 @@
 //! dashboard demo` serves the same interface with sample data on the loopback address only.
 mod acme;
 mod agent;
+pub use agent::{Joined as JoinedDashboard, MOST_DASHBOARDS};
+/// Where the agent keeps the dashboards this server is joined to.
+pub const AGENT_DIR: &str = agent::CONFIG_DIR;
 mod alerts;
 mod assets;
 mod audit;
@@ -430,8 +433,8 @@ pub struct Summary {
     pub running: bool,
     pub url: String,
     pub certificate: String,
-    /// The dashboard this server is joined to as an agent.
-    pub joined_to: Option<String>,
+    /// The dashboards this server is joined to as an agent (the first is the oldest).
+    pub dashboards: Vec<agent::Joined>,
     pub agent_running: bool,
 }
 
@@ -458,7 +461,7 @@ pub fn summary(state_dir: &Path) -> Summary {
         running: service::active(service::UNIT),
         url,
         certificate,
-        joined_to: agent::joined(Path::new(agent::CONFIG_DIR)),
+        dashboards: agent::joined_all(Path::new(agent::CONFIG_DIR)),
         agent_running: service::active(agent::UNIT),
     }
 }
@@ -499,14 +502,18 @@ pub fn status(state_dir: &Path) -> Result<()> {
     } else {
         println!("Dashboard:    not set up on this server");
     }
-    match &s.joined_to {
-        Some(hub) => {
-            println!("Agent:        joined to the dashboard at {hub} ({})", if s.agent_running { "running" } else { "stopped" });
-            for line in agent::state_lines(Path::new(agent::CONFIG_DIR)) {
+    if s.dashboards.is_empty() {
+        println!("Agent:        not joined to a dashboard");
+    } else {
+        println!("Agent:        {} ({})", agent_title(&s.dashboards), if s.agent_running { "running" } else { "stopped" });
+        for joined in &s.dashboards {
+            if s.dashboards.len() > 1 {
+                println!("              {} ({}):", joined.address, joined.id);
+            }
+            for line in agent::joined_lines(joined) {
                 println!("              {line}");
             }
         }
-        None => println!("Agent:        not joined to a dashboard"),
     }
     Ok(())
 }
@@ -674,14 +681,39 @@ pub fn agent_link_lines() -> Vec<String> {
     agent::state_lines(Path::new(agent::CONFIG_DIR))
 }
 
-/// `eztunnel agent status`: whether this server reaches its dashboard, and which ways did not work.
-pub fn agent_status(config_dir: &Path) -> Result<()> {
-    agent::status(config_dir)
+/// "joined to the dashboard at …", or how many.
+pub fn agent_title(dashboards: &[agent::Joined]) -> String {
+    match dashboards {
+        [] => "not joined to a dashboard".to_string(),
+        [one] => format!("joined to the dashboard at {}", one.address),
+        many => format!("joined to {} dashboards", many.len()),
+    }
 }
 
-/// `eztunnel agent leave`: stops the agent and forgets the dashboard.
-pub fn agent_leave() -> Result<()> {
-    agent::leave(Path::new(agent::CONFIG_DIR))
+/// One dashboard's connection in words.
+pub fn agent_joined_lines(joined: &agent::Joined) -> Vec<String> {
+    agent::joined_lines(joined)
+}
+
+/// `eztunnel agent status`: whether this server reaches its dashboards (or one), and which ways
+/// did not work.
+pub fn agent_status(config_dir: &Path, id: Option<&str>) -> Result<()> {
+    agent::status(config_dir, id)
+}
+
+/// `eztunnel agent list`.
+pub fn agent_list(config_dir: &Path) -> Result<()> {
+    agent::list(config_dir)
+}
+
+/// `eztunnel agent leave`: forgets one dashboard (`id`), the only one, or (`all`) every one.
+pub fn agent_leave(config_dir: &Path, id: Option<&str>, all: bool) -> Result<()> {
+    agent::leave(config_dir, id, all)
+}
+
+/// `eztunnel agent pause/resume`.
+pub fn agent_pause(config_dir: &Path, id: &str, paused: bool) -> Result<()> {
+    agent::set_paused(config_dir, id, paused)
 }
 
 fn audit_start(state: &http::AppState, address: SocketAddr) {

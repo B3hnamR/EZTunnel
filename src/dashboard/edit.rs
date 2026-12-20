@@ -118,6 +118,15 @@ fn carrier_of(config: &Value, scope: &Scope) -> Value {
         "speed": speed,
         "tls_profile": tls.then(|| entry["tls_profile"].as_str().unwrap_or("classic")),
         "tls_fragment": tls.then(|| entry["tls_fragment"]["enabled"].as_bool().unwrap_or(false)),
+        // REALITY: the website it stands in for. The dashboard changes it on both ends.
+        "site": entry["reality"]["site"].as_str(),
+        // Only the listening end looks the website up.
+        "site_address": (scope.transport == Transport::Reality && !scope.dials()).then(|| entry["reality"]["address"].as_str().unwrap_or("")),
+        "sni": (tls && plan::sni_is_free(entry, scope.transport)).then(|| entry["server_name"].as_str().unwrap_or("")),
+        // The CDN's domain this end connects to, for a copy of the tunnel.
+        "cdn": (scope.dials() && plan::can_use_cdn(scope.transport)).then(|| plan::cdn_domain(entry)).flatten(),
+        // Hides the site name in TLS: only where the certificate is a real site's, as through a CDN.
+        "ech": plan::ech_of(entry, scope.transport).filter(|_| tls),
         // Game mode where users' UDP goes through (UDP maps or SOCKS5 on the Iran end) and no
         // hand-made gaming setup would be overwritten.
         "game": game_offered(config, scope).then(|| match crate::manager::pairing::game_of(config) {
@@ -139,6 +148,8 @@ fn carrier_of(config: &Value, scope: &Scope) -> Value {
             }
         }),
         "mtu_discovery": crate::manager::plan::mtu_discovery_of(config),
+        // FEC-UDP and KCP: what the packets look like (both servers the same).
+        "lookalike": crate::manager::plan::lookalike_of(config),
     })
 }
 
@@ -187,7 +198,8 @@ fn iran_address(config: &Value) -> Option<String> {
     Some(address.rsplit_once(':')?.0.trim_matches(['[', ']']).to_string())
 }
 
-/// Applies `{"parallax_mode", "pool", "speed", "tls_profile", "tls_fragment"}` (each optional).
+/// Applies `{"parallax_mode", "pool", "speed", "tls_profile", "tls_fragment", "sni", "site",
+/// "site_address"}` (each optional).
 /// A choice this tunnel does not have is refused. Values of the old Parallax mode or of TLS
 /// fragmentation that no longer apply are removed, as the terminal manager does when it saves.
 fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
@@ -242,6 +254,11 @@ fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
             _ => bail!("the TLS look must be classic or chrome"),
         }
     }
+    // After the look: ECH brings the browser's look with it.
+    if let Some(on) = carrier.get("ech").filter(|v| !v.is_null()) {
+        ensure!(has("ech"), "ECH is for the connecting side of a TLS tunnel through a CDN");
+        plan::set_ech(&mut config[key][0], on.as_bool().context("ech must be true or false")?);
+    }
     if let Some(hopping) = carrier.get("hopping").filter(|v| !v.is_null()) {
         ensure!(has("hopping"), "port hopping is for FEC-UDP and KCP tunnels");
         let range = if hopping["on"].as_bool().unwrap_or(false) {
@@ -254,9 +271,39 @@ fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
         };
         crate::manager::plan::set_hopping(config, range)?;
     }
+    // After hopping: choosing a lookalike switches hopping off.
+    if let Some(look) = carrier.get("lookalike").filter(|v| !v.is_null()) {
+        ensure!(has("lookalike"), "lookalikes are for FEC-UDP and KCP tunnels");
+        crate::manager::plan::set_lookalike(config, serde_json::from_value(look.clone()).context("a lookalike is none, srtp or dtls")?)?;
+    }
     if let Some(on) = carrier.get("mtu_discovery").filter(|v| !v.is_null()) {
         ensure!(has("mtu_discovery"), "MTU discovery is for FEC-UDP and KCP tunnels");
         crate::manager::plan::set_mtu_discovery(config, on.as_bool().context("mtu_discovery must be true or false")?)?;
+    }
+    if let Some(site) = carrier.get("site").filter(|v| !v.is_null()) {
+        ensure!(has("site"), "a website belongs to REALITY tunnels only");
+        let site = site.as_str().context("site must be a website's name")?.trim().to_ascii_lowercase();
+        crate::reality_carrier::Options { site: site.clone(), address: None }.site()?;
+        // An address belongs to the website it was set for.
+        config[key][0]["reality"] = json!({"site": site});
+    }
+    if let Some(address) = carrier.get("site_address").filter(|v| !v.is_null()) {
+        ensure!(has("site_address"), "the website's address belongs to the listening end of a REALITY tunnel");
+        match address.as_str().context("site_address must be an IP address, or empty for none")?.trim() {
+            "" => { config[key][0]["reality"].as_object_mut().context("no website")?.remove("address"); }
+            text => config[key][0]["reality"]["address"] = json!(text.parse::<std::net::IpAddr>().context("the website's address must be an IP address")?),
+        }
+    }
+    if let Some(name) = carrier.get("sni").filter(|v| !v.is_null()) {
+        ensure!(has("sni"), "the TLS name can be chosen on the connecting side of a TLS carrier with the key's own certificate");
+        let name = name.as_str().context("sni must be a site name, or empty for none")?.trim().to_ascii_lowercase();
+        let object = config[key][0].as_object_mut().context("no listener or path")?;
+        if name.is_empty() {
+            object.remove("server_name");
+        } else {
+            plan::check_sni(&name)?;
+            object.insert("server_name".into(), json!(name));
+        }
     }
     if let Some(on) = carrier.get("tls_fragment").filter(|v| !v.is_null()) {
         ensure!(has("tls_fragment"), "TLS fragmentation applies to the connecting side of a TLS carrier only");
@@ -517,6 +564,38 @@ mod tests {
         // TLS look and fragmentation: only on the dialing side of a TLS carrier.
         let wss = json!({"mode": "client", "tunnel_key": iran()["tunnel_key"], "allowed_targets": ["127.0.0.1:*"],
             "paths": [{"addr": "203.0.113.10:443", "transport": "wss", "tls_auto": true}]});
+        let mut own = wss.clone();
+        own["paths"][0].as_object_mut().unwrap().remove("server_name");
+        own["paths"][0]["tls_auto"] = json!(true);
+        assert_eq!(editable(&own).unwrap()["carrier"]["sni"], "");
+        let named = apply(&own, &json!({"carrier": {"sni": "www.example.com"}})).unwrap();
+        assert_eq!(named["paths"][0]["server_name"], "www.example.com");
+        assert_eq!(editable(&named).unwrap()["carrier"]["sni"], "www.example.com");
+        assert_eq!(apply(&named, &json!({"carrier": {"sni": ""}})).unwrap(), own, "and back to none");
+        assert!(apply(&own, &json!({"carrier": {"sni": "not a name"}})).is_err());
+        let reality = json!({"mode": "client", "tunnel_key": own["tunnel_key"], "allowed_targets": ["127.0.0.1:443"],
+            "paths": [{"addr": "203.0.113.10:443", "transport": "reality", "reality": {"site": "www.example.com"}}]});
+        assert_eq!(editable(&reality).unwrap()["carrier"]["site"], "www.example.com");
+        assert!(editable(&reality).unwrap()["carrier"]["sni"].is_null());
+        assert!(editable(&reality).unwrap()["carrier"]["site_address"].is_null(), "the dialing end");
+        let mut listening = reality.clone();
+        listening["server_dials"] = json!(true);
+        listening["paths"][0]["addr"] = json!("0.0.0.0:443");
+        assert_eq!(editable(&listening).unwrap()["carrier"]["site_address"], "");
+        let given = apply(&listening, &json!({"carrier": {"site_address": "198.51.100.80"}})).unwrap();
+        assert_eq!(given["paths"][0]["reality"], json!({"site": "www.example.com", "address": "198.51.100.80"}));
+        assert_eq!(apply(&given, &json!({"carrier": {"site_address": ""}})).unwrap(), listening);
+        assert_eq!(apply(&given, &json!({"carrier": {"site": "www.example.org"}})).unwrap()["paths"][0]["reality"], json!({"site": "www.example.org"}), "another website has another address");
+        assert!(apply(&listening, &json!({"carrier": {"site_address": "nowhere"}})).is_err());
+        let moved = apply(&reality, &json!({"carrier": {"site": "www.example.org"}})).unwrap();
+        assert_eq!(moved["paths"][0]["reality"]["site"], "www.example.org");
+        assert!(apply(&reality, &json!({"carrier": {"site": "nothing"}})).is_err() && apply(&own, &json!({"carrier": {"site": "www.example.org"}})).is_err());
+        let mut hosted = own.clone();
+        hosted["paths"][0]["transport"] = json!("xhttps");
+        assert_eq!(editable(&hosted).unwrap()["carrier"]["sni"], "");
+        hosted["paths"][0]["xhttp"] = json!({"host": "cdn.example.com"});
+        assert!(editable(&hosted).unwrap()["carrier"]["sni"].is_null(), "the XHTTP host is the name sent");
+        assert!(apply(&iran(), &json!({"carrier": {"sni": "www.example.com"}})).is_err());
         let on = apply(&wss, &json!({"carrier": {"tls_fragment": true}})).unwrap();
         assert_eq!(on["paths"][0]["tls_fragment"]["enabled"], true);
         let mut set = on.clone();
@@ -609,6 +688,19 @@ mod tests {
         assert_eq!(editable(&cdn).unwrap()["tunnel_ports"][0]["fixed"], true);
         assert!(apply(&cdn, &json!({"tunnel_ports": [8443]})).is_err());
         assert_eq!(apply(&cdn, &json!({"tunnel_ports": [null]})).unwrap(), cdn);
+        // On any other port the CDN comes to the server on that same port: both ends change together.
+        let mut passed = cdn.clone();
+        passed["paths"][0]["addr"] = json!("cdn.example.com:8443");
+        assert_eq!(editable(&passed).unwrap()["tunnel_ports"][0]["fixed"], false);
+        assert_eq!(apply(&passed, &json!({"tunnel_ports": [2053]})).unwrap()["paths"][0]["addr"], "cdn.example.com:2053");
+        assert!(apply(&passed, &json!({"tunnel_ports": [9001]})).unwrap_err().to_string().contains("does not pass port 9001"));
+        // gRPC has no XHTTP host: the certificate's name says that a CDN is in front.
+        let mut grpc = json!({"mode": "client", "tunnel_key": key, "allowed_targets": ["127.0.0.1:*"],
+            "paths": [{"addr": "cdn.example.com:443", "transport": "grpc", "server_name": "cdn.example.com"}]});
+        assert_eq!(editable(&grpc).unwrap()["tunnel_ports"][0]["fixed"], true);
+        assert!(apply(&grpc, &json!({"tunnel_ports": [9001]})).is_err());
+        grpc["paths"][0]["tls_auto"] = json!(true);
+        assert_eq!(editable(&grpc).unwrap()["tunnel_ports"][0]["fixed"], false, "no CDN: the tunnel's own certificate");
     }
 
     #[test]

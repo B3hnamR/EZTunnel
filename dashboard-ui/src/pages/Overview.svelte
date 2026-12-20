@@ -1,18 +1,23 @@
 <script>
+  // What needs a look first, then the traffic of this server, the tunnels on every server and the
+  // load of this one.
   import { untrack } from "svelte";
   import Icon from "../lib/Icon.svelte";
   import AreaChart from "../lib/AreaChart.svelte";
   import BarChart from "../lib/BarChart.svelte";
   import RangeTabs from "../lib/RangeTabs.svelte";
+  import { speed, speedText } from "../lib/format.js";
+  import DayBars from "../lib/DayBars.svelte";
+  import Flow from "../lib/Flow.svelte";
+  import { otherEnds } from "../lib/actions.svelte.js";
   import { history, load, key, trimmed, summary, today } from "../lib/history.svelte.js";
   import Strip from "./Strip.svelte";
   import Empty from "./Empty.svelte";
   import State from "./State.svelte";
   import { live } from "../lib/live.svelte.js";
   import { t, ui, num, pct, rate, amount, dateText } from "../lib/i18n.svelte.js";
-  import { tunnelState, transportLabel, shownTransport, isUp, linkState } from "../lib/view.js";
-  import LinkLine from "../lib/LinkLine.svelte";
-  import { fleet } from "../lib/servers.svelte.js";
+  import { tunnelState, transportLabel, shownTransport, isUp, own } from "../lib/view.js";
+  import { fleet, LOCAL, localName, serverName } from "../lib/servers.svelte.js";
 
   const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   // Under reduced motion the chart starts still; Resume makes it follow the data.
@@ -21,6 +26,13 @@
 
   const snap = $derived(live.snapshot);
   const tunnels = $derived(snap?.tunnels ?? []);
+  const places = $derived([
+    { id: LOCAL, name: localName(snap?.host?.hostname), tunnels },
+    ...fleet.list.filter((s) => s.online).map((s) => ({ id: s.id, name: s.name, tunnels: s.snapshot?.tunnels ?? [] })),
+  ]);
+  const rows = $derived(places.flatMap((p) => p.tunnels.map((x) => ({ x, p }))));
+  const tunnelHref = (name, server) => `#/tunnel?t=${encodeURIComponent(name)}${server && server !== LOCAL ? `&s=${encodeURIComponent(server)}` : ""}`;
+
   // Trouble on every server: this one's, each joined server's, and joined servers that went quiet.
   const issues = $derived([
     ...(snap?.issues ?? []),
@@ -34,17 +46,25 @@
       .filter((s) => s.online && s.snapshot?.version && snap?.version && s.snapshot.version !== snap.version)
       .map((s) => ({ level: "warn", kind: "server_version", server: s.name, serverId: s.id, value: s.snapshot.version })),
   ]);
-  const level = $derived(issues.some((i) => i.level === "bad") ? "bad" : issues.length ? "warn" : "ok");
-  const remoteTunnels = $derived(fleet.list.flatMap((s) => (s.online ? s.snapshot?.tunnels ?? [] : [])));
-  const allTunnels = $derived([...tunnels, ...remoteTunnels]);
-  const running = $derived(tunnels.filter((x) => x.state === "running"));
-  const runningAll = $derived(allTunnels.filter((x) => x.state === "running"));
-  const pings = $derived(runningAll.map((x) => x.rtt_ms).filter((v) => v != null));
-  const serversOnline = $derived(fleet.list.filter((s) => s.online).length);
+  // One row per tunnel or server, with everything wrong with it.
+  const troubles = $derived.by(() => {
+    const groups = new Map();
+    for (const i of issues) {
+      const id = `${i.serverId ?? ""}/${i.tunnel ?? ""}`;
+      if (!groups.has(id)) groups.set(id, { id, level: i.level, tunnel: i.tunnel, server: i.server, serverId: i.serverId, texts: [] });
+      const g = groups.get(id);
+      if (i.level === "bad") g.level = "bad";
+      g.texts.push(issueText(i));
+    }
+    return [...groups.values()].sort((a, b) => (a.level === "bad" ? 0 : 1) - (b.level === "bad" ? 0 : 1));
+  });
+  const up = $derived(rows.filter(({ x }) => x.state === "running"));
+  const pings = $derived(up.map(({ x }) => x.rtt_ms).filter((v) => v != null));
+  const online = $derived(fleet.list.filter((s) => s.online).length);
   const shown = $derived(paused ? frozen : live.history);
 
   // Ranges other than Live come from the stored history (all tunnels summed).
-  let range = $state("live");
+  let range = $state("24h");
   const entry = $derived(range === "live" ? null : history[key(range, "all")]);
   const data = $derived(entry?.data);
   const daily = $derived(range === "30d");
@@ -54,175 +74,148 @@
   // "Traffic today" always comes from the 24-hour history.
   const day = $derived(history[key("24h", "all")]?.data);
   const todayBytes = $derived(day ? today(day.points) : null);
+  const dayOf = (p, name) => own(history[key("24h", "tunnels", p.id)]?.data?.tunnels, name)?.points ?? [];
 
-  // Only the chosen range drives this effect; loading reads the history state, which must not
-  // re-run it (that would retry a failed request in a loop).
+  // Only the chosen range and the servers online drive this effect; loading reads the history
+  // state, which must not re-run it (that would retry a failed request in a loop).
+  const ids = $derived(places.map((p) => p.id).join(","));
   $effect(() => {
     const chosen = range;
-    untrack(() => {
-      load("24h", "all");
-      if (chosen !== "live") load(chosen, "all");
-    });
+    const servers = ids.split(",");
+    const all = (force) => {
+      load("24h", "all", force);
+      if (chosen !== "live") load(chosen, "all", force);
+      for (const id of servers) load("24h", "tunnels", force, id);
+    };
+    untrack(() => all(false));
     // Rows are written once a minute; refresh while this screen is open.
-    const timer = setInterval(() => {
-      load("24h", "all", true);
-      if (chosen !== "live") load(chosen, "all", true);
-    }, 60_000);
+    const timer = setInterval(() => all(true), 60_000);
     return () => clearInterval(timer);
   });
-
-  function size(bytes) {
-    const [value, unit] = amount(bytes);
-    return [value, unit];
-  }
 
   function togglePause() {
     if (!paused) frozen = live.history;
     paused = !paused;
   }
-
   function issueText(issue) {
+    if (issue.kind === "server_version") return t("versionDrift", issue.value, snap.version);
     const text = t("issue")[issue.kind];
     if (typeof text !== "function") return text;
     const counted = ["udp_drops", "failover_backup", "carrier_down"].includes(issue.kind);
     return text(counted ? num(issue.value ?? 0) : pct(issue.value ?? 0));
   }
-
-  function total(x) {
-    if (x.down_total == null) return "-";
-    const [value, unit] = amount(x.down_total + (x.up_total ?? 0));
-    return `${value} ${unit}`;
-  }
+  const now = $derived(live.history.at(-1));
+  // The streams at the top: this server's busiest tunnels, in a steady order.
+  const MOST = 6;
+  const lanes = $derived.by(() => {
+    const order = { bad: 0, warn: 1, ok: 1, off: 2 };
+    const top = [...tunnels].sort((a, b) => order[tunnelState(a)[0]] - order[tunnelState(b)[0]] || (b.down_total ?? 0) - (a.down_total ?? 0)).slice(0, MOST);
+    return top.map((x) => {
+      const end = otherEnds(x.name, LOCAL, x.pair)[0]?.serverName;
+      return { id: x.name, name: x.name, href: tunnelHref(x.name), mark: tunnelState(x)[0], down: x.down_bps ?? 0, up: x.up_bps ?? 0, loss: x.loss_pct ?? 0, end: end ? t("toEnd", end) : transportLabel(shownTransport(x)) };
+    });
+  });
+  const figures = $derived.by(() => {
+    const list = [
+      [t("kToday"), ...(todayBytes == null ? ["-", ""] : amount(todayBytes))],
+      [t("kPing"), pings.length ? num(pings.reduce((a, b) => a + b, 0) / pings.length) : "-", "ms"],
+      [fleet.list.length ? t("kTunnelsAll") : t("kTunnels"), num(up.length), `${t("of")} ${num(rows.length)}`],
+    ];
+    if (fleet.list.length) list.push([t("kServers"), num(online + 1), `${t("of")} ${num(fleet.list.length + 1)}`]);
+    return list;
+  });
 </script>
 
 {#if snap}
-  <Strip host={snap.host} />
-  {#if allTunnels.length === 0}
+  {#if rows.length === 0}
+    <Strip host={snap.host} />
     <Empty />
   {:else}
-    <div class="ov-grid">
-    <section class="panel" aria-labelledby="tr-h">
-      <div class="row-flex">
-        <div class="grow"><h2 id="tr-h">{t("traffic")}</h2><div class="muted small">{t("trafficSub")}</div></div>
-        <div class="legend"><span><i class="sw-recv"></i>{t("recv")}</span><span><i class="sw-sent"></i>{t("sent")}</span></div>
-        <RangeTabs value={range} onchange={(r) => (range = r)} label={t("rangeLabel")} />
+    <section class="hero" aria-label={t("flowH")}>
+      <div class="hero-l">
+        <h2 class="hero-h"><span class="mark {troubles.some((g) => g.level === 'bad') ? 'bad' : troubles.length ? 'warn' : 'ok'}"></span>{troubles.length ? t("attn", troubles.length) : t("healthy")}</h2>
+        <p class="hero-n ltr num">{now ? speed(now.down)[0] : "-"}<small>{now ? speed(now.down)[1] : ""}</small></p>
+        <p class="hero-s">{t("recvNow")}{ui.lang === "fa" ? "،" : ","} <b>{localName(snap.host?.hostname)}</b><br />{t("sentW", speedText(now?.up))}</p>
+      </div>
+      {#if lanes.length}<Flow {lanes} />{/if}
+    </section>
+
+    {#if troubles.length}
+      <ul class="panel att" aria-label={t("attn", issues.length)}>
+        {#each troubles as g (g.id)}
+          <li>
+            <span class="mark {g.level}"></span>
+            <span class="att-n"><b class="ltr">{g.tunnel ?? g.server}</b>{#if g.tunnel && g.server}<small>{t("issueOn")} <span class="ltr">{g.server}</span></small>{/if}</span>
+            <p>{#each g.texts as text}<span>{text}</span>{/each}</p>
+            <a class="btn sm" href={g.tunnel ? tunnelHref(g.tunnel, g.serverId) : "#/servers"}>{t("open")}</a>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    <section class="panel traffic" aria-labelledby="tr-h">
+      <dl class="figs">{#each figures as [label, value, unit]}<div><dt>{label}</dt><dd class="ltr">{value}<small>{unit}</small></dd></div>{/each}</dl>
+      <div class="traffic-h">
+        <div class="grow"><h2 id="tr-h">{t("traffic")}</h2><span class="muted small">{t("trafficSub", serverName())}</span></div>
+        {#if !daily}<div class="legend"><span><i class="sw-recv"></i>{t("recv")}</span><span><i class="sw-sent"></i>{t("sent")}</span></div>{/if}
         {#if range === "live"}
-          <button class="btn icon" onclick={togglePause} aria-label={paused ? t("resume") : t("pause")} title={paused ? t("resume") : t("pause")}>
-            <Icon name={paused ? "play" : "pause"} />
-          </button>
+          <button class="btn icon" onclick={togglePause} aria-label={paused ? t("resume") : t("pause")} title={paused ? t("resume") : t("pause")}><Icon name={paused ? "play" : "pause"} /></button>
         {/if}
+        <RangeTabs value={range} onchange={(r) => (range = r)} label={t("rangeLabel")} />
       </div>
       <div class="chart">
         {#if range === "live"}
           {#if shown.length < 2}
             <div class="chart-empty">{t("chartWait")}</div>
           {:else}
-            <AreaChart recv={shown.map((p) => p.down)} sent={shown.map((p) => p.up)} label={t("traffic")} id="ov" />
+            <AreaChart recv={shown.map((p) => p.down)} sent={shown.map((p) => p.up)} label={t("traffic")} from={shown[0].at} to={shown.at(-1).at} />
           {/if}
         {:else if !data && entry?.error}
-          <div class="chart-empty" role="alert">
-            <div class="row-flex">{t("historyError")}<button class="btn" onclick={() => load(range, "all", true)}>{t("retry")}</button></div>
-          </div>
+          <div class="chart-empty" role="alert"><div class="row-flex">{t("historyError")}<button class="btn" onclick={() => load(range, "all", true)}>{t("retry")}</button></div></div>
         {:else if !data}
           <div class="chart-empty" role="status">{t("historyLoading")}</div>
         {:else if points.length < (daily ? 1 : 2)}
           <div class="chart-empty">{t("noHistory")}</div>
         {:else if daily}
-          <BarChart values={points.map((p) => p.down + p.up)} label="{t('traffic')}, {t('d30')}" />
+          <BarChart {points} label="{t('traffic')}, {t('d30')}" />
         {:else}
-          <AreaChart
-            recv={points.map((p) => p.down / data.bucket_sec)}
-            sent={points.map((p) => p.up / data.bucket_sec)}
-            label="{t('traffic')}, {t(range === '24h' ? 'h24' : 'd7')}"
-            id="ovh" />
+          <AreaChart recv={points.map((p) => (p.empty ? null : p.down / data.bucket_sec))} sent={points.map((p) => (p.empty ? null : p.up / data.bucket_sec))} label="{t('traffic')}, {t(range === '24h' ? 'h24' : 'd7')}" from={points[0].at} to={points.at(-1).at} />
         {/if}
       </div>
       {#if range !== "live" && stats}
         <div class="chart-stats">
           {#if daily}
-            {@const a = size(stats.total)}{@const b = size(stats.busiest)}{@const c = size(stats.average)}
-            <span>{t("totalR")}<b>{a[0]} {a[1]}</b></span>
-            <span>{t("busiest")}<b>{b[0]} {b[1]}</b></span>
-            <span>{t("dailyAvg")}<b>{c[0]} {c[1]}</b></span>
+            <span>{t("totalR")}<b class="ltr">{amount(stats.total).join(" ")}</b></span><span>{t("busiest")}<b class="ltr">{amount(stats.busiest).join(" ")}</b></span><span>{t("dailyAvg")}<b class="ltr">{amount(stats.average).join(" ")}</b></span>
           {:else}
-            <span>{t("peak")}<b>{rate(stats.peak)} Mb/s</b></span>
-            <span>{t("low")}<b>{rate(stats.low)} Mb/s</b></span>
-            <span>{t("avg")}<b>{rate(stats.average)} Mb/s</b></span>
+            <span>{t("peak")}<b class="ltr">{rate(stats.peak)} Mb/s</b></span><span>{t("avg")}<b class="ltr">{rate(stats.average)} Mb/s</b></span><span>{t("low")}<b class="ltr">{rate(stats.low)} Mb/s</b></span>
           {/if}
+          {#if startsLate}<span>{t("historyFrom", dateText(data.first_at))}</span>{/if}
         </div>
-      {/if}
-      {#if range !== "live" && startsLate}
-        <div class="chart-note">{t("historyFrom", dateText(data.first_at))}</div>
       {/if}
     </section>
 
-    <section class="panel" aria-labelledby="hero-h">
-      <div class="ov-status"><span class="mark {level}"></span><h2 id="hero-h">{issues.length ? t("attn", issues.length) : t("healthy")}</h2></div>
-      {#if issues.length}
-        <ul class="issues">
-          {#each issues as issue}
-            <li>
-              <span class="mark {issue.level}"></span>
-              {#if issue.kind === "server_offline"}
-                <span>{ui.lang === "fa" ? "سرور " : ""}<b class="ltr">{issue.server}</b> {t("issue").server_offline}</span>
-              {:else if issue.kind === "server_version"}
-                <span>{ui.lang === "fa" ? "سرور " : ""}<b class="ltr">{issue.server}</b> {t("versionDrift", issue.value, snap.version)}</span>
-              {:else}
-                <span>{ui.lang === "fa" ? "تونل " : ""}<b class="ltr">{issue.tunnel}</b>{#if issue.server}<span class="issue-on">{t("issueOn")} <b class="ltr">{issue.server}</b></span>{/if} {issueText(issue)}</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      <div class="figures">
-        <div><span class="label">{fleet.list.length ? t("kTunnelsAll") : t("kTunnels")}</span><span class="num">{num(runningAll.length)}<small>{t("of")} {num(allTunnels.length)}</small></span></div>
-        {#if fleet.list.length}
-          <div><span class="label">{t("kServers")}</span><span class="num">{num(serversOnline + 1)}<small>{t("of")} {num(fleet.list.length + 1)}</small></span></div>
-        {/if}
-        <div>
-          <span class="label">{t("kToday")}</span>
-          {#if todayBytes == null}<span class="num">-</span>{:else}{@const [v, u] = size(todayBytes)}<span class="num">{v}<small>{u}</small></span>{/if}
-        </div>
-        <div>
-          <span class="label">{t("kPing")}</span>
-          <span class="num">{pings.length ? num(pings.reduce((a, b) => a + b, 0) / pings.length) : "-"}<small>ms</small></span>
-        </div>
-      </div>
-      <div class="row-flex ov-quick mt16">
-        <a class="btn" href={fleet.list.length ? "#/servers" : "#/tunnels"}>{fleet.list.length ? t("openServers") : t("openTunnels")}</a>
-        <a class="btn ghost" href="#/health"><Icon name="health" />{t("health")}</a>
-        <a class="btn ghost" href="#/alerts"><Icon name="alerts" />{t("alerts")}</a>
-      </div>
-    </section>
-    </div>
-
-    {#if tunnels.length}
-    <div class="sec-head"><h2>{t("tunnelsList")}</h2><div class="grow"></div><a class="btn" href="#/tunnels">{t("viewAll")}</a></div>
-    <div class="panel tablewrap">
+    <div class="sec-head"><h2 class="grow">{t("tunnelsList")}</h2><a class="btn" href="#/tunnels">{t("viewAll")}</a></div>
+    <div class="panel ov-table">
       <table class="table">
-        <thead>
-          <tr>
-            <th scope="col">{t("name")}</th>
-            <th scope="col">{t("route")}</th>
-            <th scope="col" class="hide-m">{t("loss")}</th>
-            <th scope="col" class="hide-m">{t("total")}</th>
-            <th scope="col">{t("state")}</th>
-          </tr>
-        </thead>
+        <thead><tr><th scope="col">{t("name")}</th><th scope="col">{t("state")}</th><th scope="col" class="hide-m">{t("serverW")}</th><th scope="col" title={t("day24")}>{t("h24")}</th><th scope="col" class="num">{t("recvNow")}</th><th scope="col" class="num hide-m">{t("sentNow")}</th><th scope="col" class="num hide-m">{t("ping")}</th></tr></thead>
         <tbody>
-          {#each tunnels as x (x.name)}
+          {#each rows as { x, p } (p.id + "/" + x.name)}
             {@const [mark, label] = tunnelState(x)}
-            <tr>
-              <td class="tname"><span class="ltr">{x.name}</span><small><span class="ltr">{transportLabel(shownTransport(x))}</span>{#if x.failover} · {t("foH")}{/if} · {t(x.direction || "reverse")}</small></td>
-              <td><LinkLine from={t(x.side || "iran")} to={x.link} state={linkState(x)} label={isUp(x) && x.rtt_ms != null ? `${num(x.rtt_ms)} ms` : ""} /></td>
-              <td class="num hide-m">{isUp(x) && x.loss_pct != null ? pct(x.loss_pct) : "-"}</td>
-              <td class="num hide-m">{total(x)}</td>
+            <tr onclick={(e) => { if (!e.target.closest("a")) location.hash = tunnelHref(x.name, p.id); }}>
+              <td class="tname"><a class="tlink ltr" href={tunnelHref(x.name, p.id)}>{x.name}</a><small class="mono ltr">{transportLabel(shownTransport(x))}</small></td>
               <td><State {mark} {label} /></td>
+              <td class="hide-m muted"><span class="ltr">{p.name}</span></td>
+              <td class="ov-day"><DayBars points={dayOf(p, x.name)} /></td>
+              <td class="num ltr ov-rate">{isUp(x) ? speedText(x.down_bps ?? 0) : "-"}</td>
+              <td class="num ltr hide-m muted">{isUp(x) ? speedText(x.up_bps ?? 0) : "-"}</td>
+              <td class="num ltr hide-m muted">{isUp(x) && x.rtt_ms != null ? `${num(x.rtt_ms)} ms` : "-"}</td>
             </tr>
           {/each}
         </tbody>
       </table>
     </div>
-    {/if}
+
+    <div class="sec-head"><h2>{t("server")}</h2></div>
+    <Strip host={snap.host} />
   {/if}
 {/if}

@@ -28,7 +28,7 @@ fn row(store: &Store, name: &str) -> String {
                 Side::Foreign => "Foreign",
             },
             summary.direction.label(),
-            summary.transport,
+            summary.shown,
             summary.link,
             summary.carry
         ),
@@ -450,7 +450,7 @@ fn tunnel(store: &Store, name: &str) -> Result<()> {
                     "{}  {} tunnel over {}",
                     ui::dim("Type      "),
                     summary.direction.label(),
-                    summary.transport
+                    summary.shown
                 ),
                 format!("{}  {}", ui::dim("Connection"), summary.link),
                 format!("{}  {}", ui::dim("Carries   "), summary.carry),
@@ -753,9 +753,9 @@ fn toggle_wire_version(store: &Store, name: &str, config: &Value) -> Result<()> 
 /// The menu line for the raw TCP firewall rules of a tunnel.
 fn raw_firewall_label(name: &str, raw: &rawfw::RawTcp) -> String {
     match (rawfw::enabled(name), rawfw::rules_present(name, raw)) {
-        (true, Some(true)) => "Raw TCP firewall rules: on (turn off)".to_string(),
-        (true, _) => "Raw TCP firewall rules: switched on but NOT in place (re-apply)".to_string(),
-        (false, _) => "Raw TCP firewall rules: off (turn on, recommended)".to_string(),
+        (true, Some(true)) => "Raw packet firewall rules: on (turn off)".to_string(),
+        (true, _) => "Raw packet firewall rules: switched on but NOT in place (re-apply)".to_string(),
+        (false, _) => "Raw packet firewall rules: off (turn on, recommended)".to_string(),
     }
 }
 
@@ -763,7 +763,7 @@ fn raw_firewall_label(name: &str, raw: &rawfw::RawTcp) -> String {
 fn toggle_raw_firewall(store: &Store, name: &str) -> Result<()> {
     let config = super::store::check_file(&store.path(name))?;
     let Some(raw) = rawfw::endpoints(&config) else {
-        ui::note("This tunnel does not send raw TCP packets, so it needs no rules.");
+        ui::note("This tunnel's packets need no firewall rules.");
         ui::pause();
         return Ok(());
     };
@@ -776,7 +776,7 @@ fn toggle_raw_firewall(store: &Store, name: &str) -> Result<()> {
         return Ok(());
     }
     ui::note(
-        "These rules keep the kernel's TCP resets and connection tracking away from the raw\npackets. They only touch the other server's address and the raw ports:",
+        "These rules keep the kernel's own answers (and connection tracking) away from the raw\npackets. They only touch the other server's address:",
     );
     for rule in rawfw::rules(&raw, name) {
         ui::note(&format!("  {}", rule.command("-I")));
@@ -848,7 +848,20 @@ fn apply_preset(store: &Store, name: &str, config: &Value) -> Result<()> {
 fn save_and_restart(store: &Store, name: &str, config: &Value) -> Result<()> {
     let _lock = store.lock(name, true)?;
     let earlier = store.previous_bytes(name);
+    let before = store.read(name)?;
     store.save(name, config)?;
+    match service::change_ports_live(store, name, &before, config) {
+        service::LivePorts::Done => {
+            ui::ok("Saved. The ports changed while the tunnel runs; nobody was disconnected.");
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            return Ok(());
+        }
+        service::LivePorts::Refused(why) => {
+            store.take_back_save(name, earlier.as_deref())?;
+            anyhow::bail!("{why}. Nothing was changed.");
+        }
+        service::LivePorts::Restart => {}
+    }
     ui::ok("Saved");
     let mut outcome = None;
     if store.system {
@@ -1120,8 +1133,8 @@ fn preserve_unedited_maps(config:&Value,old:&[PortRule],new:&[PortRule],same_pro
 pub(crate) struct CarrierPort {
     pub transport: String,
     pub port: Option<u16>,
-    /// The side that dials through a CDN connects to the CDN's port, not to the other server's:
-    /// that port is not this tunnel's to change.
+    /// The side that dials through a CDN on the CDN's standard port, which may lead to another
+    /// port of the other server: it is not this tunnel's to change.
     pub fixed: bool,
 }
 
@@ -1148,7 +1161,7 @@ pub(crate) fn tunnel_ports(config: &Value) -> Vec<CarrierPort> {
             } else {
                 entry["addr"].as_str().and_then(port_of)
             },
-            fixed: entry["xhttp"]["host"].is_string(),
+            fixed: super::plan::cdn_domain(entry).is_some() && matches!(entry["addr"].as_str().and_then(port_of), Some(80 | 443)),
         })
         .collect()
 }
@@ -1168,6 +1181,10 @@ pub(crate) fn with_tunnel_ports(config: &Value, ports: &[Option<u16>]) -> Result
                 anyhow::ensure!(*port > 0, "a tunnel port must be 1 to 65535");
                 anyhow::ensure!(!old.fixed, "this end connects through a CDN: its port is the CDN's and stays as it is");
                 let entry = &mut edited[key][index];
+                if super::plan::cdn_domain(entry).is_some() {
+                    let transport = serde_json::from_value(entry["transport"].clone()).context("an unknown transport")?;
+                    anyhow::ensure!(super::plan::cdn_port(transport, *port) == *port, "this end connects through a CDN, which does not pass port {port} on; use one it does, such as {}", super::plan::default_tunnel_port(transport));
+                }
                 let address = entry["addr"].as_str().context("a carrier without an address")?;
                 let (host, _) = address.rsplit_once(':').context("a carrier address without a port")?;
                 entry["addr"] = json!(format!("{host}:{port}"));
@@ -1282,6 +1299,10 @@ fn mtu_discovery_label(config: &Value) -> String {
 /// Terminal: turns port hopping on or off, or changes its ports. Both servers need the same.
 fn change_hopping(store: &Store, name: &str, config: &Value) -> Result<()> {
     ui::heading("Port hopping", "FEC-UDP and KCP");
+    if super::plan::lookalike_of(config).is_some_and(|look| !look.is_none()) {
+        ui::info("This tunnel looks like other traffic, which stays on its port. Turn that off first (Change settings > Looks like).");
+        return Ok(());
+    }
     let current = super::plan::hopping_of(config);
     let port = tunnel_ports(config).first().and_then(|c| c.port).unwrap_or(0);
     let listening = listens(config);
@@ -1511,7 +1532,7 @@ pub fn show_key(config: &Value) {
         ));
         lines.push(format!(
             "transport {} → same port → paste this key.",
-            summary.transport
+            summary.shown
         ));
     }
     ui::boxed("Tunnel key", &lines);

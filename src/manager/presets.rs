@@ -94,7 +94,7 @@ impl Family {
             Transport::Parallax if scope.parallax_packet => Family::Fec,
             Transport::Parallax => Family::Parallax,
             Transport::Tun => Family::Tun,
-            Transport::Tcp | Transport::Tcp6 | Transport::Http | Transport::Https | Transport::Ws | Transport::Wss => Family::Stream,
+            Transport::Tcp | Transport::Tcp6 | Transport::Http | Transport::Https | Transport::Ws | Transport::Wss | Transport::Grpc | Transport::Http2 | Transport::Reality => Family::Stream,
         }
     }
 
@@ -398,7 +398,7 @@ mod tests {
 
     /// The foreign end, which dials (TLS carriers use the certificate from the tunnel key).
     fn valid(transport: &str) -> Value {
-        let tls = matches!(transport, "wss" | "https" | "xhttps");
+        let tls = matches!(transport, "wss" | "https" | "xhttps" | "grpc" | "http2");
         let mut path = json!({"addr": "203.0.113.10:7000", "transport": transport});
         if tls {
             path["tls_auto"] = json!(true);
@@ -414,7 +414,7 @@ mod tests {
             "listeners": [{"addr": "0.0.0.0:7000", "transport": transport,
                 "maps": [{"type": "tcp", "bind": "0.0.0.0:443", "target": "127.0.0.1:443"}]}],
         });
-        if matches!(transport, "wss" | "https" | "xhttps") {
+        if matches!(transport, "wss" | "https" | "xhttps" | "grpc" | "http2") {
             config["listeners"][0]["tls_auto"] = json!(true);
         }
         check(&config).map(|_| config).unwrap()
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn every_preset_fits_every_common_transport() {
-        for transport in ["tcp", "ws", "wss", "http", "https", "xhttp", "xhttps", "kcp", "fec-udp", "parallax"] {
+        for transport in ["tcp", "ws", "wss", "http", "https", "xhttp", "xhttps", "grpc", "http2", "kcp", "fec-udp", "parallax"] {
           for config in [valid(transport), server(transport)] {
             for preset in Preset::ALL {
                 for capacity in [SMALL, BIG] {

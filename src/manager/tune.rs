@@ -15,6 +15,8 @@ enum Item {
     XhttpMode,
     TlsFragment,
     TlsProfile,
+    Lookalike,
+    Ech,
     LocalAddress,
     ListenIp,
     PublicIp,
@@ -28,6 +30,14 @@ enum Item {
     Game,
     Group(Section),
     Done,
+}
+
+fn look_text(look: crate::udp_look::Look) -> String {
+    match look {
+        crate::udp_look::Look::None => "off".into(),
+        crate::udp_look::Look::Srtp => ui::yellow("SRTP, a call"),
+        crate::udp_look::Look::Dtls => ui::yellow("DTLS"),
+    }
 }
 
 fn value_text(current: Option<u64>, setting: &Setting) -> String {
@@ -160,6 +170,17 @@ fn ask_tls_profile(
         TlsProfile::Classic
     };
     Ok((profile != current).then_some(profile))
+}
+
+/// Asks for the site name the dialing side shows in TLS. `None`: no name is sent.
+fn ask_sni(current: Option<&str>) -> Result<Option<String>> {
+    ui::note(
+        "The site name this server shows when it opens TLS. A filter that reads the first packet\nsees it, so choose a real site that is allowed. The certificate is checked by the tunnel\nkey, so any name works. Type 'none' to send no name.",
+    );
+    let text = ui::ask("TLS name (SNI)", Some(current.unwrap_or("none")), |t: &String| {
+        if t == "none" { Ok(()) } else { super::plan::check_sni(t).map_err(|error| error.to_string()) }
+    })?;
+    Ok((text != "none").then(|| text.to_ascii_lowercase()))
 }
 
 /// Asks which of this server's own addresses the dialing side connects from. `None` means the
@@ -404,7 +425,7 @@ pub fn tune_plan(plan: &mut Plan) -> Result<()> {
         if plan.transport.uses_http() {
             add(Item::HttpPath, "HTTP path", plan.http_path.clone());
         }
-        if plan.transport.uses_tls() && plan.dials() && plan.cdn.is_none() {
+        if plan.transport.has_certificate() && plan.dials() && plan.cdn.is_none() {
             add(
                 Item::Sni,
                 "TLS name sent (SNI)",
@@ -440,6 +461,12 @@ pub fn tune_plan(plan: &mut Plan) -> Result<()> {
                     "off".into()
                 },
             );
+        }
+        if plan.dials() && plan.cdn.is_some() && plan.transport.has_certificate() && cfg!(feature = "browser-tls") {
+            add(Item::Ech, "Hide the domain in TLS (ECH)", if plan.ech { ui::yellow("on") } else { "off".into() });
+        }
+        if super::plan::uses_udp(plan.transport) {
+            add(Item::Lookalike, "Looks like (same on both servers)", look_text(plan.lookalike));
         }
         if is_xhttp(plan.transport) {
             add(
@@ -578,28 +605,7 @@ pub fn tune_plan(plan: &mut Plan) -> Result<()> {
                         }
                     })?;
                 }
-                Item::Sni => {
-                    ui::note(
-                        "The name this server sends when it opens TLS. The certificate is checked\nby the tunnel key, so any name works. Type 'none' to send no name.",
-                    );
-                    let text = ui::ask(
-                        "TLS name (SNI)",
-                        Some(plan.sni.as_deref().unwrap_or("none")),
-                        |t: &String| {
-                            if t == "none"
-                                || !t.is_empty()
-                                    && t.len() <= 253
-                                    && t.bytes()
-                                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-                            {
-                                Ok(())
-                            } else {
-                                Err("enter a domain name or 'none'".into())
-                            }
-                        },
-                    )?;
-                    plan.sni = (text != "none").then_some(text);
-                }
+                Item::Sni => plan.sni = ask_sni(plan.sni.as_deref())?,
                 Item::TlsFragment => {
                     ui::note(
                         "Splits the first TLS packet into small pieces so a filter cannot read the\nserver name (SNI) from it. Only the side that opens the connection does this;\nthe other side needs nothing. Turn it on when TLS carriers get blocked by name.\nTest it before relying on it: some filters drop split packets, and then the tunnel\nnever connects. If it does not come up, turn this off again.",
@@ -614,6 +620,16 @@ pub fn tune_plan(plan: &mut Plan) -> Result<()> {
                 Item::TlsProfile => {
                     if let Some(profile) = ask_tls_profile(plan.tls_profile)? {
                         plan.tls_profile = profile;
+                    }
+                }
+                Item::Ech => {
+                    ui::note(super::wizard::ECH_NOTE);
+                    plan.ech = ui::confirm("Hide the domain in TLS (ECH)?", plan.ech)?;
+                }
+                Item::Lookalike => {
+                    plan.lookalike = super::wizard::ask_lookalike(plan.lookalike)?;
+                    if !plan.lookalike.is_none() && plan.hopping.take().is_some() {
+                        ui::note("Port hopping is off now: it cannot be used with a lookalike.");
                     }
                 }
                 Item::LocalAddress => {
@@ -1045,6 +1061,10 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
             let value = if scope.parallax_packet { ui::yellow("packet") } else { "stream".to_string() };
             row(&mut labels, "Parallax mode (same on both servers)", value)
         });
+        let site_row = (transport == Transport::Reality).then(|| {
+            let value = edited[entry_key][0]["reality"]["site"].as_str().unwrap_or("?").to_string();
+            row(&mut labels, "Website it stands in for (same on both servers)", value)
+        });
         let single = is_raw(transport) || edited["tun"].is_object();
         let pool_row = (dials && !single).then(|| {
             let pool = super::plan::pool_now(&edited[entry_key][0], transport);
@@ -1067,6 +1087,15 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
             };
             row(&mut labels, "TLS look (dialing side)", value)
         });
+        let sni_row = (dials && super::plan::sni_is_free(&edited[entry_key][0], transport)).then(|| {
+            let value = edited[entry_key][0]["server_name"].as_str().map_or("none".to_string(), |name| ui::yellow(name).to_string());
+            row(&mut labels, "TLS name sent (SNI, dialing side)", value)
+        });
+        let ech_row = super::plan::ech_of(&edited[entry_key][0], transport).filter(|_| dials).map(|on| {
+            row(&mut labels, "Hide the site name in TLS (ECH)", if on { ui::yellow("on") } else { "off".into() })
+        });
+        let look_row = super::plan::lookalike_of(&edited)
+            .map(|look| row(&mut labels, "Looks like (same on both servers)", look_text(look)));
         let local_row = can_choose_local_address(dials, transport).then(|| {
             let value = edited[entry_key][0]["local_address"]
                 .as_str()
@@ -1207,6 +1236,22 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
                 super::plan::set_pool(&mut edited[entry_key][0], transport, pool);
                 return Ok(());
             }
+            if Some(choice) == ech_row {
+                ui::note(super::wizard::ECH_NOTE);
+                let on = ui::confirm("Hide the site name in TLS (ECH)?", edited[entry_key][0]["ech"].is_string())?;
+                super::plan::set_ech(&mut edited[entry_key][0], on);
+                return Ok(());
+            }
+            if Some(choice) == look_row {
+                let look = super::wizard::ask_lookalike(super::plan::lookalike_of(&edited).unwrap_or_default())?;
+                let hopped = super::plan::hopping_of(&edited).is_some();
+                super::plan::set_lookalike(&mut edited, look)?;
+                if hopped && !look.is_none() {
+                    ui::note("Port hopping is off now: it cannot be used with a lookalike.");
+                }
+                ui::note("Set the same on the other server; the tunnel is down until both match.");
+                return Ok(());
+            }
             if Some(choice) == local_row {
                 let current = edited[entry_key][0]["local_address"]
                     .as_str()
@@ -1253,6 +1298,21 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
                     {
                         object.remove("parallax");
                     }
+                }
+                return Ok(());
+            }
+            if Some(choice) == site_row {
+                let (site, address) = super::wizard::ask_reality_site(edited[entry_key][0]["reality"]["site"].as_str(), !dials)?;
+                edited[entry_key][0]["reality"] = serde_json::to_value(crate::reality_carrier::Options { site, address })?;
+                return Ok(());
+            }
+            if Some(choice) == sni_row {
+                let name = ask_sni(edited[entry_key][0]["server_name"].as_str())?;
+                if let Some(entry) = edited[entry_key][0].as_object_mut() {
+                    match name {
+                        Some(name) => entry.insert("server_name".into(), serde_json::json!(name)),
+                        None => entry.remove("server_name"),
+                    };
                 }
                 return Ok(());
             }

@@ -7,19 +7,21 @@
   import NewTunnelPanel from "../lib/NewTunnelPanel.svelte";
   import MirageTest from "../lib/MirageTest.svelte";
   import PathFinder from "../lib/PathFinder.svelte";
-  import CheckCustom, { presetOptions, transportsFor, tuneVariants, tuneCount } from "../lib/CheckCustom.svelte";
+  import CheckCustom, { presetOptions, transportsFor, tuneVariants, tuneCount, findCount, checkSeconds } from "../lib/CheckCustom.svelte";
   import { startCheck, getCheck, stopCheck, getNewTunnel } from "../lib/api.js";
   import { say } from "../lib/actions.svelte.js";
   import { live } from "../lib/live.svelte.js";
-  import { fleet, LOCAL, localName } from "../lib/servers.svelte.js";
+  import { fleet, LOCAL, serverName } from "../lib/servers.svelte.js";
   import { t, num, duration, list } from "../lib/i18n.svelte.js";
-  import { transportLabel } from "../lib/view.js";
+  import { transportLabel, isSite, isIpText } from "../lib/view.js";
 
   const places = $derived([
-    { id: LOCAL, name: t("thisServerIs", localName(live.snapshot?.host?.hostname)), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
+    { id: LOCAL, name: serverName(), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
     ...fleet.list.map((s) => ({ id: s.id, name: s.name, address: s.snapshot?.host?.address ?? "", address6: s.snapshot?.host?.address6 ?? "", online: s.online })),
   ]);
   const placeOf = (id) => places.find((p) => p.id === id);
+  /** Which of the three tests is in front. */
+  let part = $state("check");
 
   let f = $state({ iran: LOCAL, foreign: "", iranIp: "", foreignIp: "", iranIpTouched: false, foreignIpTouched: false, preset: "quick", directions: "both", priority: "stability", mode: "find", tune: [], family: null });
   // Both servers' IPv6 addresses, when both have one.
@@ -58,7 +60,25 @@
   }
   // The transports the check would run: Find takes them from the custom panel, Tune from the page.
   const activeTransports = $derived(f.mode === "tune" ? tuneTransports : custom.transports.filter((x) => eligible.some(([n]) => n === x)));
+  // REALITY stands in for a website, which has to be named.
+  let realitySite = $state(""), realityIp = $state("");
+  const usesReality = $derived(f.mode === "tune" ? tuneTransports.includes("reality") : f.preset === "custom" ? activeTransports.includes("reality") : findIpv6Picker && findIpv6.includes("reality"));
+  const realityNameBad = $derived(!isSite(realitySite.trim().replace(/:\d{1,5}$/, "")));
+  const realityIpBad = $derived(realityIp.trim() !== "" && !isIpText(realityIp.trim()));
+  const realityBad = $derived(usesReality && (realityNameBad || realityIpBad));
   const customBad = $derived(f.preset === "custom" && (!activeTransports.length || (activeTransports.includes("tun") && !custom.tun_profiles.length) || (custom.pings === 0 && !custom.download && !custom.upload && !custom.parallel && custom.hold_sec === 0 && !custom.udp)));
+  // Ranking by speed needs a speed: the server adds both transfers when the choice has none.
+  const measured = (v) => (f.priority === "speed" && !v.download && !v.upload && !v.parallel ? { ...v, download: true, upload: true } : v);
+  const optionsOf = (preset) => measured(preset === "custom" ? custom : { ...presetOptions(preset), rounds: 2 });
+  const speedAdded = $derived(f.priority === "speed" && (f.preset === "custom" ? !custom.download && !custom.upload && !custom.parallel : f.preset === "quick"));
+  /** How many tests a depth runs and about how long they take. */
+  function size(preset) {
+    const v = optionsOf(preset), dirs = f.directions === "both" ? 2 : 1;
+    const tests = f.mode === "tune" ? tuneCount(tuneTransports, v, dirs, family) : findCount(preset === "custom" ? activeTransports : family === "ipv6" ? findIpv6 : v.transports, v, dirs, family);
+    return { tests, seconds: checkSeconds(v, tests) };
+  }
+  const about = (s) => (s < 90 ? t("aboutSec", num(Math.max(10, Math.round(s / 10) * 10))) : t("aboutMin", num(Math.round(s / 60))));
+  const planned = $derived(size(f.preset));
   const routeBad = $derived(!f.foreign || f.iran === f.foreign
     || (family !== "ipv6" && (!f.iranIp.trim() || !f.foreignIp.trim()))
     || (family !== "ipv4" && !ipv6Pair));
@@ -116,6 +136,7 @@
   const caseOf = (id) => rows.find((r) => r.spec.id === id);
 
   async function start(addresses = null) {
+    if (addresses) f.preset = f.preset === "custom" ? base : f.preset;
     const checkFamily = addresses?.family ?? family;
     const pair6 = addresses?.ipv6Pair ?? ipv6Pair;
     if (checkFamily !== "ipv4" && !pair6) {
@@ -124,18 +145,22 @@
     }
     starting = true;
     problem = "";
+    tunePick = null;
     const iranIp = (addresses?.iran ?? f.iranIp).trim();
     const foreignIp = (addresses?.foreign ?? f.foreignIp).trim();
     try {
       // A tune check takes its transports from the page; the custom panel adds measurements and rounds.
-      let extra = null;
-      if (f.preset === "custom") {
+      let extra = addresses?.measure ?? null;
+      if (extra) {
+        // The same measurements as the check it follows.
+      } else if (f.preset === "custom") {
         extra = { ...custom };
         if (f.mode === "tune") delete extra.transports;
         else extra.transports = activeTransports;
       } else if (f.mode === "find" && checkFamily === "ipv6") {
         extra = { transports: findIpv6 };
       }
+      if (usesReality && !extra?.reality_site) extra = { ...(extra ?? {}), reality_site: realitySite.trim().toLowerCase(), ...(realityIp.trim() ? { reality_address: realityIp.trim() } : {}) };
       const { status, data } = await startCheck({
         iran: f.iran, foreign: f.foreign,
         iran_ip: checkFamily === "ipv6" ? undefined : iranIp,
@@ -155,7 +180,20 @@
     }
   }
 
-  /** "Tune the best": the same two servers, the transports a find check ranked best, every option. */
+  // Step 2 from the results: the transports that worked, the best ones ticked until the user chooses.
+  let tunePick = $state(null);
+  const tunable = $derived([...new Set([...(state?.tune_best ?? []), ...rows.filter((r) => r.verdict && level(r.verdict) !== "bad" && level(r.verdict) !== "off").map((r) => r.spec.transport)])]);
+  const picked = $derived((tunePick ?? state?.tune_best ?? []).filter((x) => tunable.includes(x)));
+  const MEASURES = ["tun_profiles", "pings", "download", "upload", "parallel", "speed_sec", "hold_sec", "udp", "mtu", "tls_port", "port", "slow_mbps", "reality_site", "reality_address"];
+  const nextSize = $derived.by(() => {
+    const o = state?.report?.options;
+    if (!o || !picked.length) return null;
+    const tests = tuneCount(picked, { ...o, rounds: 2 }, o.dialers.length, o.ipv6_only ? "ipv6" : o.ipv6 ? "both" : "ipv4");
+    return { tests, seconds: checkSeconds(o, tests) };
+  });
+  const pickTune = (x) => (tunePick = picked.includes(x) ? picked.filter((y) => y !== x) : [...picked, x]);
+
+  /** The same two servers and measurements, the ticked transports, every option. */
   function tuneBest() {
     // The same pair and the same addresses the finished check used, whatever the form shows now.
     const iranIp = state?.report?.iran_ip ?? state?.view?.iran_ip ?? null;
@@ -175,9 +213,15 @@
     }
     f.family = checkFamily;
     f.mode = "tune";
-    f.tune = [...(state?.tune_best ?? [])];
-    if (f.preset === "custom") custom.rounds = 2;
-    start({ iran: iranIp ?? f.iranIp, foreign: foreignIp ?? f.foreignIp, family: checkFamily, ipv6Pair: pair6 });
+    f.tune = [...picked];
+    const o = state?.report?.options;
+    if (o) {
+      f.directions = o.dialers.length > 1 ? "both" : o.dialers[0];
+      f.priority = o.priority;
+      if (o.reality_site) [realitySite, realityIp] = [o.reality_site, o.reality_address ?? ""];
+    }
+    const measure = o ? Object.fromEntries(MEASURES.map((k) => [k, o[k]])) : undefined;
+    start({ measure, iran: iranIp ?? f.iranIp, foreign: foreignIp ?? f.foreignIp, family: checkFamily, ipv6Pair: pair6 });
   }
 
   async function stop() {
@@ -280,6 +324,8 @@
       address: r.spec.ipv6
         ? (direction === "reverse" ? state?.report?.iran_ip6 ?? state?.view?.iran_ip6 : state?.report?.foreign_ip6 ?? state?.view?.foreign_ip6)
         : (direction === "reverse" ? state?.report?.iran_ip ?? state?.view?.iran_ip : state?.report?.foreign_ip ?? state?.view?.foreign_ip),
+      site: r.spec.transport === "reality" ? state?.report?.options?.reality_site || realitySite.trim() || undefined : undefined,
+      site_address: r.spec.transport === "reality" ? state?.report?.options?.reality_address || realityIp.trim() || undefined : undefined,
       tls_profile: variant === "browser-tls" ? "chrome" : undefined,
       tls_fragment: variant === "tls-fragment" ? true : undefined,
       tcp_congestion: variant === "congestion" ? "cubic" : undefined,
@@ -287,6 +333,7 @@
       parallax_mode: variant === "packet" ? "packet" : undefined,
       fromCheck: variant !== "plain" ? true : undefined,
     };
+    if (["srtp", "dtls"].includes(variant)) prefill.transport = variant;
     if (variant === "game") {
       // FEC-UDP with Game mode is the GAME entry; other carriers get Game mode switched on. Game
       // UDP must reach the tunnel, and a direct tunnel needs the Iran address it was tested with.
@@ -303,12 +350,12 @@
   // each once and on the port it was tested with, best first (2 to 3 of them).
   const failoverPick = $derived.by(() => {
     const first = best[0];
-    if (!first || first.spec.ipv6 || running) return [];
+    if (!first || first.spec.ipv6 || first.spec.transport === "reality" || running) return [];
     const candidates = [...best, ...rows.filter(usable).sort((a, b) => (speedOf(b.download) ?? 0) - (speedOf(a.download) ?? 0))];
     const picked = [];
     for (const r of candidates) {
       if (picked.length === 3) break;
-      if (!canCreate(r) || r.spec.ipv6 || r.spec.dialer !== first.spec.dialer || (r.spec.variant ?? "plain") === "game") continue;
+      if (!canCreate(r) || r.spec.transport === "reality" || r.spec.ipv6 || r.spec.dialer !== first.spec.dialer || ["game", "srtp", "dtls"].includes(r.spec.variant ?? "plain")) continue;
       if (picked.some((p) => p.spec.transport === r.spec.transport || (r.port && p.port === r.port))) continue;
       picked.push(r);
     }
@@ -330,12 +377,17 @@
   const terminalOnly = (r) => usable(r) && !canCreate(r);
 </script>
 
-<PathFinder />
+<div class="tabs mb16 src-tabs" role="group" aria-label={t("conntest")}>
+  {#each [["check", "ctTabCheck"], ["path", "pfH"], ["mirage", "mgH"]] as [id, word]}<button type="button" aria-pressed={part === id} onclick={() => (part = id)}>{t(word)}</button>{/each}
+</div>
+<div hidden={part !== "path"}><PathFinder /></div>
+<div hidden={part !== "check"}>
 
 {#if !running}
   <section class="panel mb16 ct-sec" aria-labelledby="ct-form">
-    <div class="sec-row"><span class="ct-ico"><Icon name="conntest" /></span><h3 id="ct-form" class="sec-h grow m0">{t("ctNew")}</h3></div>
-    <p class="muted small">{t("ctAbout")}</p>
+    <div class="sec-row"><span class="ct-ico"><Icon name="conntest" /></span><h2 id="ct-form" class="sec-h grow m0">{t(f.mode === "tune" ? "ctStep2T" : "ctStep1T")}</h2>
+      {#if f.mode === "tune"}<button type="button" class="btn ghost" onclick={() => pickMode("find")}>{t("ctToFind")}</button>{/if}</div>
+    <p class="muted small">{t(f.mode === "tune" ? "ctStep2P" : "ctStep1P")}</p>
     <div class="ct-route">
       <div class="ct-end">
         <span class="eyebrow"><span class="mark ok"></span>{t("iranEnd")}</span>
@@ -360,13 +412,6 @@
       </div>
     </div>
     <div class="ct-form-group">
-      <span class="ct-form-label" id="ct-mode-l">{t("ctMode")}</span>
-      <div class="ct-list" role="group" aria-labelledby="ct-mode-l">
-        {#each [["find", "ctFind"], ["tune", "ctTune"]] as [v, k]}<button type="button" aria-pressed={f.mode === v} onclick={() => pickMode(v)}>{t(k)}</button>{/each}
-      </div>
-      <p class="ct-mode-help muted m0 mt8">{t(f.mode === "tune" ? "ctTuneHelp" : "ctFindHelp")}</p>
-    </div>
-    <div class="ct-form-group">
       <label class="ct-form-label" for="ct-family">{t("ctFamily")}</label>
       <select id="ct-family" class="input ct-family" value={family} onchange={(e) => (f.family = e.currentTarget.value)}>
         <option value="ipv4">IPv4</option>
@@ -384,14 +429,13 @@
             <label class="chk cc-chk" class:on={selected.includes(x)} title={note ? t(note) : ""}>
               <input type="checkbox" checked={selected.includes(x)} onchange={() => toggleTransport(x)} />
               <span class="ltr">{transportLabel(x)}</span>
-              {#if f.mode === "tune"}<span class="muted small ct-tune-v">{tuneVariants(x).length ? `+${tuneVariants(x).length}` : ""}</span>{/if}
+              {#if f.mode === "tune"}<span class="muted small ct-tune-v">{t("ctSettings", num(tuneVariants(x).length + 1))}</span>{/if}
             </label>
           {/each}
         </div>
         {#if f.mode === "tune" && tuneTransports.length}
           <p class="muted small m0 mt8 ltr edesc">{tuneTransports.map((x) => `${transportLabel(x)}: ${[t("ctDefaultOpt"), ...tuneVariants(x).map((v) => t("variant")[v] ?? v)].join(", ")}`).join(" · ")}</p>
-          <p class="muted small m0">{t("ccCases", num(tuneCount(tuneTransports, f.preset === "custom" ? custom : { tun_profiles: custom.tun_profiles, rounds: 2 }, f.directions === "both" ? 2 : 1, family)))}</p>
-        {:else if !selected.length}<p class="small bad-t m0 mt8">{t(f.mode === "tune" ? "ctTuneNone" : "ccNoTransport")}</p>{/if}
+        {:else if !selected.length}<p class="small m0 mt8 {f.mode === 'tune' ? 'muted' : 'bad-t'}">{t(f.mode === "tune" ? "ctTuneNone" : "ccNoTransport")}</p>{/if}
       </div>
     {/if}
     <div class="ct-form-group ct-opts">
@@ -399,31 +443,44 @@
         <div>
           <span class="ct-form-label" id="{id}-l">{t(label)}</span>
           <div class="ct-list" role="group" aria-labelledby="{id}-l">
-            {#each opts as [v, k]}<button type="button" aria-pressed={f[field] === v} onclick={() => (field === "preset" ? pickPreset(v) : (f[field] = v))}>{t(k)}</button>{/each}
+            {#each opts as [v, k]}<button type="button" aria-pressed={f[field] === v} onclick={() => (field === "preset" ? pickPreset(v) : (f[field] = v))}><span class="grow">{t(k)}</span>{#if field === "preset" && v !== "custom" && size(v).tests}<small class="muted">{about(size(v).seconds)}</small>{/if}</button>{/each}
           </div>
         </div>
       {/each}
     </div>
     {#if f.preset === "custom"}
       <div class="ct-custom mt16">
-        <CheckCustom bind:value={custom} dirs={f.directions === "both" ? 2 : 1} tune={f.mode === "tune"} tuned={tuneTransports} {family} />
+        <CheckCustom bind:value={custom} tune={f.mode === "tune"} tuned={tuneTransports} {family} />
       </div>
     {/if}
+    {#if usesReality}
+      <div class="ct-form-group mt16">
+        <label class="ct-form-label" for="ct-site">{t("realitySite")}</label>
+        <input id="ct-site" class="input ltr" bind:value={realitySite} placeholder="www.example.com" autocomplete="off" spellcheck="false" aria-invalid={realityNameBad && realitySite !== ""} aria-describedby="ct-site-h" />
+        <p id="ct-site-h" class="small m0 mt8 {realityNameBad && realitySite !== '' ? 'bad-t' : 'muted'}">{t(realityNameBad && realitySite !== "" ? "realitySiteErr" : "ctRealityHelp")}</p>
+        <label class="ct-form-label mt12" for="ct-site-ip">{t("realityAddress")}</label>
+        <input id="ct-site-ip" class="input ltr" bind:value={realityIp} autocomplete="off" spellcheck="false" aria-invalid={realityIpBad} aria-describedby="ct-site-ip-h" />
+        <p id="ct-site-ip-h" class="small m0 mt8 {realityIpBad ? 'bad-t' : 'muted'}">{t(realityIpBad ? "realityAddressErr" : "realityAddressHelp")}</p>
+      </div>
+    {/if}
+    {#if speedAdded}<p class="small mt12 m0">{t("ctSpeedAdded")}</p>{/if}
     <p class="muted small mt12 m0">{t("ctPortsNote")}</p>
     {#if places.length < 2}<div class="note warn mt12" role="note"><Icon name="warn" /><span>{t("needAgent")}</span></div>{/if}
     {#if problem}<div class="note bad mt12" role="alert"><Icon name="warn" /><span>{t("ctFailed")} <span class="ltr">{problem}</span></span></div>{/if}
     <div class="row-flex mt16">
-      <button class="btn primary ct-go" onclick={() => start()} disabled={starting || routeBad || customBad || tuneBad || (findIpv6Picker && !findIpv6.length)} aria-busy={starting}>
-        <Icon name="conntest" />{starting ? t("ctStarting") : t("ctStart")}
+      <button class="btn primary ct-go" onclick={() => start()} disabled={starting || routeBad || customBad || tuneBad || realityBad || (findIpv6Picker && !findIpv6.length)} aria-busy={starting}>
+        <Icon name="conntest" />{starting ? t("ctStarting") : t(f.mode === "tune" ? "ctStartTune" : "ctStart")}
       </button>
+      {#if planned.tests}<span class="muted" role="status">{t("ctPlan", num(planned.tests), about(planned.seconds))}</span>{/if}
     </div>
+    {#if f.mode === "find"}<p class="ct-skip"><span class="muted">{t("ctKnow")}</span> <button type="button" class="linkish" onclick={() => pickMode("tune")}>{t("ctTuneOwn")}</button></p>{/if}
   </section>
 {/if}
 
 {#if state && state.state !== "idle"}
   <section class="panel" aria-labelledby="ct-res">
     <div class="row-flex mb16">
-      <h3 id="ct-res" class="sec-h grow m0">{running ? t("ctRunning") : state.state === "failed" ? t("ctEndedBad") : t("ctResults")}</h3>
+      <h2 id="ct-res" class="sec-h grow m0">{running ? t("ctRunning") : state.state === "failed" ? t("ctEndedBad") : t("ctResults")}</h2>
       {#if running}<button class="btn danger" onclick={stop} disabled={stopping} aria-busy={stopping}><Icon name="stop" />{t("stop")}</button>{/if}
     </div>
     {#if running}
@@ -443,7 +500,7 @@
 
     {#if !running && isTune && tuneGroups.length}
       <div class="ct-tune-res mb16">
-        <div class="row-flex"><h4 class="m0 grow">{t("ctTuneRes")}</h4><span class="muted small">{t("ctTuneSub", num(state?.report?.options?.rounds ?? 2))}</span></div>
+        <div class="row-flex"><h3 class="m0 grow">{t("ctTuneRes")}</h3><span class="muted small">{t("ctTuneSub", num(state?.report?.options?.rounds ?? 2))}</span></div>
         {#if tuneGroups.every((g) => !g.rows[0].usable)}<div class="note warn mt8" role="note"><Icon name="warn" /><span>{t("ctNoTune")}</span></div>{/if}
         <div class="table-wrap mt8">
           <table class="speed ct-table">
@@ -485,11 +542,17 @@
         </div>
       {/if}
       {#if terminalOnly(best[0])}<p class="muted small mt-n8 mb16">{t("ctTerminalOnly", name(best[0]))}</p>{/if}
-      {#if state?.mode !== "tune" && state?.tune_best?.length}
-        <div class="row-flex mb16 ct-tunebest">
-          <button class="btn" onclick={tuneBest} disabled={starting || !state.iran && !f.foreign} aria-busy={starting}><Icon name="conntest" />{t("ctTuneBest", list(state.tune_best.map((x) => transportLabel(x))))}</button>
-          <span class="muted small">{t("ctTuneBestHelp")}</span>
-        </div>
+      {#if !isTune && tunable.length}
+        <section class="ct-next mb16" aria-labelledby="ct-next-h">
+          <div><h3 id="ct-next-h">{t("ctNextT")}</h3><p class="muted m0">{t("ctNextP")}</p></div>
+          <div class="ct-next-l" role="group" aria-labelledby="ct-next-h">
+            {#each tunable as x (x)}<label class="chk" class:on={picked.includes(x)}><input type="checkbox" checked={picked.includes(x)} onchange={() => pickTune(x)} /><span class="ltr">{transportLabel(x)}</span></label>{/each}
+          </div>
+          <div class="row-flex">
+            <button class="btn" onclick={tuneBest} disabled={starting || !picked.length || (!state.iran && !f.foreign)} aria-busy={starting}><Icon name="conntest" />{t("ctStartTune")}</button>
+            <span class="muted">{nextSize ? t("ctPlan", num(nextSize.tests), about(nextSize.seconds)) : t("ctTuneNone")}</span>
+          </div>
+        </section>
       {/if}
     {:else if !running && state.state === "finished"}
       <div class="note warn mb16" role="note"><Icon name="warn" /><span>{t("ctNone")}</span></div>
@@ -545,7 +608,7 @@
                   <span class="pill {running && state.view?.current === r.spec.id && !r.verdict ? 'live' : level(r.verdict)}">{r.verdict ? t("verdicts")[r.verdict] ?? r.verdict : running && state.view?.current === r.spec.id ? t("testing") : t("ctWaiting")}</span>
                   {#if r.note}<div class="muted small ltr edesc">{r.note}</div>{/if}
                 </td>
-                <td>{r.rtt_ms != null ? `${num(r.rtt_ms)} ms` : r.ping?.median_ms != null ? `${num(r.ping.median_ms)} ms` : r.handshake_ms != null ? `${num(r.handshake_ms)} ms*` : "-"}</td>
+                <td class="ct-ping">{r.rtt_ms != null ? `${num(r.rtt_ms)} ms` : r.ping?.median_ms != null ? `${num(r.ping.median_ms)} ms` : r.handshake_ms != null ? `${num(r.handshake_ms)} ms*` : "-"}</td>
                 <td>{@render speed(r.download)}</td>
                 <td>{@render speed(r.upload)}</td>
                 <td>{#if !running && canCreate(r)}<button class="btn ghost" onclick={() => createFrom(r)}>{t("ctCreateShort")}</button>{:else if !running && terminalOnly(r)}<span class="muted small ct-term" title={t("ctTerminalOnly", name(r))}>{t("ctTerminalShort")}</span>{/if}</td>
@@ -565,6 +628,7 @@
   </section>
 {/if}
 
-<MirageTest />
+</div>
+<div hidden={part !== "mirage"}><MirageTest /></div>
 
 <NewTunnelPanel open={creating} {prefill} onclose={() => (creating = false)} />

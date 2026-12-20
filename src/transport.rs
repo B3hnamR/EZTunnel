@@ -471,7 +471,7 @@ pub async fn accept_listener(
             crate::kcp_carrier::Incoming::Kcp(stream, _) => Box::new(stream),
             crate::kcp_carrier::Incoming::Xhttp(stream) => stream,
             crate::kcp_carrier::Incoming::Fec(stream) => stream,
-            crate::kcp_carrier::Incoming::Parallax(stream, _) => stream,
+            crate::kcp_carrier::Incoming::Parallax(stream, _) | crate::kcp_carrier::Incoming::Http2(stream, _) | crate::kcp_carrier::Incoming::Reality(stream, _) => stream,
         };
         Ok::<_, anyhow::Error>(masked(stream, listener.transport, &listener.wire))
     })
@@ -527,7 +527,7 @@ pub async fn accept_initiator(
             crate::kcp_carrier::Incoming::Kcp(stream, _) => wake(Box::new(stream)).await?,
             crate::kcp_carrier::Incoming::Xhttp(stream) => stream,
             crate::kcp_carrier::Incoming::Fec(stream) => wake(stream).await?,
-            crate::kcp_carrier::Incoming::Parallax(stream, _) => stream,
+            crate::kcp_carrier::Incoming::Parallax(stream, _) | crate::kcp_carrier::Incoming::Http2(stream, _) | crate::kcp_carrier::Incoming::Reality(stream, _) => stream,
         };
         let stream = masked(stream, path.transport, &path.wire);
         Ok(initiate(stream, private, &server_key, path.wire.version)

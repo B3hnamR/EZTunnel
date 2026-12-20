@@ -5,11 +5,11 @@
   import Icon from "./Icon.svelte";
   import { findPath, cancelPath } from "./api.js";
   import { live } from "./live.svelte.js";
-  import { fleet, LOCAL, localName } from "./servers.svelte.js";
+  import { fleet, LOCAL, serverName } from "./servers.svelte.js";
   import { t, num, list } from "./i18n.svelte.js";
 
   const places = $derived([
-    { id: LOCAL, name: t("thisServerIs", localName(live.snapshot?.host?.hostname)), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
+    { id: LOCAL, name: serverName(), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
     ...fleet.list.map((s) => ({ id: s.id, name: s.name, address: s.snapshot?.host?.address ?? "", address6: s.snapshot?.host?.address6 ?? "", online: s.online })),
   ]);
   const placeOf = (id) => places.find((p) => p.id === id);
@@ -86,7 +86,7 @@
 </script>
 
 <section class="panel mb16 ct-sec" aria-labelledby="pf-h">
-  <div class="sec-row"><span class="ct-ico"><Icon name="route" /></span><h3 id="pf-h" class="sec-h grow m0">{t("pfH")}</h3></div>
+  <div class="sec-row"><span class="ct-ico"><Icon name="route" /></span><h2 id="pf-h" class="sec-h grow m0">{t("pfH")}</h2></div>
   <p class="muted small">{t("pfAbout")}</p>
   <div class="ct-route">
     <div class="ct-end">
@@ -118,15 +118,15 @@
     <div class="note {verdict[0] === 'ok' ? 'info' : verdict[0]} mt16" role="status"><Icon name={verdict[0] === "ok" ? "check" : "warn"} /><span>{verdict[1]}</span></div>
     <div class="pf-grid">
       <div class="pf-box">
-        <h4 class="mt-sub m0">{t("pfIranToForeign")}</h4>
+        <h3 class="mt-sub m0">{t("pfIranToForeign")}</h3>
         <span class="pill {works(result.iran_to_foreign) ? 'ok' : 'bad'}">{works(result.iran_to_foreign) ? t("pfWorks", num(result.iran_to_foreign.ms ?? 0)) : t("pfBlocked")}</span>
         {#if result.foreign_asked}
-          <h4 class="mt-sub">{t("pfForeignToIran")}</h4>
+          <h3 class="mt-sub">{t("pfForeignToIran")}</h3>
           <span class="pill {works(result.foreign_to_iran) ? 'ok' : 'bad'}">{works(result.foreign_to_iran) ? t("pfWorks", num(result.foreign_to_iran.ms ?? 0)) : t("pfBlocked")}</span>
         {/if}
         {#each [["pfIranToForeign6", result.iran_to_foreign_v6], ["pfForeignToIran6", result.foreign_to_iran_v6]] as [label, way] (label)}
           {#if way}
-            <h4 class="mt-sub">{t(label)}</h4>
+            <h3 class="mt-sub">{t(label)}</h3>
             <span class="pill {works(way) ? 'ok' : 'bad'}">{works(way) ? t("pfWorks", num(way.ms ?? 0)) : t("pfBlocked")}</span>
           {/if}
         {/each}
@@ -134,7 +134,7 @@
       {#each [["pfFromIran", result.from_iran], ["pfFromForeign", result.from_foreign]] as [label, side] (label)}
         {#if side}
           <div class="pf-box">
-            <h4 class="mt-sub m0">{t(label)}</h4>
+            <h3 class="mt-sub m0">{t(label)}</h3>
             <div class="pf-ports">
               <span class="pill {side.ping === true ? 'ok' : side.ping === false ? 'bad' : 'off'}">{t("ping")} {side.ping === true ? t("pfAnswers") : side.ping === false ? t("pfSilent") : "-"}</span>
               {#each side.tcp ?? [] as [port, r]}<span class="pill {r === 'open' || r === 'refused' ? 'ok' : 'bad'} ltr">{port} {tcpWord(r)}</span>{/each}
@@ -144,7 +144,7 @@
       {/each}
     </div>
 
-    <h4 class="mt-sub">{t("pfRelays")}</h4>
+    <h3 class="mt-sub">{t("pfRelays")}</h3>
     {#if result.relays?.length}
       <ul class="row-list">
         {#each result.relays as r (r.server)}
@@ -159,7 +159,7 @@
       <p class="muted small m0">{t("pfNoRelays")}</p>
     {/if}
 
-    <h4 class="mt-sub">{t("pfKnown")}</h4>
+    <h3 class="mt-sub">{t("pfKnown")}</h3>
     <p class="muted small m0">{knownOpen.length === (result.known ?? []).length ? t("pfKnownAll") : knownOpen.length ? t("pfKnownSome", num(knownOpen.length), num(result.known.length)) : t("pfKnownNone")}</p>
     <div class="pf-known mt12">
       {#each result.known ?? [] as k (k.ip)}

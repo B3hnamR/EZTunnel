@@ -3,12 +3,12 @@
 import { act, restartAll } from "./api.js";
 import { t } from "./i18n.svelte.js";
 import { live } from "./live.svelte.js";
-import { fleet } from "./servers.svelte.js";
+import { fleet, serverName } from "./servers.svelte.js";
 
 /** The other ends of a tunnel: the same pair fingerprint, on this server or a joined one. */
 export function otherEnds(name, server, pair) {
   if (!pair) return [];
-  const places = [{ id: "local", name: t("thisServer"), online: true, tunnels: live.snapshot?.tunnels ?? [] }];
+  const places = [{ id: "local", name: serverName(), online: true, tunnels: live.snapshot?.tunnels ?? [] }];
   for (const s of fleet.list) places.push({ id: s.id, name: s.name, online: s.online, tunnels: s.snapshot?.tunnels ?? [] });
   const found = [];
   for (const place of places) {

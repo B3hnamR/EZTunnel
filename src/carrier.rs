@@ -155,9 +155,28 @@ fn client_tls(path: &ClientPath) -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+/// The protocols offered in the TLS handshake of an HTTP/2 carrier, as browsers offer them.
+pub(crate) const ALPN_HTTP2: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// What a REALITY path needs to dial; its listening side has no TLS of its own.
+fn reality_tls(path: &ClientPath, dials: bool) -> Result<()> {
+    if dials {
+        client_tls(path)?;
+        #[cfg(feature = "browser-tls")]
+        if path.tls_profile == crate::config::TlsProfile::Chrome {
+            let mut path = path.clone();
+            path.server_name = Some(path.reality.as_ref().context("reality.site is missing")?.site()?.0);
+            crate::tls_boring::validate(&path)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_tls_config(config: &Config) -> Result<()> {
     for listener in &config.listeners {
-        if listener.transport.uses_tls() {
+        if listener.transport == Transport::Reality {
+            reality_tls(&listener.dial_path(config.timeouts.server_dial_sec), config.server_dials)?;
+        } else if listener.transport.uses_tls() {
             if config.server_dials {
                 let path = listener.dial_path(config.timeouts.server_dial_sec);
                 client_tls(&path)?;
@@ -172,7 +191,9 @@ pub fn validate_tls_config(config: &Config) -> Result<()> {
         }
     }
     for path in &config.paths {
-        if path.transport.uses_tls() {
+        if path.transport == Transport::Reality {
+            reality_tls(path, !config.server_dials)?;
+        } else if path.transport.uses_tls() {
             if config.server_dials {
                 server_tls(&path.listen_config())?;
             } else {
@@ -445,37 +466,92 @@ pub(crate) async fn udp_for_peer(
         .with_context(|| format!("bind the UDP socket {bind}"))
 }
 
+pub(crate) const NO_HTTP2: &str = "the other end of the TLS connection does not speak HTTP/2";
+
 async fn connect_to(address: &str, path: &ClientPath) -> Result<BoxIo> {
-    let tcp = dial_tcp(address, path.local_address.as_deref()).await?;
+    let stream = dial_for_tls(address, path).await?;
+    if path.transport.uses_tls() {
+        return tls_handshake(path, stream).await;
+    }
+    Ok(stream)
+}
+
+/// The TCP connection under a carrier; the first TLS packet is split when the path asks for it.
+pub(crate) async fn dial_for_tls(address: &str, path: &ClientPath) -> Result<BoxIo> {
+    let local = path.local_address.as_deref();
+    let tcp = if path.ech.is_some() {
+        // The name is hidden in the handshake, so it is not asked for in the open either.
+        let mut last = None;
+        let mut connected = None;
+        for address in crate::ech::addresses(address, local).await? {
+            match dial_tcp(&address, local).await {
+                Ok(tcp) => {
+                    connected = Some(tcp);
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        match connected {
+            Some(tcp) => tcp,
+            None => return Err(last.context("no address to connect to")?),
+        }
+    } else {
+        dial_tcp(address, local).await?
+    };
     tcp.set_nodelay(true)?;
     tune_tcp(&tcp, path.tcp_congestion.as_deref());
     if matches!(path.transport, Transport::Xhttp | Transport::Xhttps) {
         set_http_socket_buffers(&tcp, path.xhttp.socket_buf_bytes)?;
     }
-    let mut stream: BoxIo = if path.transport.uses_tls() && path.tls_fragment.enabled {
+    Ok(if path.transport.uses_tls() && path.tls_fragment.enabled {
         Box::new(crate::fragment::FragmentWriter::new(tcp, path.tls_fragment))
     } else {
         Box::new(tcp)
-    };
-    if path.transport.uses_tls() {
-        if path.tls_profile == crate::config::TlsProfile::Chrome {
-            #[cfg(feature = "browser-tls")]
-            {
-                stream = crate::tls_boring::connect(path, &tls_host(path)?, stream).await?;
-            }
-            #[cfg(not(feature = "browser-tls"))]
-            bail!("tls_profile \"chrome\" needs a build with the browser-tls feature");
-        } else {
-            let name = tls_server_name(path)?;
-            stream = Box::new(
-                TlsConnector::from(client_tls(path)?)
-                    .connect(name, stream)
-                    .await
-                    .context("TLS peer verification failed")?,
-            );
-        }
+    })
+}
+
+/// The dialing side's TLS handshake over `stream`, with the look the path asks for.
+pub(crate) async fn tls_handshake(path: &ClientPath, stream: BoxIo) -> Result<BoxIo> {
+    if path.tls_profile == crate::config::TlsProfile::Chrome {
+        #[cfg(feature = "browser-tls")]
+        return crate::tls_boring::connect(path, &tls_host(path)?, stream).await;
+        #[cfg(not(feature = "browser-tls"))]
+        bail!("tls_profile \"chrome\" needs a build with the browser-tls feature");
     }
-    Ok(stream)
+    let name = tls_server_name(path)?;
+    let mut config = client_tls(path)?;
+    if path.transport.offers_http2() {
+        Arc::make_mut(&mut config).alpn_protocols = ALPN_HTTP2.map(<[u8]>::to_vec).to_vec();
+    }
+    let secure = TlsConnector::from(config)
+        .connect(name, stream)
+        .await
+        .context("TLS peer verification failed")?;
+    if path.transport.uses_http2() {
+        ensure!(secure.get_ref().1.alpn_protocol() == Some(&b"h2"[..]), NO_HTTP2);
+    }
+    Ok(Box::new(secure))
+}
+
+/// The certificate authorities browsers trust, as this program ships them.
+pub(crate) fn web_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
+}
+
+/// A TLS 1.3 handshake with a website, as a browser checks it.
+pub(crate) async fn web_handshake(host: &str, tcp: TcpStream) -> Result<()> {
+    web_connect(host, tcp).await.map(|_| ())
+}
+
+/// A TLS 1.3 connection to a website, whose certificate browsers would accept.
+pub(crate) async fn web_connect(host: &str, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(web_roots())
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
+    Ok(TlsConnector::from(Arc::new(config)).connect(name, tcp).await?)
 }
 
 pub(crate) async fn tcp_for_path(path: &ClientPath) -> Result<TcpStream> {
@@ -501,6 +577,25 @@ pub(crate) async fn accept_http(mut tcp: TcpStream, listener: &Listener) -> Resu
         );
     }
     Ok(stream)
+}
+
+/// The listening side's TLS for the HTTP/2 carriers. `None` when the client only speaks HTTP/1.1:
+/// it got the page of an ordinary web server.
+pub(crate) async fn accept_http2(mut tcp: TcpStream, listener: &Listener) -> Result<Option<BoxIo>> {
+    tcp.set_nodelay(true)?;
+    tune_tcp(&tcp, listener.tcp_congestion.as_deref());
+    answer_plain_http(&mut tcp, &listener.wire).await?;
+    let mut config = server_tls(listener)?;
+    Arc::make_mut(&mut config).alpn_protocols = ALPN_HTTP2.map(<[u8]>::to_vec).to_vec();
+    let secure = TlsAcceptor::from(config).accept(tcp).await?;
+    let http2 = secure.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+    let mut stream: BoxIo = Box::new(secure);
+    if http2 {
+        return Ok(Some(stream));
+    }
+    let _ = read_headers(&mut stream).await;
+    reject_probe(&mut stream, &listener.wire).await;
+    Ok(None)
 }
 
 fn set_http_socket_buffers(socket: &TcpStream, bytes: Option<usize>) -> Result<()> {
@@ -562,6 +657,12 @@ pub async fn client_carrier(path: &ClientPath) -> Result<BoxIo> {
     if matches!(path.transport, Transport::Xhttp | Transport::Xhttps) {
         return crate::xhttp_carrier::connect(path).await;
     }
+    if path.transport.uses_http2() {
+        return crate::h2_carrier::connect(path).await;
+    }
+    if path.transport == Transport::Reality {
+        return crate::reality_carrier::connect(path).await;
+    }
     let mut stream = connect_http(path).await?;
     match path.transport {
         Transport::Tcp | Transport::Tcp6 | Transport::Kcp => Ok(stream),
@@ -599,6 +700,9 @@ pub async fn client_carrier(path: &ClientPath) -> Result<BoxIo> {
         | Transport::FecRawGaming
         | Transport::Mirage
         | Transport::Tun
+        | Transport::Grpc
+        | Transport::Http2
+        | Transport::Reality
         | Transport::Parallax => unreachable!("handled before TCP connect"),
     }
 }
@@ -623,8 +727,11 @@ pub async fn server_carrier(mut tcp: TcpStream, listener: &Listener) -> Result<B
         | Transport::FecRawGaming
         | Transport::Mirage
         | Transport::Tun
+        | Transport::Grpc
+        | Transport::Http2
+        | Transport::Reality
         | Transport::Parallax => {
-            bail!("raw/FEC sessions require their dedicated acceptor")
+            bail!("these sessions require their dedicated acceptor")
         }
         Transport::Ws | Transport::Wss if listener.wire.v2() => {
             accept_websocket_v2(stream, listener).await

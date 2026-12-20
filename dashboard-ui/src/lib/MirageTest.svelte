@@ -6,7 +6,7 @@
   import { startMirage, getMirage, stopMirage } from "./api.js";
   import { say } from "./actions.svelte.js";
   import { live } from "./live.svelte.js";
-  import { fleet, LOCAL, localName } from "./servers.svelte.js";
+  import { fleet, LOCAL, serverName } from "./servers.svelte.js";
   import { t, num, pct } from "./i18n.svelte.js";
   import { copyText, saveFile, csvLine, stamp } from "./share.js";
 
@@ -14,7 +14,7 @@
   const FALLBACK_PROFILES = ["udp", "icmp", "tcp", "icmpv6", "gre", "ipip", "bip"];
   const PROFILES = $derived(Array.isArray(state?.profiles) && state.profiles.length ? state.profiles : FALLBACK_PROFILES);
   const places = $derived([
-    { id: LOCAL, name: t("thisServerIs", localName(live.snapshot?.host?.hostname)), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
+    { id: LOCAL, name: serverName(), address: live.snapshot?.host?.address ?? "", address6: live.snapshot?.host?.address6 ?? "", online: true },
     ...fleet.list.map((s) => ({ id: s.id, name: s.name, address: s.snapshot?.host?.address ?? "", address6: s.snapshot?.host?.address6 ?? "", online: s.online })),
   ]);
   const placeOf = (id) => places.find((p) => p.id === id);
@@ -120,7 +120,7 @@
 <section class="panel mt16 ct-sec" aria-labelledby="mg-h">
   <div class="sec-row">
     <span class="ct-ico"><Icon name="lock" /></span>
-    <h3 id="mg-h" class="sec-h grow m0">{t("mgH")}</h3>
+    <h2 id="mg-h" class="sec-h grow m0">{t("mgH")}</h2>
     {#if running}<button class="btn danger" onclick={stop} disabled={stopping} aria-busy={stopping}><Icon name="stop" />{t("stop")}</button>{/if}
   </div>
   <p class="muted small">{t("mgAbout")}</p>

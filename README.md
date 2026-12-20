@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.svg?v=0.15.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
+  <img src="docs/assets/banner.svg?v=0.16.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.15.0-00afff?style=for-the-badge" alt="Release v0.15.0"></a>
+  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.16.0-00afff?style=for-the-badge" alt="Release v0.16.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-875fff?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/built_with-Rust-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-0087ff?style=for-the-badge&logo=linux&logoColor=white" alt="Linux x86_64 and ARM64">
@@ -30,7 +30,7 @@ config files to write.
 - **Simple:** answer a few questions on one server, paste one code on the other. Done.
 - **Secure:** every tunnel uses Noise IK authentication, encryption with separate keys
   per direction, and automatic session renewal.
-- **Flexible:** 15 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
+- **Flexible:** 24 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
   loss-resistant FEC and raw IPv4 carriers.
 - **Yours:** open source and self-hosted, with no telemetry. It only talks to the
   servers you configure.
@@ -77,7 +77,7 @@ never starts, stops or changes existing tunnels.
 curl -fsSLo install-eztunnel.sh https://raw.githubusercontent.com/B3hnamR/EZTunnel/main/scripts/install-latest.sh
 less install-eztunnel.sh
 sudo bash install-eztunnel.sh                      # latest release
-sudo bash install-eztunnel.sh --version v0.15.0    # a specific release
+sudo bash install-eztunnel.sh --version v0.16.0    # a specific release
 sudo bash install-eztunnel.sh --no-menu            # install only, do not open the manager
 ```
 
@@ -169,8 +169,15 @@ use the same transport.
 |---|---|
 | Just starting, or the network is clean | **TCP** |
 | Plain TCP gets blocked or throttled | **WSS**, then **XHTTPS** |
-| You want to go through a CDN or HTTP proxy | **XHTTPS** (or **XHTTP**) |
+| Hundreds of users at once | **TCPMUX**, or **WSSMUX** where TCP is filtered |
+| Only ping passes between the servers | **ICMP** |
+| A filter blocks TLS by site name | **WSS**, **HTTPS** or **XHTTPS** with a site name of your choice (SNI) |
+| You want to go through a CDN or HTTP proxy | **XHTTPS** (or **XHTTP**), or **GRPC** with a CDN that forwards gRPC |
+| Web traffic passes, but WebSocket gets blocked | **GRPC** or **HTTP2** |
+| The server gets probed, or only known websites pass | **REALITY** |
 | The link loses many packets | **FEC-UDP** |
+| UDP passes for calls and known protocols, but unknown UDP gets blocked | **SRTP** or **DTLS** |
+| Your CDN domain itself gets blocked by name | a CDN tunnel with **ECH** on |
 | UDP and TCP are both filtered, and you control both servers fully | **FEC-RAW** |
 | Games or real-time traffic | **GAME** (on a raw path: **FEC-RAW** with the Gaming profile) |
 | The route between the servers blocks IPv4, and both servers have IPv6 | **IPv6** (with any transport above) |
@@ -181,7 +188,7 @@ use the same transport.
 > No transport is invisible. How a carrier looks is not a guarantee against traffic
 > analysis or provider filtering. Measure on your own route.
 
-### All 15 transports
+### All transports
 
 Click a transport for what it does, when to use it, and how to set it up.
 
@@ -195,6 +202,39 @@ It has the lowest overhead and the simplest setup.
 
 **Set up:** in the wizard pick **TCP**. In JSON: `"transport": "tcp"` (the default).
 Open the tunnel port on the server that listens.
+
+</details>
+
+<details>
+<summary><b>TCPMUX, WSSMUX, WSMUX</b>: TCP, WSS and WS set up for many users</summary>
+
+**What they are:** every transport here already multiplexes: many users share a few encrypted
+connections. These entries are TCP, WSS and WS with the **Many users** settings already applied:
+more shared connections (9, growing to 16) and room for 8192 user connections at once.
+
+**Use them when:** hundreds of people use the tunnel at the same time. For a few users the plain
+entry is just as good.
+
+**Set up:** pick the name in the terminal or the dashboard; there is nothing to configure. On the
+wire it is the plain transport, so the other server only needs the same transport. You can go back
+with the **Balanced** preset.
+
+</details>
+
+<details>
+<summary><b>ICMP</b>: packets that look like ping</summary>
+
+**What it is:** the FEC-RAW carrier with its packets shaped like ping, encrypted and with error
+correction.
+
+**Use it when:** TCP and UDP are blocked between the servers but ping passes. The transport check
+shows whether it does: its raw TUN test tries ICMP packets.
+
+**Set up:** pick **ICMP** and give the real IPv4 address of each server (the dashboard fills them
+in). It needs root and only runs between those two addresses. One firewall rule keeps the Linux
+kernel from answering the tunnel's own packets; without it the tunnel hardly works. The terminal asks before adding it, the dashboard
+adds it, and deleting the tunnel removes it. In JSON: `"transport": "fec-raw"` with
+`"raw": {"profile": "icmp", ...}`.
 
 </details>
 
@@ -250,11 +290,70 @@ without understanding the tunnel.
 **Use it when:** you want to put a CDN or HTTP reverse proxy between your users and
 the server, or WebSocket is blocked.
 
-**Set up:** pick **XHTTPS**. For a CDN, point your CDN hostname at the server and set
-the host name and, optionally, specific CDN edge addresses in the XHTTP settings.
+**Set up:** pick **XHTTPS**. For a CDN, point your CDN hostname at the server, set
+the host name and, optionally, specific CDN edge addresses in the XHTTP settings, and use a tunnel
+port the CDN passes on, such as 8443.
 Upload mode: `auto` detects what the path supports; `packet-up` is the safest
 through buffering proxies. In JSON: `"transport": "xhttps"` with an `xhttp` block.
 See [XHTTP and CDN setup](docs/xhttp.md).
+
+</details>
+
+<details>
+<summary><b>GRPC</b>: gRPC calls over HTTP/2, works through a CDN with gRPC on</summary>
+
+**What it is:** every tunnel connection is one gRPC call that streams both ways over HTTP/2 and
+TLS, with gRPC's own messages and ending, as an app talking to its server sends them.
+
+**Use it when:** HTTPS passes but WebSocket is blocked or slowed, or you want to go through a CDN
+that forwards gRPC (Cloudflare: switch gRPC on under Network, and proxy the domain). A CDN puts
+several calls on one connection to the server; the server takes them all.
+
+**Set up:** pick **GRPC**. TLS works like WSS (`tls_auto` or your own certificate). Through a CDN
+the connecting side dials the CDN's domain and the server is the origin, as for XHTTPS; use a
+tunnel port the CDN passes on, such as 8443. The request path is `http_path` with `/Stream` added when it has only one part
+(`/tunnel` becomes `/tunnel/Stream`; with wire version 2 or later the default path is derived from the tunnel key, so a stranger cannot guess it). In JSON: `"transport": "grpc"`.
+
+</details>
+
+<details>
+<summary><b>HTTP2</b>: one long HTTP/2 request inside TLS</summary>
+
+**What it is:** every tunnel connection is one HTTP/2 request whose request and answer stream at
+the same time, without gRPC's framing.
+
+**Use it when:** the servers connect directly and HTTP/2 traffic passes better than WebSocket.
+Most CDNs and proxies hold a request until it is complete, so use **GRPC** through them.
+
+**Set up:** pick **HTTP2**. TLS works like WSS. In JSON: `"transport": "http2"`.
+
+</details>
+
+<details>
+<summary><b>REALITY</b>: the server stands in for a real website</summary>
+
+**What it is:** you choose a real website, and the listening server passes everybody who connects
+on to it. A filter, a scanner or a browser that tries the port gets that website's own handshake,
+certificate and pages. The other server makes a real TLS 1.3 handshake with the website too, then
+sends one record that only a holder of the tunnel key can make; from there on the connection is
+the tunnel's. A recorded connection that is played back reaches the website and nothing else.
+
+**Use it when:** the server gets probed, or TLS with an unknown certificate or name is blocked.
+
+**Set up:** pick **REALITY** and enter the website, for example `www.example.com`. Choose one that
+
+- is busy and allowed in Iran,
+- speaks TLS 1.3, and
+- the listening server can reach. Creating the tunnel tries it and tells you if it cannot; for a
+  server that cannot look up names you can give the website's IP address.
+
+Both servers need the same website. Tunnel port 443 looks most natural, if nothing else uses it.
+The connecting side looks like Chrome by default. In JSON: `"transport": "reality"` with
+`"reality": {"site": "www.example.com"}` on both sides.
+
+**Know the limits:** the server's IP address is still its own, not the website's, and a filter
+that compares the two can tell. A CDN cannot be put in front, and it is not a failover
+carrier. The transport check tests it when you choose it and enter the website.
 
 </details>
 
@@ -319,6 +418,28 @@ repair packet is sent, so many losses are repaired without waiting for a resend.
 **Set up:** pick **FEC-UDP**. Open the UDP tunnel port **and** its knock port (the
 tunnel port + 10000, or − 1000 if that would overflow). In JSON:
 `"transport": "fec-udp"`. Tuning is explained in [FEC tuning](docs/fec-tuning.md).
+
+</details>
+
+<details>
+<summary><b>SRTP, DTLS</b>: FEC-UDP that looks like other UDP traffic</summary>
+
+**What they are:** FEC-UDP whose packets look like something common. **SRTP** looks like a voice or
+video call: the connection check calls use, repeated every few seconds, and media packets. **DTLS**
+looks like a DTLS 1.2 connection (TLS over UDP): its handshake, then encrypted records. Every packet
+is encrypted again under the tunnel key, and a packet from anyone else gets no answer.
+
+**Use them when:** FEC-UDP gets blocked or throttled although UDP as such works on the route. The
+transport check tests both next to plain FEC-UDP.
+
+**Set up:** pick **SRTP** or **DTLS**; only the UDP tunnel port has to be open, there is no knock
+port. KCP can have the same look: choose it under **Looks like** in its settings. In JSON:
+`"fec": {"lookalike": "srtp"}` (or `"dtls"`), and `"kcp": {"lookalike": ...}` for KCP, on both
+sides.
+
+**Know the limits:** it cannot be used together with port hopping, and Game mode's own packets (on
+their own port) are not changed. The look is in the packets: a filter that studies how much is sent,
+and when, can still tell a big download from a call.
 
 </details>
 
@@ -497,7 +618,7 @@ it. See [the dashboard guide](docs/dashboard.md).
 
 | In the manager | What you can do |
 |---|---|
-| **Manage tunnels** | Live status, traffic, latency, reconnects, logs, start/stop/restart, ports, settings, presets, speed tests, delete |
+| **Manage tunnels** | Live status, traffic, latency, reconnects, logs, start/stop/restart, ports (changed without a restart), settings, presets, speed tests, delete |
 | **All tunnels** | Start, stop or change settings on many tunnels at once |
 | **Tools → Web dashboard** | Set up, run and manage the optional browser dashboard, or join this server to one |
 | **Tools → Transport checker** | Test which transports work between your servers, then create a tunnel |

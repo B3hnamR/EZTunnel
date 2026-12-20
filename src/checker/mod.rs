@@ -129,8 +129,8 @@ impl Mode {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Find => "every transport with its default settings: which ones work here",
-            Self::Tune => "a few transports with every option they have: which setting is best",
+            Self::Find => "step 1: which transports work between these servers",
+            Self::Tune => "step 2: the best settings of transports that work",
         }
     }
 }
@@ -184,12 +184,20 @@ pub struct Options {
     pub parallax_packet: bool,
     /// Also check each non-raw transport with Game mode on (game UDP as datagram copies).
     pub also_game: bool,
+    /// Also check FEC-UDP looking like a call (SRTP) and like DTLS.
+    pub lookalikes: bool,
     /// Also run every case (raw ones aside) between the servers' IPv6 addresses, when the code
     /// has both: a route that drops IPv4 may carry IPv6, and the other way round.
     pub ipv6: bool,
     /// Use IPv6 for both the control link and every test case.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ipv6_only: bool,
+    /// The website REALITY cases stand in for. Without one REALITY cannot be checked, so no preset has it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reality_site: String,
+    /// Its IP address, for servers that cannot look up names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reality_address: Option<std::net::IpAddr>,
     /// Port for the TLS transports; 0 = the first free of `case::TLS_PORTS`.
     pub tls_port: u16,
     /// Port for every other transport; 0 = the first free of `case::HTTP_PORTS` for the HTTP
@@ -206,11 +214,13 @@ pub struct Options {
 
 /// The transports the first release checks, in the order they are shown. IPv6 is not a transport
 /// of its own here: with both servers' IPv6 addresses every case also runs over IPv6.
-pub const CHECKABLE: [Transport; 12] = [
+pub const CHECKABLE: [Transport; 15] = [
     Transport::Tcp,
     Transport::Wss,
     Transport::Https,
     Transport::Xhttps,
+    Transport::Grpc,
+    Transport::Http2,
     Transport::Ws,
     Transport::Http,
     Transport::Xhttp,
@@ -219,14 +229,17 @@ pub const CHECKABLE: [Transport; 12] = [
     Transport::FecRaw,
     Transport::Tun,
     Transport::Parallax,
+    Transport::Reality,
 ];
 
 /// The transports a preset selects: everything that needs nothing special.
-pub const RECOMMENDED: [Transport; 10] = [
+pub const RECOMMENDED: [Transport; 12] = [
     Transport::Tcp,
     Transport::Wss,
     Transport::Https,
     Transport::Xhttps,
+    Transport::Grpc,
+    Transport::Http2,
     Transport::Ws,
     Transport::Http,
     Transport::Xhttp,
@@ -297,8 +310,11 @@ impl Options {
             also_fragment: false,
             parallax_packet: true,
             also_game: false,
+            lookalikes: true,
             ipv6: false,
             ipv6_only: false,
+            reality_site: String::new(),
+            reality_address: None,
             tls_port: 0,
             port: 0,
             control_port: DEFAULT_CONTROL_PORT,
@@ -320,6 +336,17 @@ impl Options {
         }
     }
 
+    /// Ranking by speed needs a speed: turns the download and upload tests on when the chosen
+    /// measurements have none. Returns whether it changed anything.
+    pub fn measure_what_is_ranked(&mut self) -> bool {
+        let add = self.priority == Priority::Speed && !self.download && !self.upload && !self.parallel;
+        if add {
+            self.download = true;
+            self.upload = true;
+        }
+        add
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         use anyhow::ensure;
         ensure!(!self.transports.is_empty(), "choose at least one transport");
@@ -327,6 +354,11 @@ impl Options {
         ensure!(
             self.transports.iter().all(|t| CHECKABLE.contains(t)),
             "a chosen transport cannot be checked"
+        );
+        ensure!(
+            !self.transports.contains(&Transport::Reality)
+                || crate::reality_carrier::Options { site: self.reality_site.clone(), address: None }.site().is_ok(),
+            "checking REALITY needs the website it stands in for, such as www.example.com"
         );
         ensure!(
             !self.ipv6_only || (self.ipv6 && !self.transports.iter().any(|&t| crate::manager::plan::is_raw(t))),
@@ -359,7 +391,8 @@ impl Options {
         let tune = self.mode == Mode::Tune;
         let mut variants = vec![Variant::Plain];
         if transport.uses_tls() {
-            if tune || self.browser_tls {
+            // REALITY looks like a browser by default.
+            if (tune || self.browser_tls) && transport != Transport::Reality {
                 variants.push(Variant::BrowserTls);
             }
             if tune || self.tls_fragment {
@@ -387,6 +420,10 @@ impl Options {
         // Both Parallax modes by default, so the report shows which one suits the route.
         if transport == Transport::Parallax && (tune || self.parallax_packet) {
             variants.push(Variant::Packet);
+        }
+        // Both lookalikes by default: whether a filter lets unknown UDP through is what they show.
+        if transport == Transport::FecUdp && (tune || self.lookalikes) {
+            variants.extend([Variant::Srtp, Variant::Dtls]);
         }
         // Game mode works with every carrier that is not raw (those keep their own packet path).
         if (tune || self.also_game) && !crate::manager::plan::is_raw(transport) {
@@ -489,6 +526,10 @@ pub enum Variant {
     /// Game mode: the UDP measurement's packets go as datagram copies over several ports (every
     /// transport except the raw ones). Uses the case port + 1 for its control and datagrams.
     Game,
+    /// FEC-UDP that looks like a call.
+    Srtp,
+    /// FEC-UDP that looks like a DTLS connection.
+    Dtls,
 }
 
 impl Variant {
@@ -502,6 +543,8 @@ impl Variant {
             Self::Fragment => "fragment",
             Self::Packet => "packet mode",
             Self::Game => "Game mode",
+            Self::Srtp => "SRTP",
+            Self::Dtls => "DTLS",
         }
     }
 }
@@ -821,7 +864,8 @@ pub const REACHABLE_NOTE: &str = "\"reachable\": connects and answers short requ
 /// How well a transport hides as ordinary web traffic (higher is better).
 fn hiding_rank(transport: Transport) -> u8 {
     match transport {
-        Transport::Xhttps | Transport::Wss | Transport::Https => 3,
+        Transport::Xhttps | Transport::Wss | Transport::Https | Transport::Grpc | Transport::Http2 => 3,
+        Transport::Reality => 4,
         Transport::Xhttp | Transport::Ws | Transport::Http => 2,
         Transport::Tcp | Transport::Tcp6 => 1,
         _ => 0,
@@ -984,7 +1028,7 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
 fn variant_hiding(variant: Variant) -> u8 {
     // Game mode adds plain-looking UDP beside the carrier; it does not hide anything better.
     match variant {
-        Variant::BrowserTls => 2,
+        Variant::BrowserTls | Variant::Srtp | Variant::Dtls => 2,
         Variant::TlsFragment => 1,
         _ => 0,
     }
@@ -1414,7 +1458,7 @@ mod tests {
 
     #[test]
     fn tune_mode_runs_every_option_of_each_transport_in_rounds() {
-        let options = Options::tune(Preset::Quick, CHECKABLE.to_vec());
+        let options = Options { reality_site: "www.example.com".into(), ..Options::tune(Preset::Quick, CHECKABLE.to_vec()) };
         assert!(options.validate().is_ok());
         let cases = options.cases();
         let count = |t: Transport, v: Variant| cases.iter().filter(|c| c.transport == t && c.variant == v).count();
@@ -1459,6 +1503,23 @@ mod tests {
         object.remove("rounds");
         let read: Options = serde_json::from_value(old).unwrap();
         assert_eq!((read.mode, read.rounds), (Mode::Find, 1));
+    }
+
+    #[test]
+    fn ranking_by_speed_always_measures_a_speed() {
+        for base in [Options::preset(Preset::Quick), Options::tune(Preset::Quick, vec![Transport::Wss])] {
+            let mut options = Options { priority: Priority::Speed, ..base.clone() };
+            assert!(options.measure_what_is_ranked());
+            assert!(options.download && options.upload && !options.parallel);
+            assert!(!options.measure_what_is_ranked(), "the second time there is nothing to add");
+            // A speed chosen by hand is enough, and no other ranking adds one.
+            let mut chosen = Options { priority: Priority::Speed, parallel: true, ..base.clone() };
+            assert!(!chosen.measure_what_is_ranked() && !chosen.download);
+            for priority in [Priority::Stability, Priority::Hiding, Priority::Lossy] {
+                let mut options = Options { priority, ..base.clone() };
+                assert!(!options.measure_what_is_ranked() && !options.download);
+            }
+        }
     }
 
     #[test]
@@ -1709,12 +1770,19 @@ mod tests {
             !CHECKABLE.contains(&Transport::Mirage),
             "checker has no spoof settings/consent"
         );
+        let mut reality = Options { transports: vec![Transport::Reality], ..Options::preset(Preset::Quick) };
+        assert!(reality.validate().unwrap_err().to_string().contains("website"));
+        reality.reality_site = "www.example.com".into();
+        reality.validate().unwrap();
+        assert_eq!(serde_json::from_value::<Options>(serde_json::to_value(&reality).unwrap()).unwrap(), reality, "it travels in the code");
+        assert!(serde_json::to_value(Options::preset(Preset::Quick)).unwrap().get("reality_site").is_none());
+        assert!(!Options::tune(Preset::Quick, vec![Transport::Reality]).variants(Transport::Reality).contains(&Variant::BrowserTls));
         let quick = Options::preset(Preset::Quick);
         assert!(quick.validate().is_ok());
         assert_eq!(quick.hold_sec, 0);
         assert!(!quick.download);
-        // 10 transports, two directions each, plus Parallax packet mode in both directions
-        assert_eq!(quick.cases().len(), 22);
+        // 12 transports, two directions each, plus Parallax packet mode in both directions
+        assert_eq!(quick.cases().len(), 30);
         assert_eq!(
             quick
                 .cases()
@@ -1732,7 +1800,7 @@ mod tests {
         );
         // Packet mode can be left out of a custom check; stream mode is always checked.
         let stream_only = Options { parallax_packet: false, ..quick.clone() };
-        assert_eq!(stream_only.cases().len(), 20);
+        assert_eq!(stream_only.cases().len(), 28);
         assert!(stream_only.cases().iter().any(|c| c.transport == Transport::Parallax));
         assert!(!stream_only.cases().iter().any(|c| c.variant == Variant::Packet));
         // An older code without the field still checks both modes.

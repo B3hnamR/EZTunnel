@@ -37,10 +37,11 @@ What tuning tries per transport, besides its default settings:
 
 | Transport | Options |
 |---|---|
-| wss, https, xhttps | browser-like TLS look, split ClientHello (TLS fragmentation), `tcp_congestion` cubic, [Game mode](game-mode.md) |
+| wss, https, xhttps, grpc, http2 | browser-like TLS look, split ClientHello (TLS fragmentation), `tcp_congestion` cubic, [Game mode](game-mode.md) |
+| reality | split ClientHello, `tcp_congestion` cubic, Game mode (it looks like a browser already) |
 | tcp, ws, http, xhttp | `tcp_congestion` cubic, Game mode |
 | parallax | packet mode, `tcp_congestion` cubic, Game mode |
-| fec-udp | the adaptive pacer, Game mode |
+| fec-udp | the adaptive pacer, looking like a call (SRTP) and like DTLS, Game mode |
 | kcp | Game mode |
 | fec-raw | the adaptive pacer |
 | raw TUN | each chosen packet type, and packet splitting with an MTU of 4000 |
@@ -55,6 +56,9 @@ A tune check runs every case in **2 rounds** (1 to 3 in Custom), one round after
 single run on a real route varies too much to rank close options. The results then show, for each
 transport, every option and direction averaged over its rounds, best first: how many rounds it
 worked, download and upload, ping and UDP loss. "Create a tunnel" takes the best option with it.
+
+In the dashboard these are two steps of one check: it starts with finding, and the results offer
+tuning for the transports you tick.
 
 The results of a find check offer **Tune the best 3**: a new check of the three best transports, with
 the same measurements, in tune mode. A tune check started from the menu preselects the best
@@ -74,8 +78,9 @@ The depth is the same for both modes:
 A tune check takes about as long per case; the case count and the estimate are shown before it
 starts. Custom lets you choose:
 
-- **Transports**: tcp, wss, https, xhttps, ws, http, xhttp, kcp, fec-udp, fec-raw and
-  raw TUN. fec-raw and raw TUN need root on both servers and IPv4 addresses. IPv6 is not a separate
+- **Transports**: tcp, wss, https, xhttps, grpc, http2, ws, http, xhttp, kcp, fec-udp, fec-raw,
+  raw TUN and reality. reality needs the website it stands in for, so it is checked only when you choose it
+  (Custom or a tune check) and enter one that both servers reach. fec-raw and raw TUN need root on both servers and IPv4 addresses. IPv6 is not a separate
   transport here: see IPv4 and IPv6 below. Raw TUN is checked once per chosen packet type (tcp, udp, icmp, gre,
   ipip, raw, dns): each case creates a TUN interface `ezchk0` (10.234.170.1 ⇄ .2, MTU at most 1280) on both
   servers and measures through the forwarding service inside it, as the wizard's "TUN + ports" does;
@@ -94,7 +99,7 @@ starts. Custom lets you choose:
   splitting on and the MTU raised to 4000 (well past one outer packet's budget, so the case needs a
   real split and reassembly, 0.8.11). Only the extra checks that fit the chosen transports are
   offered. In tune mode every one of them runs anyway, and Custom asks for the rounds instead.
-- **Ports**: TLS transports (wss, https, xhttps) use the first free of 443, 8443, 2053, 2083, 2087
+- **Ports**: TLS transports (wss, https, xhttps, grpc, http2) use the first free of 443, 8443, 2053, 2083, 2087
   and 2096, and the HTTP ones (ws, http, xhttp) the first free of 80, 8080, 8880, 2052, 2082, 2086
   and 2095: the ports Cloudflare proxies, which filters treat as ordinary web traffic. The others
   use a free random port per case. Some filters block by port, so you can enter the port you plan
@@ -102,7 +107,8 @@ starts. Custom lets you choose:
   yours to choose.
 - **Slow below**: a working transport under this many Mbit/s (the slower direction) is called slow.
 - **What matters most** (ranking): stability, speed, hiding (looks like ordinary web traffic), or a
-  lossy path (error correction first).
+  lossy path (error correction first). Ranking by speed turns the download and upload tests on when
+  the chosen depth has no speed test (Quick).
 
 Every screen goes back: each list and checklist ends with a "← Back" row (Esc does the same), and
 an empty answer on a typed question goes back. In a checklist Enter turns the row under the cursor

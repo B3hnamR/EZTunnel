@@ -41,8 +41,9 @@ export const renameServer = (id, name) => call("POST", `/api/servers/${encodeURI
 export const getActivity = (limit) => call("GET", `/api/activity?limit=${limit}`);
 export const followUrl = (name, server, after) =>
   `${base(server)}/tunnels/${encodeURIComponent(name)}/logs/follow${after ? `?after=${encodeURIComponent(after)}` : ""}`;
-// What the edit screen offers for a tunnel, and saving (or going back one version). Saving restarts
-// the tunnel and watches it come up, and may put the old settings back, so it gets a long timeout.
+// What the edit screen offers for a tunnel, and saving (or going back one version). A change of ports
+// alone is made live; anything else restarts the tunnel, watches it come up and may put the old
+// settings back, so it gets a long timeout.
 export const getEditable = (name, server, signal) => call("GET", `${base(server)}/tunnels/${encodeURIComponent(name)}/settings`, undefined, 25_000, signal);
 export const saveEdit = (name, changes, server) => call("POST", `${base(server)}/tunnels/${encodeURIComponent(name)}/settings`, changes, 90_000);
 export const undoEdit = (name, server) => call("POST", `${base(server)}/tunnels/${encodeURIComponent(name)}/undo`, {}, 90_000);
@@ -53,7 +54,7 @@ export const deleteTunnel = (name, server, pair) =>
 // A new tunnel on two servers: the form's options, and creating it (both ends start and are
 // watched, so it gets a long timeout).
 export const getNewTunnel = () => call("GET", "/api/new-tunnel");
-export const createTunnel = (form) => call("POST", "/api/new-tunnel", form, 120_000);
+export const createTunnel = (form) => call("POST", "/api/new-tunnel", form, 300_000);
 // A tunnel's own figures, and its tools: speedtest, pairing, quota_reset.
 export const getStatus = (name, server, signal) => call("GET", `${base(server)}/tunnels/${encodeURIComponent(name)}/status`, undefined, 15_000, signal);
 export const runTool = (name, tool, body, server) =>

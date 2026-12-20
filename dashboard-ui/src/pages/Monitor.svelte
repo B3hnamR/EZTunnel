@@ -12,7 +12,9 @@
   import { history, load, key } from "../lib/history.svelte.js";
   import { live } from "../lib/live.svelte.js";
   import { fleet, LOCAL, localName } from "../lib/servers.svelte.js";
-  import { t, num, pct, rate, amount } from "../lib/i18n.svelte.js";
+  import { t, num, pct, amount } from "../lib/i18n.svelte.js";
+
+  import { speed, speedText } from "../lib/format.js";
 
   let { server = LOCAL } = $props();
   const LIVE_BARS = 60;
@@ -89,7 +91,7 @@
 
 <div class="mon-head">
   <div class="mon-who">
-    <span class="eyebrow"><span class="mark {online ? 'ok' : 'bad'}"></span>{remote ? (online ? t("online") : t("offline")) : t("thisServer")}</span>
+    <span class="eyebrow"><span class="mark {online ? 'ok' : 'bad'}"></span>{online ? t("online") : t("offline")}</span>
     <b class="ltr">{remote ? (place?.name ?? server) : localName(host?.hostname)}</b>
   </div>
   <RangeTabs value={range} onchange={(r) => (range = r)} label={t("monRange")} />
@@ -103,10 +105,10 @@
   {#if range !== "live" && stored?.loading && !points.length}<p class="muted small">{t("monLoading")}</p>{/if}
 
   <div class="mon-grid">
-    <section class="panel mon-card" aria-labelledby="mon-cpu">
+    <section class="panel mon-card wide" aria-labelledby="mon-cpu">
       <header class="mon-top">
         <span class="mon-big num">{figure(host.cpu_pct)}<small>%</small></span>
-        <h3 id="mon-cpu">{t("monCpu")}</h3>
+        <h2 id="mon-cpu">{t("monCpu")}</h2>
         {#if cpuPeak != null}<span class="mon-peak small muted">{t("monPeak", pct(cpuPeak, 0))}</span>{/if}
       </header>
       <Bars values={series("cpu")} count={bars} max={100} levels label={t("monCpu")} />
@@ -120,7 +122,7 @@
         <div class="mon-cores" role="list" aria-label={t("monCores")}>
           {#each host.core_pct as c, i}
             <div class="mon-core" role="listitem" title="{t('monCore', i + 1)} {pct(c, 0)}">
-              <Meter value={c} segments={8} label="{t('monCore', i + 1)} {pct(c, 0)}" />
+              <Meter value={c} segments={16} label="{t('monCore', i + 1)} {pct(c, 0)}" />
               <span class="num small muted">{i + 1}</span>
             </div>
           {/each}
@@ -131,7 +133,7 @@
     <section class="panel mon-card" aria-labelledby="mon-mem">
       <header class="mon-top">
         <span class="mon-big num">{figure(host.mem_pct)}<small>%</small></span>
-        <h3 id="mon-mem">{t("monMem")}</h3>
+        <h2 id="mon-mem">{t("monMem")}</h2>
       </header>
       <Bars values={series("mem")} count={bars} max={100} levels label={t("monMem")} />
       <Meter value={host.mem_pct} label={t("monMem")} />
@@ -142,7 +144,7 @@
       <div class="mon-sub">
         <span class="small">{t("monSwap")}</span>
         {#if host.swap_total}
-          <Meter value={swapPct} segments={16} label={t("monSwap")} />
+          <Meter value={swapPct} segments={20} label={t("monSwap")} />
           <span class="small ltr" class:warn-t={swapPct >= 50}>{size(host.swap_used)} / {size(host.swap_total)}</span>
         {:else if host.swap_total === 0}
           <span class="small muted">{t("monNoSwap")}</span>
@@ -155,7 +157,7 @@
     <section class="panel mon-card" aria-labelledby="mon-disk">
       <header class="mon-top">
         <span class="mon-big num">{figure(host.disk_pct)}<small>%</small></span>
-        <h3 id="mon-disk">{t("monDisk")}</h3>
+        <h2 id="mon-disk">{t("monDisk")}</h2>
       </header>
       {#if range === "live"}
         <Bars values={(mine?.read ?? []).slice(-LIVE_BARS)} below={(mine?.write ?? []).slice(-LIVE_BARS)} count={bars} label={t("monDiskIo")} />
@@ -174,15 +176,15 @@
       </p>
     </section>
 
-    <section class="panel mon-card" aria-labelledby="mon-net">
+    <section class="panel mon-card wide" aria-labelledby="mon-net">
       <header class="mon-top">
-        <span class="mon-big num">{host.rx_bps == null ? "-" : rate(host.rx_bps)}<small>Mb/s</small></span>
-        <h3 id="mon-net">{t("monNet")}</h3>
+        <span class="mon-big num">{host.rx_bps == null ? "-" : speed(host.rx_bps)[0]}<small>{host.rx_bps == null ? "" : speed(host.rx_bps)[1]}</small></span>
+        <h2 id="mon-net">{t("monNet")}</h2>
       </header>
       <Bars values={series("rx")} below={series("tx")} count={bars} label={t("monNet")} />
       <p class="mon-foot small">
-        <span><i class="key-dot rx" aria-hidden="true"></i>{t("monRx")} <b class="ltr">{host.rx_bps == null ? "-" : rate(host.rx_bps)} Mb/s</b></span>
-        <span><i class="key-dot tx" aria-hidden="true"></i>{t("monTx")} <b class="ltr">{host.tx_bps == null ? "-" : rate(host.tx_bps)} Mb/s</b></span>
+        <span><i class="key-dot rx" aria-hidden="true"></i>{t("monRx")} <b class="ltr">{speedText(host.rx_bps)}</b></span>
+        <span><i class="key-dot tx" aria-hidden="true"></i>{t("monTx")} <b class="ltr">{speedText(host.tx_bps)}</b></span>
       </p>
     </section>
   </div>
@@ -190,7 +192,7 @@
   {#if procs.length}
     <section class="panel mon-procs" aria-labelledby="mon-procs-h">
       <header class="mon-procs-h">
-        <h3 id="mon-procs-h">{t("monProcs")}</h3>
+        <h2 id="mon-procs-h">{t("monProcs")}</h2>
         <div class="seg" role="group" aria-label={t("monSort")}>
           <button type="button" aria-pressed={sortBy === "cpu"} onclick={() => (sortBy = "cpu")}>{t("monCpu")}</button>
           <button type="button" aria-pressed={sortBy === "mem"} onclick={() => (sortBy = "mem")}>{t("monMem")}</button>

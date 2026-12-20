@@ -5,7 +5,7 @@
   import { deleteTunnel } from "./api.js";
   import { pending, pendingKey, say } from "./actions.svelte.js";
   import { live } from "./live.svelte.js";
-  import { fleet, LOCAL, refreshFleet } from "./servers.svelte.js";
+  import { fleet, LOCAL, refreshFleet, serverName } from "./servers.svelte.js";
   import { t } from "./i18n.svelte.js";
   import { copyText } from "./share.js";
 
@@ -45,7 +45,7 @@
   /** The other ends: same pair, on this server or a joined one, other than this tunnel. */
   const others = $derived.by(() => {
     if (!pair) return [];
-    const places = [{ id: LOCAL, name: t("thisServer"), online: true, tunnels: live.snapshot?.tunnels ?? [] }];
+    const places = [{ id: LOCAL, name: serverName(), online: true, tunnels: live.snapshot?.tunnels ?? [] }];
     for (const s of fleet.list) places.push({ id: s.id, name: s.name, online: s.online, tunnels: s.snapshot?.tunnels ?? [] });
     const found = [];
     for (const place of places) {

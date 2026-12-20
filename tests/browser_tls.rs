@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use eztunnel::{
-    config::TlsProfile,
+    config::{TlsProfile, Transport},
     fingerprint::{ClientHello, is_grease},
     tlscheck::{client_hello, sample_path},
 };
@@ -82,6 +82,26 @@ async fn the_chrome_profile_sends_chromes_hello() -> Result<()> {
         "Chrome does not offer Ed25519"
     );
     assert_eq!(hello.point_formats, [0]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_http2_carriers_offer_h2() -> Result<()> {
+    for transport in [Transport::Grpc, Transport::Http2] {
+        let mut path = sample_path(TlsProfile::Classic, "www.example.org")?;
+        path.transport = transport;
+        assert_eq!(client_hello(path).await?.alpn, ["h2", "http/1.1"], "{transport:?}");
+        #[cfg(feature = "browser-tls")]
+        {
+            // What Chrome sends for a page: one extension more than for a WebSocket, the
+            // application settings (0x44cd).
+            let mut path = sample_path(TlsProfile::Chrome, "www.example.org")?;
+            path.transport = transport;
+            let hello = client_hello(path).await?;
+            assert!(hello.ja4().starts_with("t13d1516h2_8daaf6152771_"), "{}", hello.ja4());
+            assert!(hello.extensions.contains(&0x44cd), "{:x?}", hello.extensions);
+        }
+    }
     Ok(())
 }
 

@@ -43,6 +43,9 @@ struct AgentConfig {
     /// The way that reached the dashboard last time; it is tried first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     route: Option<Route>,
+    /// Not connecting to this dashboard for now (`eztunnel agent pause`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
 }
 
 /// A way to carry the agent link to the dashboard. The link is protected by its own handshake,
@@ -129,6 +132,13 @@ pub struct LinkState {
     /// Why the last link ended, while not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// The way that worked last, tried first next time. Kept here and not in the settings file, so
+    /// the running agent never writes over a change made there (a pause, a new join).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<Route>,
+    /// The dashboard said it removed this server: joining it again replaces this registration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// Any byte stream can carry the link.
@@ -350,6 +360,7 @@ impl Files {
         }
     }
 
+    #[cfg(test)]
     fn state(&self, dir: &Path, state: &LinkState) {
         self.put(dir.join(LINK_FILE), state);
     }
@@ -362,15 +373,110 @@ fn write_state(dir: &Path, state: &LinkState) {
     }
 }
 
-/// What the agent's last attempts did (`None` before the agent has run with this version).
+/// What the agent's last attempts did for the first dashboard (`None` before the agent has run
+/// with this version).
+#[cfg(test)]
 pub fn link_state(dir: &Path) -> Option<LinkState> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(LINK_FILE)).ok()?).ok()
+    read_state(&dir.join(LINK_FILE))
+}
+
+fn read_state(path: &Path) -> Option<LinkState> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Extra dashboards (after the first, which stays in `agent.json`) live in this folder, one file
+/// each, named by the dashboard's id; an agent from before 0.16.0 does not look here.
+const EXTRA_DIR: &str = "dashboards";
+/// Most dashboards one server may be joined to.
+pub const MOST_DASHBOARDS: usize = 8;
+
+/// One dashboard this server is joined to.
+#[derive(Clone)]
+struct Registration {
+    /// Short id from the dashboard's key: the same dashboard always has the same id.
+    id: String,
+    config: AgentConfig,
+    /// Its settings file and its connection-state file.
+    path: std::path::PathBuf,
+    state: std::path::PathBuf,
+    /// The first dashboard (`agent.json`), the one every version reads.
+    first: bool,
+}
+
+/// The id of the dashboard with this key (hex), shown and typed as `--id`.
+fn dashboard_id(hub_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(b"eztunnel dashboard id\0").chain_update(hub_key.trim().to_ascii_lowercase().as_bytes()).finalize();
+    digest[..5].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn extra_dir(dir: &Path) -> std::path::PathBuf {
+    dir.join(EXTRA_DIR)
+}
+
+/// Every dashboard this server is joined to: the first one, then the others by id. A file that
+/// cannot be read is skipped (and said so): the other dashboards keep working.
+fn registrations(dir: &Path) -> Vec<Registration> {
+    let read = |path: &Path| -> Option<AgentConfig> {
+        let text = std::fs::read_to_string(path).ok()?;
+        match serde_json::from_str::<AgentConfig>(&text) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                eprintln!("agent: {} is unreadable ({error}); that dashboard is left out", path.display());
+                None
+            }
+        }
+    };
+    let mut all = Vec::new();
+    if let Some(config) = read(&config_path(dir)) {
+        all.push(Registration { id: dashboard_id(&config.hub_key), config, path: config_path(dir), state: dir.join(LINK_FILE), first: true });
+    }
+    let mut extra: Vec<std::path::PathBuf> = std::fs::read_dir(extra_dir(dir))
+        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !p.to_string_lossy().ends_with(".link.json")).collect())
+        .unwrap_or_default();
+    extra.sort();
+    for path in extra {
+        if let Some(config) = read(&path) {
+            let id = dashboard_id(&config.hub_key);
+            if all.iter().any(|r: &Registration| r.id == id) {
+                continue;
+            }
+            let state = path.with_extension("link.json");
+            all.push(Registration { id, config, path, state, first: false });
+        }
+    }
+    all
+}
+
+/// A dashboard this server is joined to, for status screens.
+#[derive(Clone, Debug)]
+pub struct Joined {
+    pub id: String,
+    /// `host:port` of the dashboard.
+    pub address: String,
+    pub paused: bool,
+    pub state: Option<LinkState>,
+}
+
+fn address_of(config: &AgentConfig) -> String {
+    let host = if config.host.contains(':') { format!("[{}]", config.host) } else { config.host.clone() };
+    format!("{host}:{}", config.port)
+}
+
+/// Every dashboard this server is joined to, with its connection state.
+pub fn joined_all(dir: &Path) -> Vec<Joined> {
+    registrations(dir)
+        .into_iter()
+        .map(|r| Joined { id: r.id, address: address_of(&r.config), paused: r.config.paused, state: read_state(&r.state) })
+        .collect()
 }
 
 /// One line for the state, and one per way that failed.
-pub fn state_lines(dir: &Path) -> Vec<String> {
-    let Some(state) = link_state(dir) else { return Vec::new() };
-    let address = joined(dir).unwrap_or_default();
+pub fn joined_lines(joined: &Joined) -> Vec<String> {
+    if joined.paused {
+        return vec!["paused (eztunnel agent resume --id ".to_string() + &joined.id + " to connect again)"];
+    }
+    let Some(state) = &joined.state else { return Vec::new() };
     let mut lines = Vec::new();
     match (state.connected, state.route) {
         (true, Some(route)) => lines.push(format!("connected over {} since {}", route.describe(), super::acme::utc_text(state.since))),
@@ -380,42 +486,90 @@ pub fn state_lines(dir: &Path) -> Vec<String> {
             state.ended.as_ref().map(|why| format!(" ({why})")).unwrap_or_default()
         )),
     }
-    lines.extend(state.failures.iter().map(|failure| format!("did not work: {}", failure.explain(&address))));
+    lines.extend(state.failures.iter().map(|failure| format!("did not work: {}", failure.explain(&joined.address))));
     lines
 }
 
-/// `eztunnel agent status`.
-pub fn status(dir: &Path) -> Result<()> {
-    match joined(dir) {
-        None => println!("This server is not joined to a dashboard."),
-        Some(hub) => {
-            println!("Joined to the dashboard at {hub}.");
-            let lines = state_lines(dir);
-            if lines.is_empty() {
-                println!("The agent has not reported its connection yet (is the {UNIT} service running?).");
-            }
-            for line in lines {
-                println!("{line}");
-            }
+/// The first dashboard's state in words (kept for callers from before several dashboards).
+pub fn state_lines(dir: &Path) -> Vec<String> {
+    joined_all(dir).first().map(joined_lines).unwrap_or_default()
+}
+
+/// `eztunnel agent status` (`id`: one dashboard only).
+pub fn status(dir: &Path, id: Option<&str>) -> Result<()> {
+    let all = joined_all(dir);
+    if all.is_empty() {
+        println!("This server is not joined to a dashboard.");
+        return Ok(());
+    }
+    let shown: Vec<&Joined> = match id {
+        Some(id) => vec![find(&all, id)?],
+        None => all.iter().collect(),
+    };
+    if all.len() > 1 && id.is_none() {
+        println!("Joined to {} dashboards.", all.len());
+    }
+    for joined in shown {
+        println!("Dashboard {} at {}:", joined.id, joined.address);
+        let lines = joined_lines(joined);
+        if lines.is_empty() {
+            println!("  The agent has not reported this connection yet (is the {UNIT} service running?).");
+        }
+        for line in lines {
+            println!("  {line}");
         }
     }
     Ok(())
+}
+
+/// `eztunnel agent list`: one line per dashboard.
+pub fn list(dir: &Path) -> Result<()> {
+    let all = joined_all(dir);
+    if all.is_empty() {
+        println!("This server is not joined to a dashboard. Join one with: eztunnel agent join CODE");
+        return Ok(());
+    }
+    println!("{:<12} {:<28} STATE", "ID", "DASHBOARD");
+    for joined in &all {
+        let state = if joined.paused {
+            "paused".to_string()
+        } else {
+            match &joined.state {
+                Some(s) if s.connected => format!("connected ({})", s.route.map_or("?", Route::word)),
+                Some(_) => "not connected".to_string(),
+                None => "waiting for the agent".to_string(),
+            }
+        };
+        println!("{:<12} {:<28} {state}", joined.id, joined.address);
+    }
+    Ok(())
+}
+
+/// The dashboard `id` names (its full id, or a beginning only one id has).
+fn find<'a>(all: &'a [Joined], id: &str) -> Result<&'a Joined> {
+    let id = id.trim().to_ascii_lowercase();
+    let matching: Vec<&Joined> = all.iter().filter(|j| !id.is_empty() && j.id.starts_with(&id)).collect();
+    match matching.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no dashboard with the id {id}; see `eztunnel agent list`"),
+        _ => bail!("more than one dashboard starts with {id}; type more of its id"),
+    }
 }
 
 fn config_path(dir: &Path) -> std::path::PathBuf {
     dir.join(CONFIG_FILE)
 }
 
-/// The dashboard this server is joined to (`host:port`), if it is joined to one.
+/// The first dashboard this server is joined to (`host:port`), if it is joined to one.
+#[cfg(test)]
 pub fn joined(dir: &Path) -> Option<String> {
-    let config: AgentConfig = serde_json::from_str(&std::fs::read_to_string(config_path(dir)).ok()?).ok()?;
-    let host = if config.host.contains(':') { format!("[{}]", config.host) } else { config.host };
-    Some(format!("{host}:{}", config.port))
+    registrations(dir).first().map(|r| address_of(&r.config))
 }
 
 /// `route` and `failures` tell the dashboard how this server reached it and which ways did not
-/// work; a dashboard from before them ignores both.
-fn hello(route: Route, failures: &[Failure], address: &str) -> Value {
+/// work; `dashboards` how many dashboards manage this server. A dashboard from before them
+/// ignores them.
+fn hello(route: Route, failures: &[Failure], address: &str, dashboards: usize) -> Value {
     json!({
         "type": "hello",
         "version": env!("CARGO_PKG_VERSION"),
@@ -423,24 +577,78 @@ fn hello(route: Route, failures: &[Failure], address: &str) -> Value {
         "host": super::host::hostname(),
         "route": route.word(),
         "route_failed": failures.iter().map(|failure| json!({"route": failure.route.word(), "stage": failure.stage, "why": failure.explain(address)})).collect::<Vec<_>>(),
+        "dashboards": dashboards,
     })
 }
 
 /// Admits this server to a dashboard with a join code, then installs and starts the agent service.
+/// A server already joined to other dashboards stays joined to them: this one is added.
 pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
     ensure!(crate::manager::store::is_root(), "the agent manages system services; run it as root");
     let code = JoinCode::decode(code)?;
+    let added = add(&code, dir, |line| println!("{line}")).await?;
+    if added.others == 0 {
+        println!("This server joined the dashboard (id {}).", added.id);
+    } else {
+        println!("This server joined the dashboard (id {}). It stays joined to its other {} dashboard(s).", added.id, added.others);
+    }
+    if install_service {
+        let running_before = super::service::active(UNIT);
+        install(dir)?;
+        if running_before {
+            // A running agent picks the new dashboard up by itself within seconds; one from before
+            // this version does not, and is restarted (its other links reconnect at once).
+            let picked_up = (0..30).any(|_| {
+                std::thread::sleep(Duration::from_millis(500));
+                added.state.exists()
+            });
+            if !picked_up {
+                let _ = std::process::Command::new("systemctl").args(["restart", UNIT]).status();
+                println!("The agent restarted to connect to the new dashboard.");
+            }
+        }
+        println!("The agent service runs and starts with the server ({UNIT}).");
+    } else {
+        println!("Start it with: eztunnel agent run --config-dir {}", dir.display());
+    }
+    Ok(())
+}
+
+/// What `add` did.
+#[derive(Debug)]
+struct Added {
+    id: String,
+    /// The new dashboard's connection-state file (written once the agent connects to it).
+    state: std::path::PathBuf,
+    /// Dashboards this server was already joined to.
+    others: usize,
+}
+
+/// The join itself: checks the code against the dashboards already joined, admits this server
+/// with a key of its own for this dashboard, and saves it beside the others. `say` hears progress.
+async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added> {
+    let existing = registrations(dir);
+    let id = dashboard_id(&hex::encode(code.hub_key));
+    let same = existing.iter().find(|r| r.id == id);
+    // A dashboard that removed this server does not know its key any more: a new code starts over.
+    let replaced = same.filter(|r| read_state(&r.state).is_some_and(|s| s.removed));
+    if let Some(same) = same.filter(|_| replaced.is_none()) {
+        bail!(
+            "this server is already joined to this dashboard ({}, id {id}). To join it again, first run `eztunnel agent leave --id {id}`",
+            address_of(&same.config)
+        );
+    }
     ensure!(
-        !config_path(dir).exists(),
-        "this server is already joined to a dashboard; run `eztunnel agent leave` first"
+        replaced.is_some() || existing.len() < MOST_DASHBOARDS,
+        "this server is already joined to {MOST_DASHBOARDS} dashboards, the most it can be; leave one first (`eztunnel agent list`)"
     );
     let (private, _) = link::generate_keypair()?;
     let address = code.address();
-    println!("Connecting to the dashboard at {address} …");
+    say(format!("Connecting to the dashboard at {address} …"));
     let mut failures = Vec::new();
     let opened = open_any(&code.host, code.port, &private, &code.hub_key, None, &mut failures, |route, failed| match failed {
-        None if route != Route::Tls => println!("Trying {} …", route.describe()),
-        Some(failure) => println!("  {}", failure.explain(&address)),
+        None if route != Route::Tls => say(format!("Trying {} …", route.describe())),
+        Some(failure) => say(format!("  {}", failure.explain(&address))),
         None => {}
     })
     .await;
@@ -451,11 +659,12 @@ pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
         );
     };
     if route != Route::Tls {
-        println!("Connected over {}.", route.describe());
+        say(format!("Connected over {}.", route.describe()));
     }
+    let others = existing.len() - usize::from(replaced.is_some());
     let name = super::host::hostname();
     writer
-        .send(&json!({"type": "join", "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address)}))
+        .send(&json!({"type": "join", "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address, others + 1)}))
         .await?;
     let answer = reader.recv().await.context("the dashboard closed the connection")?;
     match answer["type"].as_str() {
@@ -471,16 +680,22 @@ pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
         private: hex::encode(private),
         name,
         route: Some(route),
+        paused: false,
     };
-    super::write_private(&config_path(dir), &serde_json::to_vec_pretty(&config)?)?;
-    println!("This server joined the dashboard.");
-    if install_service {
-        install(dir)?;
-        println!("The agent service runs now and starts with the server ({UNIT}).");
+    // The first dashboard goes where every version reads it; the others beside it.
+    let (path, state) = if let Some(old) = replaced {
+        // The old state goes first: the new one shows that the agent picked this join up.
+        let _ = std::fs::remove_file(&old.state);
+        (old.path.clone(), old.state.clone())
+    } else if existing.is_empty() {
+        (config_path(dir), dir.join(LINK_FILE))
     } else {
-        println!("Start it with: eztunnel agent run --config-dir {}", dir.display());
-    }
-    Ok(())
+        super::create_private_dir(&extra_dir(dir))?;
+        let path = extra_dir(dir).join(format!("{id}.json"));
+        (path.clone(), path.with_extension("link.json"))
+    };
+    super::write_private(&path, &serde_json::to_vec_pretty(&config)?)?;
+    Ok(Added { id, state, others })
 }
 
 fn install(dir: &Path) -> Result<()> {
@@ -499,37 +714,250 @@ fn install(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stops the agent service and forgets the dashboard. Tunnels on this server keep running.
-pub fn leave(dir: &Path) -> Result<()> {
-    ensure!(crate::manager::store::is_root(), "run it as root");
+/// Stops the agent service and forgets every dashboard. Tunnels on this server keep running.
+fn leave_everything(dir: &Path) {
     let _ = std::process::Command::new("systemctl").args(["disable", "--now", "--quiet", UNIT]).status();
     let _ = std::fs::remove_file(format!("/etc/systemd/system/{UNIT}"));
     let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+    for registration in registrations(dir) {
+        let _ = std::fs::remove_file(&registration.path);
+        let _ = std::fs::remove_file(&registration.state);
+    }
     let _ = std::fs::remove_file(dir.join(LINK_FILE));
     // What a write interrupted by the stop above leaves behind.
     let _ = std::fs::remove_file(dir.join(LINK_FILE).with_extension("tmp"));
-    match std::fs::remove_file(config_path(dir)) {
-        Ok(()) => println!("This server left its dashboard. Its tunnels keep running."),
-        Err(_) => println!("This server was not joined to a dashboard."),
+    let _ = std::fs::remove_dir_all(extra_dir(dir));
+}
+
+/// What leaving does.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Every dashboard goes (and the agent with them).
+    Everything { count: usize },
+    /// One went; `remaining` stay.
+    One { id: String, address: String, remaining: usize },
+}
+
+/// The files part of leaving: forgets one dashboard (`id`) and keeps the others; when that is all
+/// of them, or `all`, says so and leaves the rest to the caller (which also stops the agent).
+fn forget(dir: &Path, id: Option<&str>, all: bool) -> Result<Left> {
+    let registrations = registrations(dir);
+    if all || registrations.len() <= 1 && (id.is_none() || registrations.is_empty()) {
+        return Ok(Left::Everything { count: registrations.len() });
+    }
+    let Some(id) = id else {
+        bail!(
+            "this server is joined to {} dashboards; say which one to leave: eztunnel agent leave --id ID (see `eztunnel agent list`), or --all",
+            registrations.len()
+        )
+    };
+    let joined: Vec<Joined> = registrations.iter().map(|r| Joined { id: r.id.clone(), address: address_of(&r.config), paused: r.config.paused, state: None }).collect();
+    let chosen = find(&joined, id)?.id.clone();
+    if registrations.len() == 1 {
+        return Ok(Left::Everything { count: 1 });
+    }
+    let gone = registrations.iter().find(|r| r.id == chosen).expect("found above");
+    std::fs::remove_file(&gone.path).with_context(|| format!("remove {}", gone.path.display()))?;
+    let _ = std::fs::remove_file(&gone.state);
+    if gone.first {
+        // Another dashboard becomes the first, where every version of the agent looks.
+        if let Some(next) = registrations.iter().find(|r| !r.first) {
+            std::fs::rename(&next.path, config_path(dir)).context("move the next dashboard into place")?;
+            let _ = std::fs::rename(&next.state, dir.join(LINK_FILE));
+        }
+    }
+    Ok(Left::One { id: chosen, address: address_of(&gone.config), remaining: registrations.len() - 1 })
+}
+
+/// Forgets one dashboard (`id`), or the only one, or (`all`) every one. The agent keeps the
+/// others and notices within seconds; with none left it stops. Tunnels on this server keep running.
+pub fn leave(dir: &Path, id: Option<&str>, all: bool) -> Result<()> {
+    ensure!(crate::manager::store::is_root(), "run it as root");
+    match forget(dir, id, all)? {
+        Left::Everything { count } => {
+            // Settings that cannot be read still go, as before.
+            let had = count > 0 || config_path(dir).exists();
+            leave_everything(dir);
+            println!(
+                "{}",
+                match count {
+                    _ if !had => "This server was not joined to a dashboard.".to_string(),
+                    0 | 1 => "This server left its dashboard. Its tunnels keep running.".to_string(),
+                    many => format!("This server left all {many} dashboards. Its tunnels keep running."),
+                }
+            );
+        }
+        Left::One { id, address, remaining } => {
+            println!("This server left the dashboard at {address} ({id}). It stays joined to the other {remaining}. Its tunnels keep running.");
+        }
     }
     Ok(())
 }
 
-/// The agent service: keeps the link open, reconnecting with a growing wait (1 s to 60 s). Every
-/// reconnect tries the way that worked last time first and then the others, so a route that
-/// starts blocking one kind of traffic is left by itself.
+/// `eztunnel agent pause/resume --id ID`: stops or starts connecting to one dashboard.
+pub fn set_paused(dir: &Path, id: &str, paused: bool) -> Result<()> {
+    ensure!(crate::manager::store::is_root(), "run it as root");
+    mark_paused(dir, id, paused)
+}
+
+fn mark_paused(dir: &Path, id: &str, paused: bool) -> Result<()> {
+    let registrations = registrations(dir);
+    let joined: Vec<Joined> = registrations.iter().map(|r| Joined { id: r.id.clone(), address: address_of(&r.config), paused: r.config.paused, state: None }).collect();
+    let chosen = find(&joined, id)?.id.clone();
+    let registration = registrations.iter().find(|r| r.id == chosen).expect("found above");
+    let mut config = registration.config.clone();
+    config.paused = paused;
+    super::write_private(&registration.path, &serde_json::to_vec_pretty(&config)?)?;
+    println!(
+        "{} the dashboard {} ({chosen}). The agent {} within seconds.",
+        if paused { "Paused" } else { "Resumed" },
+        address_of(&config),
+        if paused { "disconnects from it" } else { "connects to it again" }
+    );
+    Ok(())
+}
+
+/// Server snapshots, sampled once for every dashboard: each link sends the newest one, and
+/// `connected` counts the links up now. Nothing is sampled while none is.
+#[derive(Clone)]
+struct Snapshots {
+    latest: tokio::sync::watch::Receiver<Option<Arc<Value>>>,
+    connected: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many dashboards this server is joined to now (a link tells its dashboard when it changes).
+    dashboards: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one connected link while it lives.
+struct Connected(Arc<std::sync::atomic::AtomicUsize>);
+impl Connected {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sample_for_all<S: Source + 'static>(make: fn() -> Result<S>) -> Snapshots {
+    let (sender, latest) = tokio::sync::watch::channel::<Option<Arc<Value>>>(None);
+    let connected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let links = connected.clone();
+    tokio::spawn(async move {
+        let mut source: Option<S> = None;
+        loop {
+            if sender.is_closed() {
+                return;
+            }
+            if links.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                let current = match source.take() {
+                    Some(source) => Ok(source),
+                    None => tokio::task::spawn_blocking(make).await.map_err(anyhow::Error::from).and_then(|r| r),
+                };
+                if let Ok(mut current) = current {
+                    if let Ok((back, snapshot)) = tokio::task::spawn_blocking(move || {
+                        let snapshot = current.sample();
+                        (current, snapshot)
+                    })
+                    .await
+                    {
+                        source = Some(back);
+                        sender.send_replace(Some(Arc::new(json!({"type": "snapshot", "snapshot": snapshot}))));
+                    }
+                }
+            } else if sender.borrow().is_some() {
+                // Old by the time a dashboard is back: its link waits for the next one.
+                sender.send_replace(None);
+            }
+            tokio::time::sleep(SNAPSHOT_EVERY).await;
+        }
+    });
+    Snapshots { latest, connected, dashboards: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+}
+
+/// The agent service: keeps a link open to every dashboard this server is joined to, each on
+/// its own (one slow or unreachable dashboard never holds another up). The list of dashboards
+/// is read again every few seconds, so joining, leaving, pausing and resuming one takes effect
+/// without touching the others.
 pub async fn run(dir: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(config_path(dir)).context("this server has not joined a dashboard; run `eztunnel agent join CODE`")?;
-    let mut config: AgentConfig = serde_json::from_str(&text).context("unreadable agent configuration")?;
-    let private: [u8; 32] = hex::decode(&config.private)?.try_into().map_err(|_| anyhow::anyhow!("key size"))?;
-    let hub_key: [u8; 32] = hex::decode(&config.hub_key)?.try_into().map_err(|_| anyhow::anyhow!("key size"))?;
+    run_with(dir, LocalSource::new).await
+}
+
+async fn run_with<S: Source + 'static>(dir: &Path, make: fn() -> Result<S>) -> Result<()> {
+    ensure!(
+        !registrations(dir).is_empty() || config_path(dir).exists(),
+        "this server has not joined a dashboard; run `eztunnel agent join CODE`"
+    );
+    let files = Arc::new(Files::start());
+    let snapshots = sample_for_all(make);
+    // id → (what the link was started with, its task, where its state goes).
+    let mut links: std::collections::HashMap<String, (String, tokio::task::JoinHandle<()>, StatePath)> = Default::default();
+    loop {
+        let registrations = registrations(dir);
+        let count = registrations.len();
+        snapshots.dashboards.store(count, std::sync::atomic::Ordering::Relaxed);
+        let mut wanted: std::collections::HashMap<String, (String, Registration)> = Default::default();
+        for registration in registrations.into_iter().filter(|r| !r.config.paused) {
+            // Not the file's place: it moves when the first dashboard is left, and the link stays.
+            let key = format!("{}|{}|{}|{}", registration.config.host, registration.config.port, registration.config.hub_key, registration.config.private);
+            wanted.insert(registration.id.clone(), (key, registration));
+        }
+        links.retain(|id, (key, task, _)| {
+            let keep = wanted.get(id).is_some_and(|(wanted_key, _)| wanted_key == key) && !task.is_finished();
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        for (id, (key, registration)) in wanted {
+            if let Some((_, _, place)) = links.get(&id) {
+                let mut place = place.lock().unwrap();
+                if *place != registration.state {
+                    // A state written since the move is newer than the one that moved.
+                    let _ = std::fs::rename(&*place, &registration.state);
+                    *place = registration.state;
+                }
+                continue;
+            }
+            let place: StatePath = Arc::new(std::sync::Mutex::new(registration.state.clone()));
+            let task = tokio::spawn(keep_linked(registration, place.clone(), files.clone(), snapshots.clone()));
+            links.insert(id, (key, task, place));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Where a link writes its state: it changes when its dashboard becomes the first one.
+type StatePath = Arc<std::sync::Mutex<std::path::PathBuf>>;
+
+/// One dashboard's link, reconnecting with a growing wait (1 s to 60 s). Every reconnect tries
+/// the way that worked last time first and then the others, so a route that a filter starts
+/// blocking moves to another way by itself. A dashboard that removed this server is asked again
+/// only every 30 minutes.
+async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Files>, snapshots: Snapshots) {
+    let Registration { id, config, path, state, .. } = registration;
+    let before = read_state(&state).unwrap_or_default();
+    // Settings written by a version that kept the way there still say it.
+    let mut way = before.way.or(config.route);
+    let mut removed = before.removed;
+    let tell = |state: LinkState| files.put(place.lock().unwrap().clone(), &state);
+    let keys = (|| -> Result<([u8; 32], [u8; 32])> {
+        let private: [u8; 32] = hex::decode(&config.private)?.try_into().map_err(|_| anyhow::anyhow!("key size"))?;
+        let hub_key: [u8; 32] = hex::decode(&config.hub_key)?.try_into().map_err(|_| anyhow::anyhow!("key size"))?;
+        Ok((private, hub_key))
+    })();
+    let Ok((private, hub_key)) = keys else {
+        eprintln!("agent: the keys in {} are unreadable; that dashboard is left out", path.display());
+        return;
+    };
     let address = shown(&config.host, config.port);
-    let files = Files::start();
     let mut wait = Duration::from_secs(1);
     loop {
         let started = std::time::Instant::now();
         let mut failures = Vec::new();
-        let opened = open_any(&config.host, config.port, &private, &hub_key, config.route, &mut failures, |_, failed| {
+        let opened = open_any(&config.host, config.port, &private, &hub_key, way, &mut failures, |_, failed| {
             if let Some(failure) = failed {
                 eprintln!("agent: {}", failure.explain(&address));
             }
@@ -537,33 +965,68 @@ pub async fn run(dir: &Path) -> Result<()> {
         .await;
         match opened {
             Some(((reader, writer), route)) => {
-                eprintln!("agent: connected over {}", route.describe());
-                if config.route != Some(route) {
-                    config.route = Some(route);
-                    // Only the remembered way changes; a failed write costs one search next time.
-                    files.put(config_path(dir), &config);
-                }
-                files.state(dir, &LinkState { connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None });
-                let ended = serve(reader, writer, hello(route, &failures, &address)).await;
-                let why = ended.err().map_or("closed".into(), |e| format!("{e:#}"));
-                eprintln!("agent link ended: {why}");
-                files.state(dir, &LinkState { connected: false, route: Some(route), since: super::now(), failures, ended: Some(why) });
+                eprintln!("agent: connected to {address} over {}", route.describe());
+                way = Some(route);
+                removed = false;
+                tell(LinkState { connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None, way, removed });
+                let dashboards = snapshots.dashboards.load(std::sync::atomic::Ordering::Relaxed).max(1);
+                let ended = serve(reader, writer, hello(route, &failures, &address, dashboards), snapshots.clone()).await;
+                let why = match ended {
+                    Ok(()) => "closed".to_string(),
+                    Err(error) if error.downcast_ref::<Removed>().is_some() => {
+                        removed = true;
+                        format!("{error:#}; join it again with a new code, or leave it: eztunnel agent leave --id {id}")
+                    }
+                    Err(error) => format!("{error:#}"),
+                };
+                eprintln!("agent link to {address} ended: {why}");
+                tell(LinkState { connected: false, route: Some(route), since: super::now(), failures, ended: Some(why), way, removed });
             }
-            None => files.state(dir, &LinkState { connected: false, route: None, since: super::now(), failures, ended: None }),
+            None => tell(LinkState { connected: false, route: None, since: super::now(), failures, ended: None, way, removed }),
         }
         if started.elapsed() > Duration::from_secs(60) {
             wait = Duration::from_secs(1);
+        }
+        if removed {
+            tokio::time::sleep(Duration::from_secs(1800)).await;
+            continue;
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(60));
     }
 }
 
-async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, hello: Value) -> Result<()> {
+/// Ends the tasks a link started when the link ends, including when the link itself is stopped
+/// from outside (leaving or pausing its dashboard): a writer left behind would keep the old link
+/// open and the dashboard would still see the server.
+#[derive(Default)]
+struct EndWithLink(Vec<tokio::task::AbortHandle>);
+impl Drop for EndWithLink {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// The dashboard no longer knows this server: it was removed there.
+#[derive(Debug)]
+struct Removed;
+impl std::fmt::Display for Removed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the dashboard removed this server")
+    }
+}
+impl std::error::Error for Removed {}
+
+async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, hello: Value, snapshots: Snapshots) -> Result<()> {
     let welcome = tokio::time::timeout(Duration::from_secs(15), async {
         writer.send(&hello).await?;
         reader.recv().await
     }).await.context("the dashboard welcome timed out")??;
+    if welcome["type"] == "refused" && welcome["code"] == "removed" {
+        return Err(Removed.into());
+    }
     ensure!(welcome["type"] == "welcome", "the dashboard did not accept this server: {}", welcome["reason"]);
     // A dashboard that promises a heartbeat is silent only when the route stopped carrying the
     // link: end it after three missed ones so the next search can find another way.
@@ -576,31 +1039,38 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
         }
         Ok::<(), anyhow::Error>(())
     });
+    let mut ends = EndWithLink(vec![writing.abort_handle()]);
     let snapshots = {
         let out = out_tx.clone();
+        // The snapshots sampled for every dashboard: the newest one goes out, an older one that a
+        // slow link did not take yet is skipped.
+        let Snapshots { mut latest, connected, dashboards } = snapshots;
+        let mut told = hello.clone();
         tokio::spawn(async move {
-            let mut source = match tokio::task::spawn_blocking(LocalSource::new).await {
-                Ok(Ok(source)) => source,
-                _ => return,
-            };
+            let _counted = Connected::new(&connected);
             loop {
-                let (back, snapshot) = match tokio::task::spawn_blocking(move || {
-                    let snapshot = source.sample();
-                    (source, snapshot)
-                })
-                .await
+                // Joined to more or fewer dashboards since this link said hello: say it again
+                // (a dashboard keeps the newest hello it heard).
+                let now = dashboards.load(std::sync::atomic::Ordering::Relaxed);
+                if now > 0 && told["dashboards"] != now {
+                    told["dashboards"] = json!(now);
+                    if out.send(told.clone()).await.is_err() {
+                        return;
+                    }
+                }
+                let newest = latest.borrow_and_update().clone();
+                if let Some(message) = newest
+                    && out.send((*message).clone()).await.is_err()
                 {
-                    Ok(pair) => pair,
-                    Err(_) => return,
-                };
-                source = back;
-                if out.send(json!({"type": "snapshot", "snapshot": snapshot})).await.is_err() {
                     return;
                 }
-                tokio::time::sleep(SNAPSHOT_EVERY).await;
+                if latest.changed().await.is_err() {
+                    return;
+                }
             }
         })
     };
+    ends.0.push(snapshots.abort_handle());
     let mut follows: std::collections::HashMap<u64, tokio::task::JoinHandle<()>> = Default::default();
     let result = loop {
         let incoming = tokio::select! {
@@ -633,6 +1103,7 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
                 let answer = match started {
                     Ok(mut log) => {
                         let out = out_tx.clone();
+                        ends.0.retain(|task| !task.is_finished());
                         follows.insert(stream, tokio::spawn(async move {
                             while let Some((line, cursor)) = log.next_line().await {
                                 if out.send(json!({"type": "log_line", "stream": stream, "line": line, "cursor": cursor})).await.is_err() {
@@ -640,6 +1111,9 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
                                 }
                             }
                         }));
+                        if let Some(task) = follows.get(&stream) {
+                            ends.0.push(task.abort_handle());
+                        }
                         json!({"type": "response", "id": request["id"], "ok": true, "result": null})
                     }
                     Err(error) => json!({"type": "response", "id": request["id"], "ok": false, "error": format!("{error:#}")}),
@@ -727,7 +1201,7 @@ mod tests {
         let Ok((_reader, mut writer)) = open(Route::Tcp, "127.0.0.1", port, &agent_private, &hub_public).await else {
             panic!("the plain TCP way did not connect");
         };
-        writer.send(&hello(Route::Tcp, &[], "127.0.0.1")).await.unwrap();
+        writer.send(&hello(Route::Tcp, &[], "127.0.0.1", 1)).await.unwrap();
         let (message, key) = hub.await.unwrap();
         assert_eq!((message["route"].as_str(), key), (Some("tcp"), agent_public));
     }
@@ -747,7 +1221,7 @@ mod tests {
         let Ok((_reader, mut writer)) = open(Route::Kcp, "127.0.0.1", port, &agent_private, &hub_public).await else {
             panic!("the KCP way did not connect");
         };
-        writer.send(&hello(Route::Kcp, &[], "127.0.0.1")).await.unwrap();
+        writer.send(&hello(Route::Kcp, &[], "127.0.0.1", 1)).await.unwrap();
         let (message, key) = hub.await.unwrap();
         assert_eq!((message["route"].as_str(), key), (Some("kcp"), agent_public));
     }
@@ -790,6 +1264,8 @@ mod tests {
             since: 1_700_000_000,
             failures: vec![Failure { route: Route::Tls, stage: "tls".into(), error: "Connection reset by peer".into(), at: 1_700_000_000 }],
             ended: None,
+            way: Some(Route::Tcp),
+            removed: false,
         };
         write_state(dir.path(), &state);
         assert_eq!(link_state(dir.path()), Some(state));
@@ -800,5 +1276,229 @@ mod tests {
         for request in [json!({"op": "shell", "cmd": "id"}), json!({"op": "act", "name": "x", "action": "delete"}), json!({})] {
             assert!(answer(&request).is_err(), "{request}");
         }
+    }
+
+    fn joined_config(dir: &Path, hub: u8, first: bool) -> String {
+        let config = AgentConfig {
+            host: format!("198.51.100.{hub}"),
+            port: 40_000,
+            hub_key: hex::encode([hub; 32]),
+            private: hex::encode([7u8; 32]),
+            name: "frankfurt".into(),
+            route: None,
+            paused: false,
+        };
+        let path = if first {
+            config_path(dir)
+        } else {
+            std::fs::create_dir_all(extra_dir(dir)).unwrap();
+            extra_dir(dir).join(format!("{}.json", dashboard_id(&config.hub_key)))
+        };
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        dashboard_id(&config.hub_key)
+    }
+
+    #[test]
+    fn several_dashboards_are_kept_and_left_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        assert_eq!(forget(dir, None, false).unwrap(), Left::Everything { count: 0 });
+        let a = joined_config(dir, 10, true);
+        let b = joined_config(dir, 20, false);
+        let c = joined_config(dir, 30, false);
+        assert_eq!(a, dashboard_id(&hex::encode([10u8; 32])), "the id comes from the dashboard's key");
+        let all = joined_all(dir);
+        assert_eq!(all.iter().map(|j| j.id.clone()).collect::<Vec<_>>()[0], a, "the first dashboard comes first");
+        assert_eq!(all.len(), 3);
+        assert_eq!(joined(dir).as_deref(), Some("198.51.100.10:40000"));
+        // A damaged file leaves only its own dashboard out.
+        std::fs::write(extra_dir(dir).join("broken.json"), b"{not json").unwrap();
+        assert_eq!(joined_all(dir).len(), 3);
+        // The same dashboard twice (a copied file) counts once.
+        std::fs::copy(extra_dir(dir).join(format!("{b}.json")), extra_dir(dir).join("copy.json")).unwrap();
+        assert_eq!(joined_all(dir).len(), 3);
+        std::fs::remove_file(extra_dir(dir).join("copy.json")).unwrap();
+        // With several, leaving needs an id (or all).
+        assert!(forget(dir, None, false).unwrap_err().to_string().contains("--id"));
+        assert!(forget(dir, Some("zz"), false).is_err(), "an id no dashboard has");
+        assert_eq!(forget(dir, None, true).unwrap(), Left::Everything { count: 3 }, "all: the caller removes everything");
+        // Leaving one by the start of its id keeps the others untouched.
+        let left = forget(dir, Some(&b[..4]), false).unwrap();
+        assert_eq!(left, Left::One { id: b.clone(), address: "198.51.100.20:40000".into(), remaining: 2 });
+        assert_eq!(joined_all(dir).iter().map(|j| j.id.clone()).collect::<Vec<_>>(), [a.clone(), c.clone()]);
+        // Leaving the first moves the next one into its place, where every version looks.
+        std::fs::write(dir.join(LINK_FILE), b"{}").unwrap();
+        assert!(matches!(forget(dir, Some(&a), false).unwrap(), Left::One { remaining: 1, .. }));
+        assert_eq!(joined_all(dir).iter().map(|j| j.id.clone()).collect::<Vec<_>>(), [c.clone()]);
+        assert_eq!(joined(dir).as_deref(), Some("198.51.100.30:40000"));
+        assert!(!extra_dir(dir).join(format!("{c}.json")).exists());
+        // The last one: everything goes, and the agent with it.
+        assert_eq!(forget(dir, None, false).unwrap(), Left::Everything { count: 1 });
+        assert_eq!(forget(dir, Some(&c), false).unwrap(), Left::Everything { count: 1 });
+    }
+
+    #[test]
+    fn a_dashboard_can_be_paused_and_resumed_without_touching_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let a = joined_config(dir, 10, true);
+        let b = joined_config(dir, 20, false);
+        mark_paused(dir, &b, true).unwrap();
+        let all = joined_all(dir);
+        assert_eq!(all.iter().map(|j| (j.id.clone(), j.paused)).collect::<Vec<_>>(), [(a.clone(), false), (b.clone(), true)]);
+        assert!(joined_lines(&all[1])[0].starts_with("paused"));
+        mark_paused(dir, &b, false).unwrap();
+        assert!(joined_all(dir).iter().all(|j| !j.paused));
+        // Settings from before pausing existed still load (no `paused` field).
+        let old: AgentConfig = serde_json::from_str(r#"{"host":"h","port":1,"hub_key":"00","private":"00","name":"a"}"#).unwrap();
+        assert!(!old.paused);
+        assert!(!serde_json::to_string(&old).unwrap().contains("paused"), "not written unless set");
+    }
+
+    /// A dashboard on a local TCP port: every connection is an agent link.
+    async fn dashboard_at(dir: &Path) -> (Arc<super::super::fleet::Fleet>, u16) {
+        let fleet = super::super::fleet::Fleet::open(dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hub = fleet.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    let _ = hub.serve(stream, |_, _| {}).await;
+                });
+            }
+        });
+        (fleet, port)
+    }
+
+    fn online(fleet: &super::super::fleet::Fleet) -> bool {
+        fleet.servers().first().is_some_and(|s| s["online"] == true)
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_agent_stays_linked_to_two_dashboards_and_leaves_one_alone() {
+        let (hub_a, hub_b, agent) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, port_a) = dashboard_at(hub_a.path()).await;
+        let (b, port_b) = dashboard_at(hub_b.path()).await;
+        let dir = agent.path().to_path_buf();
+        // Join both: the second is added beside the first, with a key of its own.
+        let code_a = JoinCode::decode(&a.join_code("127.0.0.1", port_a).unwrap().0).unwrap();
+        let added_a = add(&code_a, &dir, |_| {}).await.unwrap();
+        assert_eq!(added_a.others, 0);
+        assert!(add(&code_a, &dir, |_| {}).await.unwrap_err().to_string().contains("already joined to this dashboard"));
+        let code_b = JoinCode::decode(&b.join_code("127.0.0.1", port_b).unwrap().0).unwrap();
+        let added_b = add(&code_b, &dir, |_| {}).await.unwrap();
+        assert_eq!(added_b.others, 1);
+        let registrations = registrations(&dir);
+        assert_eq!(registrations.len(), 2);
+        assert_ne!(registrations[0].config.private, registrations[1].config.private, "a key of its own for each dashboard");
+        assert!(config_path(&dir).exists() && extra_dir(&dir).join(format!("{}.json", added_b.id)).exists());
+
+        // One agent, linked to both at once.
+        // The demo monitor stands in for this machine's (no tunnel store in a test).
+        let running = {
+            let dir = dir.clone();
+            tokio::spawn(async move { run_with(&dir, || Ok(super::super::data::DemoSource::new())).await })
+        };
+        until("both dashboards see the server", || online(&a) && online(&b)).await;
+        until("both get snapshots", || {
+            a.servers()[0]["snapshot"].is_object() && b.servers()[0]["snapshot"].is_object()
+        })
+        .await;
+        assert_eq!(a.servers()[0]["hello"]["dashboards"], 2, "each dashboard hears how many manage the server");
+        // Requests on each link are answered on that link.
+        assert!(a.request(a.servers()[0]["id"].as_str().unwrap(), json!({"op": "names"}), Duration::from_secs(10)).await.is_ok());
+        assert!(b.request(b.servers()[0]["id"].as_str().unwrap(), json!({"op": "names"}), Duration::from_secs(10)).await.is_ok());
+
+        // Leaving B: its link ends within seconds; A's link stays up the whole time.
+        let watch_a = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                for _ in 0..80 {
+                    if !online(&a) {
+                        return false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                true
+            })
+        };
+        assert!(matches!(forget(&dir, Some(&added_b.id), false).unwrap(), Left::One { remaining: 1, .. }));
+        until("B sees the server go", || !online(&b)).await;
+        assert!(watch_a.await.unwrap(), "A's link never dropped while B was left");
+        until("A hears it is the only dashboard now", || a.servers()[0]["hello"]["dashboards"] == 1).await;
+
+        // The agent never writes the settings file: a pause or a new join there cannot be lost.
+        let settings = std::fs::read(config_path(&dir)).unwrap();
+
+        // A dashboard that removes the server tells the agent, which stops asking often.
+        let id_a = a.servers()[0]["id"].as_str().unwrap().to_string();
+        a.remove(&id_a).unwrap();
+        until("the agent hears it was removed", || {
+            read_state(&dir.join(LINK_FILE)).is_some_and(|s| s.removed && s.ended.is_some_and(|why| why.contains("removed this server")))
+        })
+        .await;
+        assert_eq!(std::fs::read(config_path(&dir)).unwrap(), settings);
+
+        // A new code from that dashboard then works at once, in the place of the old one, and the
+        // running agent connects with it.
+        let again = JoinCode::decode(&a.join_code("127.0.0.1", port_a).unwrap().0).unwrap();
+        let added = add(&again, &dir, |_| {}).await.unwrap();
+        assert_eq!((added.others, &added.id), (0, &added_a.id));
+        assert_ne!(std::fs::read(config_path(&dir)).unwrap(), settings, "a new key");
+        until("A sees the server again", || online(&a)).await;
+        until("the state says so", || read_state(&dir.join(LINK_FILE)).is_some_and(|s| s.connected && !s.removed)).await;
+        let third = JoinCode::decode(&a.join_code("127.0.0.1", port_a).unwrap().0).unwrap();
+        assert!(add(&third, &dir, |_| {}).await.unwrap_err().to_string().contains("already joined"), "only a removed one is replaced");
+        running.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn leaving_the_first_dashboard_keeps_the_next_one_connected() {
+        let (hub_a, hub_b, agent) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, port_a) = dashboard_at(hub_a.path()).await;
+        let (b, port_b) = dashboard_at(hub_b.path()).await;
+        let dir = agent.path().to_path_buf();
+        let first = add(&JoinCode::decode(&a.join_code("127.0.0.1", port_a).unwrap().0).unwrap(), &dir, |_| {}).await.unwrap();
+        let second = add(&JoinCode::decode(&b.join_code("127.0.0.1", port_b).unwrap().0).unwrap(), &dir, |_| {}).await.unwrap();
+        let running = {
+            let dir = dir.clone();
+            tokio::spawn(async move { run_with(&dir, || Ok(super::super::data::DemoSource::new())).await })
+        };
+        until("both dashboards see the server", || online(&a) && online(&b)).await;
+        until("the second one's state is written", || read_state(&second.state).is_some_and(|s| s.connected)).await;
+        let since = read_state(&second.state).unwrap().since;
+        let watch_b = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                for _ in 0..80 {
+                    if !online(&b) {
+                        return false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                true
+            })
+        };
+        assert!(matches!(forget(&dir, Some(&first.id), false).unwrap(), Left::One { remaining: 1, .. }));
+        until("A sees the server go", || !online(&a)).await;
+        assert!(watch_b.await.unwrap(), "B's link never dropped");
+        // B is the first one now, with the same link: its state moved along.
+        let state = read_state(&dir.join(LINK_FILE)).unwrap();
+        assert!(state.connected && state.since == since, "the same connection");
+        assert!(!second.state.exists());
+        // Its next state goes to the new place: B removes the server.
+        b.remove(b.servers()[0]["id"].as_str().unwrap()).unwrap();
+        until("the state is written where it is read", || read_state(&dir.join(LINK_FILE)).is_some_and(|s| !s.connected)).await;
+        running.abort();
     }
 }

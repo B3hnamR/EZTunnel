@@ -1,8 +1,9 @@
 <script>
   import Logo from "../lib/Logo.svelte";
   import Icon from "../lib/Icon.svelte";
-  import { t, ui, setLang, setTheme, wait } from "../lib/i18n.svelte.js";
+  import { t, ui, setLang, wait } from "../lib/i18n.svelte.js";
   import { login } from "../lib/api.js";
+  import { flipMode } from "../lib/theme.svelte.js";
 
   let { onSignedIn } = $props();
   let password = $state("");
@@ -64,10 +65,10 @@
       <button class="btn primary" type="submit" disabled={busy}><Icon name="lock" />{t("signin")}</button>
     </form>
     <div class="row-flex">
-      <button class="btn" type="button" onclick={() => setLang(ui.lang === "en" ? "fa" : "en")} aria-label="{t('langName')}: {t('lang')}">
+      <button class="btn ghost" type="button" onclick={() => setLang(ui.lang === "en" ? "fa" : "en")} aria-label="{t('langName')}: {t('lang')}">
         <Icon name="globe" /><span lang={ui.lang === "fa" ? "en" : "fa"}>{t("lang")}</span>
       </button>
-      <button class="btn" type="button" onclick={() => setTheme(ui.theme === "dark" ? "light" : "dark")} aria-label="{t('theme')}: {ui.theme === 'dark' ? t('light') : t('dark')}">
+      <button class="btn ghost" type="button" onclick={() => flipMode()} aria-label="{t('theme')}: {ui.theme === 'dark' ? t('light') : t('dark')}">
         <Icon name="sun" />{ui.theme === "dark" ? t("light") : t("dark")}
       </button>
     </div>

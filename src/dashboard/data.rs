@@ -84,6 +84,9 @@ pub struct Tunnel {
     /// "reverse" or "direct".
     pub direction: &'static str,
     pub transport: String,
+    /// The carrier as people know it ("tcpmux", "icmp"), when that is not its transport's name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shown: String,
     /// The connection between the servers, for example `listen :7000` or `→ 203.0.113.5:7000`.
     pub link: String,
     pub carry: Carry,
@@ -429,6 +432,7 @@ fn describe(view: &mut Tunnel, config: &Value) {
             plan::Direction::Reverse => "reverse",
             plan::Direction::Direct => "direct",
         };
+        view.shown = if summary.shown == summary.transport { String::new() } else { summary.shown };
         view.transport = summary.transport;
         view.link = summary.link;
     }

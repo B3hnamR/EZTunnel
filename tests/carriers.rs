@@ -64,7 +64,7 @@ async fn exercise_through(
         config::generate_keypair(&directory.path().join("server"))?;
     let (client_private, client_public) =
         config::generate_keypair(&directory.path().join("client"))?;
-    let tls = matches!(name, "https" | "wss" | "xhttps");
+    let tls = matches!(name, "https" | "wss" | "xhttps" | "grpc" | "http2");
     let (cert, key) =
         config::generate_certificate(&directory.path().join("tls"), vec!["localhost".into()])?;
     let tunnel = TcpListener::bind(if name == "tcp6" {
@@ -140,12 +140,14 @@ async fn exercise_through(
         path["fec"] = json!({"knock":false});
     }
     if tls {
-        listener["cert_file"] = json!(cert);
-        listener["key_file"] = json!(key);
-        path["ca_file"] = json!(cert);
-        path["server_name"] = json!("localhost");
+        // When the server dials, the client listens: the certificate goes to the other side.
+        let (listening, dialing) = if reverse { (&mut path, &mut listener) } else { (&mut listener, &mut path) };
+        listening["cert_file"] = json!(cert);
+        listening["key_file"] = json!(key);
+        dialing["ca_file"] = json!(cert);
+        dialing["server_name"] = json!("localhost");
         if chrome {
-            path["tls_profile"] = json!("chrome");
+            dialing["tls_profile"] = json!("chrome");
         }
     }
     // Version 2 runs with record padding and burst jitter on, so every carrier proves that the
@@ -255,7 +257,7 @@ async fn exercise_through(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_carriers_forward_tcp_udp_and_socks() -> Result<()> {
     for name in [
-        "tcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "tcp6", "kcp", "fec-udp",
+        "tcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "grpc", "http2", "tcp6", "kcp", "fec-udp",
     ] {
         eprintln!("testing carrier {name}");
         timeout(Duration::from_secs(35), exercise_carrier(name, 1, false))
@@ -358,7 +360,7 @@ async fn parallax_forwards_tcp_udp_socks_and_all_wire_presentations() -> Result<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_carriers_forward_tcp_udp_and_socks_with_wire_version_2() -> Result<()> {
     for name in [
-        "tcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "tcp6", "kcp", "fec-udp",
+        "tcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "grpc", "http2", "tcp6", "kcp", "fec-udp",
     ] {
         eprintln!("testing carrier {name} (wire version 2)");
         timeout(Duration::from_secs(35), exercise_carrier(name, 2, false))
@@ -374,9 +376,20 @@ async fn all_carriers_forward_tcp_udp_and_socks_with_wire_version_2() -> Result<
 #[cfg(feature = "browser-tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_chrome_profile_works_with_certificate_files() -> Result<()> {
-    for name in ["https", "wss", "xhttps"] {
+    for name in ["https", "wss", "xhttps", "grpc", "http2"] {
         eprintln!("testing carrier {name} with the chrome profile and a CA file");
         timeout(Duration::from_secs(35), exercise_carrier(name, 2, true))
+            .await
+            .with_context(|| format!("carrier {name} timed out"))?
+            .with_context(|| format!("carrier {name}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_http2_carriers_work_when_the_server_dials() -> Result<()> {
+    for name in ["grpc", "http2"] {
+        timeout(Duration::from_secs(35), exercise_direction(name, 2, false, true))
             .await
             .with_context(|| format!("carrier {name} timed out"))?
             .with_context(|| format!("carrier {name}"))?;
@@ -399,7 +412,7 @@ async fn rejected_handshake(name: &str, failure: &str) -> Result<()> {
     )?;
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let addr = socket.local_addr()?.to_string();
-    let tls = matches!(name, "https" | "wss" | "xhttps");
+    let tls = matches!(name, "https" | "wss" | "xhttps" | "grpc" | "http2");
     let mut listener = json!({"addr":addr,"transport":name,"http_path":"/correct","maps":[]});
     let mut path = json!({"addr":addr,"transport":name,"http_path":"/correct","server_public_key":server_public,"dial_timeout":3});
     if tls {
@@ -447,14 +460,14 @@ async fn rejected_handshake(name: &str, failure: &str) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn carriers_reject_bad_tls_trust_names_and_paths() -> Result<()> {
-    for name in ["https", "wss", "xhttps"] {
+    for name in ["https", "wss", "xhttps", "grpc", "http2"] {
         for failure in ["ca", "hostname"] {
             rejected_handshake(name, failure)
                 .await
                 .with_context(|| format!("{name} {failure}"))?;
         }
     }
-    for name in ["http", "https", "ws", "wss", "xhttp", "xhttps"] {
+    for name in ["http", "https", "ws", "wss", "xhttp", "xhttps", "grpc", "http2"] {
         rejected_handshake(name, "path")
             .await
             .with_context(|| format!("{name} path"))?;

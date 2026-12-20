@@ -3,8 +3,8 @@
 The web dashboard is optional. It runs on one server, usually the Iran server, and shows every
 tunnel on that server and on the servers you join to it, live, in a browser. From it you can
 create, edit, start, stop and delete tunnels, read their logs, run connection checks, update
-EZTunnel, keep backups and get alerts on Telegram. It comes in English and Persian, with a dark and
-a light theme.
+EZTunnel, keep backups and get alerts on Telegram. It comes in English and Persian, with
+dark, light and coloured themes.
 
 Everything the dashboard does, the terminal manager (`sudo eztunnel`) still does too. Tunnels do
 not depend on the dashboard: stopping or removing it never stops a tunnel.
@@ -78,26 +78,52 @@ while it tries, and the dashboard's **Servers** page says when a server is conne
 other than HTTPS. If the join command itself cannot download the script, run the second command
 the page shows (`sudo eztunnel agent join CODE`) on a server that already has EZTunnel.
 
+### One server, several dashboards
+
+A server can be joined to up to 8 dashboards at once, for example a foreign server that tunnels to
+two Iran servers which each run their own dashboard. Joining another dashboard (its join command,
+or `sudo eztunnel agent join CODE`) adds it and keeps the ones the server already has. One agent
+service keeps a separate link to each dashboard: a dashboard that goes offline or is slow does not
+hold up the others, and no tunnel restarts when one is added, left, paused or resumed. Every
+dashboard manages all of the server's tunnels, as with one; a dashboard's **Servers** page says when
+the server is also joined to others. The server's figures are collected once and sent to each.
+
+| Command (on that server) | What it does |
+|---|---|
+| `sudo eztunnel agent list` | The dashboards, each with its id, address and connection. |
+| `sudo eztunnel agent status [--id ID]` | How each dashboard (or one) is reached, and why a way did not work. |
+| `sudo eztunnel agent leave --id ID` | Leaves one dashboard; the others stay. With only one, `--id` is not needed; `--all` leaves every one and stops the agent. |
+| `sudo eztunnel agent pause --id ID` / `resume --id ID` | Stops connecting to one dashboard for now, and starts again. |
+
+An id is the start of the dashboard's key fingerprint; its first few characters are enough. The
+terminal manager has the same choices under **Tools → Web dashboard**. When a dashboard removes the
+server on its **Servers** page, the agent is told and asks that dashboard again only every 30
+minutes; `agent leave --id ID` forgets it. A server joined to several dashboards needs 0.16.0 or
+later; the first dashboard stays where older versions keep it, so going back to an older version
+keeps the server joined to that one.
+
 ## What it shows and does
 
 | Page | What it is for |
 |---|---|
-| Overview | Every server and tunnel at a glance: traffic, ping, loss, sessions, CPU, memory and disk, with 24 hours, 7 days and 30 days of history. With no tunnel yet, it shows the two steps to a first one: add the other server, then make the tunnel. |
+| Overview | Every server and tunnel at a glance. At the top, the traffic of the busiest tunnels as moving streams: one colour for received, one for sent and red for lost packets, each in its real share (the **!** button explains them, the next one stops the movement). Below it: traffic, ping, loss, sessions, CPU, memory and disk, with 24 hours, 7 days and 30 days of history. With no tunnel yet, it shows the two steps to a first one: add the other server, then make the tunnel. |
 | Monitor | One server's load, this one or any joined server, each figure with its history as bars. **Processor**: use, the busiest moment, the number of cores, the load average, time spent waiting for the disk and (on a virtual server) time taken by the host, and the use of each core. **Memory**: used and free, and swap. **Disk**: read and write speed and the space used. **Network**: received and sent. Below them, the processes using the most processor or memory. **Live** shows the last few minutes, one bar per update; **24 hours**, **7 days** and **30 days** show processor, memory, disk space and network from the stored history. A server on an older version shows only the basic figures. |
-| Tunnels | Each tunnel's live figures and status, as cards or as a compact list (the choice is remembered). Search by name, port, transport or address, and show only the tunnels with problems, the stopped ones, the failover ones, those near their traffic limit or those in Game mode. Select several tunnels to start, stop, restart or delete them at once, also on their other ends (deleting asks for the number of tunnels to be typed). **Copy** fills in the new-tunnel form with a tunnel's settings, to make the same tunnel on another pair of servers. Open one for its own page: speed, traffic limit, history, the two ends of the pair, and its log. Create a tunnel on any two servers in four steps (a dice button picks a free random port), with the carrier's own options (Parallax mode, speed mode, TLS look and fragmentation, TCP congestion control, FEC pacer, port hopping for FEC-UDP and KCP, parallel connections); edit its settings (with a review of the changes and an undo): the tunnel port and port hopping (changed on both ends together when the other end is on a managed server), MTU discovery, the speed limits of the whole tunnel and of each forwarded port (Iran end), the carrier's choices, and only the numeric settings its carrier, mode and side use, grouped as in the terminal manager; start, stop, restart or delete it. When the other end of the pair is on a managed server, stop, start, restart and delete offer to do the same there. |
-| Servers | The servers in the dashboard, online or not, with their version; add or remove servers. |
+| Tunnels | Each tunnel's live figures and status, as cards or as a compact list (the choice is remembered). Search by name, port, transport or address, and show only the tunnels with problems, the stopped ones, the failover ones, those near their traffic limit or those in Game mode. Select several tunnels to start, stop, restart or delete them at once, also on their other ends (deleting asks for the number of tunnels to be typed). **Copy** fills in the new-tunnel form with a tunnel's settings, to make the same tunnel on another pair of servers. A card shows the tunnel's own stream. Open one for its own page: speed, traffic limit, history, the two ends of the pair, and its log. Create a tunnel on any two servers in four steps (a dice button picks a free random port): the transports include the ready-made **TCPMUX**, **WSSMUX** and **WSMUX** (for many users), **SRTP** and **DTLS** (UDP that looks like a call or a DTLS connection), **GAME** and **ICMP**, with the carrier's own options (the site name shown in TLS, Parallax mode, speed mode, TLS look and fragmentation, TCP congestion control, FEC pacer, port hopping for FEC-UDP and KCP, parallel connections); edit its settings (with a review of the changes and an undo; a change of forwarded ports alone disconnects nobody): the tunnel port and port hopping (changed on both ends together when the other end is on a managed server), MTU discovery, the speed limits of the whole tunnel and of each forwarded port (Iran end), the site name shown in TLS, the carrier's choices, and only the numeric settings its carrier, mode and side use, grouped as in the terminal manager; start, stop, restart or delete it. When the other end of the pair is on a managed server, stop, start, restart and delete offer to do the same there. |
+| Servers | A card per server: version and system, processor, memory and disk with the real amounts, the network now and over the last two minutes, its addresses (click to copy) and its tunnels by name. Rename or remove a server from its **⋯** menu; add one with a join command or over SSH. |
 | Health | A score for every server at once; open one for its checks (time sync, network tuning, UDP buffers, memory, disk, firewall, tunnel files and services) and fix what it can with one click. It also warns about three things that are easy to miss: a gateway of the default route that does not answer (the system keeps retrying it and loses about a second of traffic each time, which a game shows as a short freeze), a KCP or FEC tunnel whose UDP port listens on every address of a server that has several (answers leave from one address only; set the listening address to the one the other server connects to), and a Let's Encrypt certificate of the dashboard that has expired or could not be renewed, with the reason. |
-| Connection test | The transport checker between two servers ([checker](checker.md)): **Find transports** (every transport with its defaults) or **Tune transports** (the chosen ones with every option they have, in rounds), each with a depth preset or **Custom** (transports, raw TUN packet types, measurements, extra checks, rounds and ports chosen by hand). Find results offer **Tune the best 3**; tune results list every transport's options best first. A tunnel is created from any result with its tested option; the path finder (can the two servers reach each other, over IPv4 and, when both have one, IPv6; what the Iran server reaches abroad; which other server could relay); and the Mirage source test ([Mirage](mirage.md)), whose results can be filtered, sorted, copied and saved as CSV or JSON. |
+| Connection test | The transport checker between two servers ([checker](checker.md)): it finds the transports that work, with a depth preset or **Custom** (transports, raw TUN packet types, measurements and ports chosen by hand), and shows how many tests that is and about how long it takes. Its results offer the next step, **Start tuning**: the best three transports (or the ones you tick) with every option they have, in rounds, with the same measurements; the options are listed best first. **Tune a transport I choose** goes straight there. A tunnel is created from any result with its tested option; the path finder (can the two servers reach each other, over IPv4 and, when both have one, IPv6; what the Iran server reaches abroad; which other server could relay); and the Mirage source test ([Mirage](mirage.md)), whose results can be filtered, sorted, copied and saved as CSV or JSON. |
 | Logs | Any tunnel's log, live, with level filter, search, copy and download; and the dashboard's own activity log (sign-ins, every action). |
 | Maintenance | The EZTunnel version on each server. **Update** brings a server to the newest official release: the dashboard knows each server's CPU and downloads and checks the right file itself. **Update all** does every server in turn and stops at the first one that fails. A program file can also be uploaded (only officially signed files are accepted) and installed on one server or on all of them in turn (the first one as a canary), or a server rolled back. Back up every server's tunnels now or on a schedule, and restore a kept backup, or a backup file, on any server. A restore starts the tunnels it adds; with **Replace**, tunnels that were running restart with the restored settings and stopped ones stay stopped. |
 | Alerts | Problems found now (a tunnel down, high loss, steady UDP drops, a traffic limit reached, a server offline, low disk) and their history. |
-| Settings | Language and theme, password and signed-in sessions, Telegram alerts, a proxy for downloads and Telegram, and a metrics endpoint. |
+| Settings | Theme and accent colour, password and signed-in sessions, Telegram alerts, a proxy for downloads and Telegram, and a metrics endpoint. |
 
 Installing a new version uses each server's own updater: it accepts only officially signed
 EZTunnel programs, keeps the old program, restarts that server's tunnels one by one and goes back by
 itself if one does not stay up. The updater replaces only a program that is itself a signed release: a
 server still on v0.9.14 or older moves to v0.10.0 once with the installer. Backups contain the tunnel keys; keep downloaded backup files
 private.
+
+**Ctrl K** (or the search field in the menu) finds a tunnel, a server, a page or an action from anywhere.
 
 ## Telegram alerts
 

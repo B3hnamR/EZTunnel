@@ -278,6 +278,12 @@ pub struct Plan {
     /// Parallax only: stream mode (v1) or packet mode. Both servers must use the same one.
     pub parallax_mode: crate::parallax_carrier::Mode,
     pub cdn: Option<CdnPlan>,
+    /// Through a CDN, dialing end: hides the domain in the TLS handshake (ECH).
+    pub ech: bool,
+    /// REALITY: the website the tunnel stands in for; the same on both servers.
+    pub reality_site: Option<String>,
+    /// REALITY, listening end: the website's IP address, where its name cannot be looked up.
+    pub reality_address: Option<std::net::IpAddr>,
     pub raw: Option<RawPlan>,
     pub tun: Option<TunPlan>,
     /// Changed tunables as (setting, value).
@@ -295,6 +301,8 @@ pub struct Plan {
     pub spread: bool,
     /// FEC-UDP and KCP: port hopping over this range of ports (first, last). Both servers have it.
     pub hopping: Option<(u16, u16)>,
+    /// FEC-UDP and KCP: what the packets look like. Both servers have the same.
+    pub lookalike: crate::udp_look::Look,
     /// KCP: MTU discovery (new KCP tunnels have it; a code from an older tunnel without it keeps
     /// it off, or that tunnel's plain KCP server would take the probes for a session).
     pub kcp_mtu_discovery: bool,
@@ -350,6 +358,11 @@ pub fn is_xhttp(transport: Transport) -> bool {
     matches!(transport, Transport::Xhttp | Transport::Xhttps)
 }
 
+/// Carriers that also go through a CDN.
+pub fn can_use_cdn(transport: Transport) -> bool {
+    is_xhttp(transport) || transport == Transport::Grpc
+}
+
 pub fn transport_name(transport: Transport) -> String {
     serde_json::to_value(transport)
         .ok()
@@ -357,14 +370,126 @@ pub fn transport_name(transport: Transport) -> String {
         .unwrap_or_default()
 }
 
+/// The MUX entries of the transport lists: a stream carrier with the Many users preset, so a few
+/// connections carry many users with room for more. (Every carrier shares its connections between
+/// users; these are set up for a lot of them.)
+pub const MUX: [(&str, Transport); 3] =
+    [("tcpmux", Transport::Tcp), ("wssmux", Transport::Wss), ("wsmux", Transport::Ws)];
+
+pub fn mux_transport(name: &str) -> Option<Transport> {
+    MUX.iter().find(|(entry, _)| *entry == name).map(|(_, transport)| *transport)
+}
+
+/// `config` (one end of a tunnel) set up as a MUX entry. `pool`: connections the user chose.
+/// Two threads, whatever this server has: the other end may have fewer processors.
+pub fn as_mux(config: &Value, pool: Option<usize>) -> Result<Value> {
+    use super::presets::{self, Capacity, Preset};
+    let mut edited = presets::apply(config, Preset::ManyUsers, Capacity::here())?;
+    if let Some(object) = edited.as_object_mut() {
+        object.insert("worker_threads".into(), json!(2));
+    }
+    for key in ["listeners", "paths"] {
+        if let (Some(pool), Some(entry)) = (pool, edited.get_mut(key).and_then(|list| list.get_mut(0)))
+            && entry.get("connection_pool").is_some()
+        {
+            entry["connection_pool"] = json!(pool);
+        }
+    }
+    Ok(edited)
+}
+
+/// The name people know a saved tunnel's carrier by: its MUX name while it is set up as one,
+/// "icmp" for raw packets that look like ping, "srtp" or "dtls" for FEC-UDP that looks like a call
+/// or a DTLS connection, otherwise the transport.
+pub fn shown_name(config: &Value) -> String {
+    let entry = config["listeners"].get(0).or(config["paths"].get(0)).unwrap_or(&Value::Null);
+    let transport = entry["transport"].as_str().unwrap_or("tcp");
+    if transport == "fec-raw" && entry["raw"]["profile"] == "icmp" {
+        return "icmp".into();
+    }
+    if transport == "fec-udp" && config["failover"]["enabled"] != true
+        && let Some(look) = entry["fec"]["lookalike"].as_str().filter(|look| *look != "none")
+    {
+        return look.into();
+    }
+    let many = config["max_streams"] == 8192 && config["queues"]["session_frames"] == 512;
+    let plain = config["failover"]["enabled"] != true && config["tun"].is_null();
+    MUX.iter()
+        .find(|(_, carrier)| many && plain && transport_name(*carrier) == transport)
+        .map_or_else(|| transport.to_string(), |(name, _)| (*name).to_string())
+}
+
+/// Whether the dialing end's `entry` can show any site name in TLS: only with the key's own
+/// certificate (a real one has its own name), and not while an XHTTP host decides the name.
+pub fn sni_is_free(entry: &Value, transport: Transport) -> bool {
+    transport.uses_tls() && entry["tls_auto"] == true && entry["xhttp"]["host"].is_null()
+}
+
+/// Whether ECH can hide the site name of the dialing end's `entry`: a real site's certificate, as
+/// through a CDN, and a build with the browser's TLS client. `Some(on)` when it can.
+pub fn ech_of(entry: &Value, transport: Transport) -> Option<bool> {
+    (cfg!(feature = "browser-tls") && transport.has_certificate() && entry["tls_auto"] != true).then(|| entry["ech"].is_string())
+}
+
+/// Turns ECH on (with the browser's look, which it needs) or off.
+pub fn set_ech(entry: &mut Value, on: bool) {
+    if on {
+        if !entry["ech"].is_string() {
+            entry["ech"] = json!(crate::ech::AUTO);
+        }
+        entry["tls_profile"] = json!("chrome");
+    } else if let Some(entry) = entry.as_object_mut() {
+        entry.remove("ech");
+    }
+}
+
+/// A site name to show in TLS (SNI): a host name with a dot, no port or path.
+pub fn check_sni(name: &str) -> Result<()> {
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    ensure!(
+        name.len() <= 253 && name.contains('.') && name.split('.').all(label) && name.parse::<std::net::Ipv4Addr>().is_err(),
+        "the TLS name must be a site name such as www.example.com"
+    );
+    Ok(())
+}
+
+/// How the dialing side of a new tunnel looks. REALITY visits a website, so it looks like a browser.
+fn default_tls_profile(transport: Transport) -> crate::config::TlsProfile {
+    if transport == Transport::Reality && cfg!(feature = "browser-tls") {
+        crate::config::TlsProfile::Chrome
+    } else {
+        crate::config::TlsProfile::Classic
+    }
+}
+
 /// A good first choice for the port between the servers.
 pub fn default_tunnel_port(transport: Transport) -> u16 {
     match transport {
-        Transport::Https | Transport::Wss | Transport::Xhttps => 8443,
+        Transport::Https | Transport::Wss | Transport::Xhttps | Transport::Grpc | Transport::Http2 | Transport::Reality => 8443,
         Transport::Http | Transport::Ws | Transport::Xhttp => 8080,
         Transport::FecRaw | Transport::FecRawGaming | Transport::Tun | Transport::Mirage => 4443,
         _ => 7000,
     }
+}
+
+/// The port to dial on a CDN that leads to the other server's `port`. A CDN such as Cloudflare comes
+/// to the server on the port it was dialed on, and only on these; for any other port the CDN needs
+/// a rule of its own, and its usual port is dialed.
+pub fn cdn_port(transport: Transport, port: u16) -> u16 {
+    let (passed, usual): (&[u16], u16) = if transport.uses_tls() {
+        (&[443, 2053, 2083, 2087, 2096, 8443], 443)
+    } else {
+        (&[80, 2052, 2082, 2086, 2095, 8080, 8880], 80)
+    };
+    if passed.contains(&port) { port } else { usual }
+}
+
+/// The domain of the CDN the dialing end's `entry` goes through: the XHTTP host, or the name a gRPC
+/// path checks a real certificate for.
+pub fn cdn_domain(entry: &Value) -> Option<&str> {
+    entry["xhttp"]["host"].as_str().or_else(|| {
+        (entry["transport"] == "grpc" && entry["tls_auto"] != true).then(|| entry["server_name"].as_str()).flatten()
+    })
 }
 
 /// Whether the carrier listens on UDP rather than TCP.
@@ -433,6 +558,37 @@ pub fn set_hopping(config: &mut Value, range: Option<(u16, u16)>) -> Result<()> 
     }
     tidy_block(entry, block);
     Ok(())
+}
+
+/// What the packets of a FEC-UDP or KCP tunnel look like (`None`: not such a tunnel).
+pub fn lookalike_of(config: &Value) -> Option<crate::udp_look::Look> {
+    let (key, block) = udp_block(config)?;
+    Some(serde_json::from_value(config[key][0][block]["lookalike"].clone()).unwrap_or_default())
+}
+
+/// Changes what the packets look like. Port hopping goes off with it: the two cannot be combined.
+pub fn set_lookalike(config: &mut Value, look: crate::udp_look::Look) -> Result<()> {
+    let (key, block) = udp_block(config).context("lookalikes are for FEC-UDP and KCP tunnels")?;
+    if !look.is_none() {
+        set_hopping(config, None)?;
+    }
+    let entry = &mut config[key][0];
+    if !look.is_none() {
+        entry[block]["lookalike"] = json!(look);
+    } else if let Some(options) = entry[block].as_object_mut() {
+        options.remove("lookalike");
+    }
+    tidy_block(entry, block);
+    Ok(())
+}
+
+/// The lookalikes by the names they are listed under.
+pub fn look_named(name: &str) -> Option<crate::udp_look::Look> {
+    match name {
+        "srtp" => Some(crate::udp_look::Look::Srtp),
+        "dtls" => Some(crate::udp_look::Look::Dtls),
+        _ => None,
+    }
 }
 
 /// Whether MTU discovery is on (FEC-UDP has it unless turned off; KCP only when turned on).
@@ -524,7 +680,7 @@ impl Plan {
             http_path: "/tunnel".into(),
             sni: None,
             tls_fragment: false,
-            tls_profile: crate::config::TlsProfile::Classic,
+            tls_profile: default_tls_profile(transport),
             local_address: None,
             tcp_congestion: None,
             fec_pacer: false,
@@ -533,6 +689,9 @@ impl Plan {
             xhttp_mode: XhttpMode::StreamUp,
             parallax_mode: crate::parallax_carrier::Mode::Stream,
             cdn: None,
+            ech: false,
+            reality_site: None,
+            reality_address: None,
             raw: None,
             tun: None,
             tuned: Vec::new(),
@@ -542,6 +701,7 @@ impl Plan {
             backups: Vec::new(),
             spread: false,
             hopping: None,
+            lookalike: crate::udp_look::Look::None,
             kcp_mtu_discovery: true,
         }
     }
@@ -635,6 +795,7 @@ impl Plan {
         let key = if self.mode() == Mode::Server { "listeners" } else { "paths" };
         for (transport, port) in &self.backups {
             ensure!(!is_raw(*transport) && *transport != Transport::Mirage, "a raw carrier cannot be a failover backup");
+            ensure!(*transport != Transport::Reality, "REALITY cannot be a failover backup");
             let mut carrier = Plan::new(self.key.clone(), self.side, self.direction, *transport);
             carrier.tunnel_port = *port;
             carrier.peer_host = self.peer_host.clone();
@@ -671,10 +832,7 @@ impl Plan {
             }
         } else if dials {
             match &self.cdn {
-                Some(cdn) => Self::host_port(
-                    &cdn.domain,
-                    if self.transport.uses_tls() { 443 } else { 80 },
-                ),
+                Some(cdn) => Self::host_port(&cdn.domain, self.tunnel_port),
                 None => Self::host_port(
                     self.peer_host
                         .as_deref()
@@ -691,8 +849,8 @@ impl Plan {
             entry.insert("http_path".into(), json!(self.http_path));
         }
         if self.transport.uses_tls() {
-            if dials && self.cdn.is_some() {
-                // The CDN shows a real certificate; it is checked against the system roots.
+            if !self.transport.has_certificate() || dials && self.cdn.is_some() {
+                // REALITY shows its website's certificate. The CDN shows a real certificate; it is checked against the system roots.
             } else {
                 entry.insert("tls_auto".into(), json!(true));
             }
@@ -703,15 +861,27 @@ impl Plan {
                     .map(|cdn| cdn.domain.clone())
                     .filter(|domain| !domain.is_empty())
             });
-            if dials && let Some(name) = name {
+            if dials && self.transport.has_certificate() && let Some(name) = name {
                 entry.insert("server_name".into(), json!(name));
             }
             if dials && self.tls_fragment {
                 entry.insert("tls_fragment".into(), json!({"enabled": true}));
             }
-            if dials && !self.tls_profile.is_classic() {
+            let ech = dials && self.ech && self.cdn.is_some() && self.transport.has_certificate();
+            if ech {
+                entry.insert("ech".into(), json!(crate::ech::AUTO));
+                entry.insert("tls_profile".into(), json!(crate::config::TlsProfile::Chrome));
+            } else if dials && !self.tls_profile.is_classic() {
                 entry.insert("tls_profile".into(), json!(self.tls_profile));
             }
+        }
+        if self.transport == Transport::Reality {
+            let site = self.reality_site.as_deref().context("REALITY needs the website it stands in for")?;
+            let mut reality = json!({"site": site});
+            if !dials && let Some(address) = self.reality_address {
+                reality["address"] = json!(address);
+            }
+            entry.insert("reality".into(), reality);
         }
         if dials && let Some(local) = &self.local_address {
             entry.insert("local_address".into(), json!(local));
@@ -738,6 +908,9 @@ impl Plan {
         if let Some((first, last)) = self.hopping.filter(|_| self.transport == Transport::FecUdp) {
             fec.insert("hopping".into(), hopping_json(first, last));
         }
+        if !self.lookalike.is_none() && self.transport == Transport::FecUdp {
+            fec.insert("lookalike".into(), json!(self.lookalike));
+        }
         if !fec.is_empty() {
             entry.insert("fec".into(), Value::Object(fec));
         }
@@ -748,6 +921,9 @@ impl Plan {
             }
             if let Some((first, last)) = self.hopping {
                 kcp["hopping"] = hopping_json(first, last);
+            }
+            if !self.lookalike.is_none() {
+                kcp["lookalike"] = json!(self.lookalike);
             }
             if kcp.as_object().is_some_and(|object| object.is_empty()) {
                 entry.remove("kcp");
@@ -1045,6 +1221,8 @@ pub struct Summary {
     pub side: Side,
     pub direction: Direction,
     pub transport: String,
+    /// The carrier as people know it (see `shown_name`).
+    pub shown: String,
     /// The connection between the servers: `listen :7000` or `→ 1.2.3.4:7000`.
     pub link: String,
     pub carry: String,
@@ -1148,6 +1326,7 @@ pub fn summarize(config: &Value) -> Result<Summary> {
         parts.join(" + ")
     };
     Ok(Summary {
+        shown: shown_name(config),
         side,
         direction,
         transport,
@@ -1192,7 +1371,7 @@ mod tests {
     use super::*;
     use crate::tunnel_key::TunnelKey;
 
-    const TRANSPORTS: [Transport; 15] = [
+    const TRANSPORTS: [Transport; 18] = [
         Transport::Tcp,
         Transport::Tcp6,
         Transport::Http,
@@ -1201,6 +1380,9 @@ mod tests {
         Transport::Wss,
         Transport::Xhttp,
         Transport::Xhttps,
+        Transport::Grpc,
+        Transport::Http2,
+        Transport::Reality,
         Transport::Kcp,
         Transport::Parallax,
         Transport::Mirage,
@@ -1224,6 +1406,9 @@ mod tests {
         } else {
             "203.0.113.7".into()
         });
+        if transport == Transport::Reality {
+            plan.reality_site = Some("www.example.com".into());
+        }
         if is_raw(transport) {
             plan.raw = Some(RawPlan {
                 profile: "tcp".into(),
@@ -1290,7 +1475,7 @@ mod tests {
     /// The dialing side of a CDN tunnel is never asked for a TLS name; the CDN's domain is the name.
     #[test]
     fn a_dialing_cdn_tunnel_names_the_cdn_domain_in_tls() {
-        for transport in [Transport::Https, Transport::Wss, Transport::Xhttps] {
+        for transport in [Transport::Https, Transport::Wss, Transport::Xhttps, Transport::Grpc, Transport::Http2] {
             for direction in [Direction::Reverse, Direction::Direct] {
                 let side = if direction == Direction::Reverse {
                     Side::Foreign
@@ -1310,8 +1495,17 @@ mod tests {
                     .unwrap();
                 if plan.dials() {
                     assert_eq!(entry["server_name"], "tunnel.example.com");
+                    assert_eq!(entry["addr"], format!("tunnel.example.com:{}", plan.tunnel_port));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_cdn_is_dialed_on_the_servers_port_when_it_passes_that_port_on() {
+        for (transport, port, dialed) in [(Transport::Grpc, 8443, 8443), (Transport::Xhttps, 2053, 2053), (Transport::Wss, 443, 443),
+            (Transport::Xhttps, 9000, 443), (Transport::Xhttps, 8080, 443), (Transport::Xhttp, 8080, 8080), (Transport::Xhttp, 8443, 80)] {
+            assert_eq!(cdn_port(transport, port), dialed, "{transport:?} {port}");
         }
     }
 
@@ -1340,7 +1534,7 @@ mod tests {
 
     #[test]
     fn cdn_and_custom_options_are_valid() {
-        for transport in [Transport::Xhttp, Transport::Xhttps] {
+        for transport in [Transport::Xhttp, Transport::Xhttps, Transport::Grpc] {
             for side in [Side::Iran, Side::Foreign] {
                 for direction in [Direction::Reverse, Direction::Direct] {
                     let mut plan = plan(side, direction, transport, Carry::Ports);

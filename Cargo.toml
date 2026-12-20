@@ -1,6 +1,6 @@
 [package]
 name = "eztunnel"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Independent encrypted reverse tunnel with locally pinned peer keys"
@@ -10,15 +10,18 @@ license = "AGPL-3.0-only"
 default = ["browser-tls", "dashboard"]
 # A TLS client that looks like Chrome (`tls_profile: "chrome"`), built on BoringSSL. Building it needs
 # cmake and a C++ compiler; `cargo build --no-default-features` leaves it out.
-browser-tls = ["dep:boring", "dep:tokio-boring", "dep:p256", "dep:brotli-decompressor"]
+browser-tls = ["dep:boring", "dep:tokio-boring", "dep:p256", "dep:brotli-decompressor", "dep:boring-sys", "dep:foreign-types"]
 # The web dashboard (`eztunnel dashboard`): HTTPS server, sign-in, the built-in UI files and a
 # Let's Encrypt certificate for its address.
-dashboard = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:argon2", "dep:instant-acme", "dep:bytes", "dep:http", "dep:http-body-util"]
+dashboard = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:argon2", "dep:instant-acme", "dep:http-body-util"]
 
 [dependencies]
 anyhow = "1"
 boring = { version = "5", optional = true, features = ["mlkem", "mldsa"] }
 tokio-boring = { version = "5", optional = true }
+# One call of BoringSSL that `boring` does not wrap (see tls_boring.rs).
+boring-sys = { version = "5", optional = true }
+foreign-types = { version = "0.5", optional = true }
 p256 = { version = "0.13", optional = true, default-features = false, features = ["arithmetic", "pkcs8", "alloc"] }
 brotli-decompressor = { version = "4", optional = true }
 base64 = "0.22"
@@ -54,8 +57,12 @@ argon2 = { version = "0.5", optional = true, default-features = false, features 
 # ACME client for the dashboard certificate. Its HTTP client is ours (hyper + tokio-rustls with
 # the bundled roots), so only the signing backend is enabled.
 instant-acme = { version = "0.8.5", optional = true, default-features = false, features = ["ring"] }
-bytes = { version = "1", optional = true }
-http = { version = "1", optional = true }
+# The gRPC and HTTP/2 carriers.
+h2 = "0.4"
+# The records of the REALITY carrier (the TLS library uses the same one).
+ring = "0.17"
+bytes = "1"
+http = "1"
 http-body-util = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

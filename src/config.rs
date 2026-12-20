@@ -39,6 +39,9 @@ pub enum Transport {
     Wss,
     Xhttp,
     Xhttps,
+    Grpc,
+    Http2,
+    Reality,
     Tcp6,
     #[serde(rename = "fec-udp")]
     FecUdp,
@@ -56,7 +59,7 @@ impl Transport {
     /// over many packets and need fewer; raw carriers and TUN have exactly one.
     pub fn auto_pool(self) -> usize {
         match self {
-            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps => 6,
+            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 6,
             Self::Kcp | Self::FecUdp | Self::Parallax => 3,
             Self::Mirage | Self::FecRaw | Self::FecRawGaming | Self::Tun => 1,
         }
@@ -65,7 +68,7 @@ impl Transport {
     /// How far the pool may grow under load when `connection_pool_max` is not set.
     pub fn auto_pool_max(self) -> usize {
         match self {
-            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps => 16,
+            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 16,
             Self::Kcp | Self::FecUdp | Self::Parallax => 8,
             Self::Mirage | Self::FecRaw | Self::FecRawGaming | Self::Tun => 1,
         }
@@ -77,14 +80,29 @@ impl Transport {
     }
 
     pub fn uses_tls(self) -> bool {
-        matches!(self, Self::Https | Self::Wss | Self::Xhttps)
+        matches!(self, Self::Https | Self::Wss | Self::Xhttps | Self::Reality) || self.uses_http2()
+    }
+
+    /// TLS carriers whose listening side shows a certificate of its own. REALITY's shows its website's.
+    pub fn has_certificate(self) -> bool {
+        self.uses_tls() && self != Self::Reality
+    }
+
+    /// Carriers whose handshake offers `h2`, as a browser's does for a page.
+    pub fn offers_http2(self) -> bool {
+        self.uses_http2() || self == Self::Reality
+    }
+
+    /// gRPC and HTTP/2: TLS carriers that agree on `h2` in the handshake.
+    pub fn uses_http2(self) -> bool {
+        matches!(self, Self::Grpc | Self::Http2)
     }
 
     pub fn uses_http(self) -> bool {
         matches!(
             self,
             Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps
-        )
+        ) || self.uses_http2()
     }
 }
 
@@ -281,6 +299,11 @@ pub struct KcpOptions {
     /// Both servers need 0.15.0 or later: a plain KCP server before it would take the probes for
     /// a new session. New KCP tunnels turn it on.
     pub mtu_discovery: bool,
+    /// Makes the packets look like other UDP traffic (see `udp_look`). Both ends must have the same.
+    #[serde(skip_serializing_if = "crate::udp_look::Look::is_none")]
+    pub lookalike: crate::udp_look::Look,
+    #[serde(skip)]
+    pub lookalike_key: Option<crate::udp_look::Key>,
 }
 
 impl Default for KcpOptions {
@@ -305,15 +328,17 @@ impl Default for KcpOptions {
             resend_burst: 128,
             hopping: crate::udp_hop::Options::default(),
             mtu_discovery: false,
+            lookalike: crate::udp_look::Look::None,
+            lookalike_key: None,
         }
     }
 }
 
 impl KcpOptions {
-    /// Whether the tunnel runs on EZTunnel's own packet path (needed for port hopping and MTU
-    /// discovery) instead of the plain KCP library's.
+    /// Whether the tunnel runs on EZTunnel's own packet path (needed for port hopping, MTU
+    /// discovery and lookalikes) instead of the plain KCP library's.
     pub fn own_path(&self) -> bool {
-        self.hopping.enabled || self.mtu_discovery
+        self.hopping.enabled || self.mtu_discovery || !self.lookalike.is_none()
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -561,13 +586,26 @@ fn validate_tls_profile(profile: TlsProfile, dials: bool, transport: Transport) 
     );
     ensure!(
         transport.uses_tls(),
-        "tls_profile needs a TLS carrier (wss, https or xhttps)"
+        "tls_profile needs a TLS carrier (wss, https, xhttps, grpc or http2)"
     );
     ensure!(
         cfg!(feature = "browser-tls"),
         "this build was made without the browser-tls feature, so tls_profile \"chrome\" is not available"
     );
     Ok(())
+}
+
+/// `ech` needs the side that dials, the browser's TLS client and a site with a certificate of its
+/// own: the key's certificate belongs to no site, so there is no name to hide and no key for it.
+fn validate_ech(ech: Option<&str>, profile: TlsProfile, dials: bool, transport: Transport, tls_auto: bool) -> Result<()> {
+    let Some(setting) = ech else { return Ok(()) };
+    ensure!(dials, "ech applies to the side that dials; set it on the other side, or leave it out");
+    ensure!(
+        transport.has_certificate() && !tls_auto,
+        "ech hides the name of a real site, as through a CDN; with tls_auto there is none (choose the shown name with server_name)"
+    );
+    ensure!(profile == TlsProfile::Chrome, "ech needs tls_profile \"chrome\"");
+    crate::ech::parse(setting).map(|_| ())
 }
 
 /// A per-path or per-listener `tcp_congestion` override: same rule as the top-level setting.
@@ -628,6 +666,8 @@ impl Listener {
             kcp: self.kcp.clone(),
             parallax: self.parallax.clone(),
             parallax_key: self.parallax_key.clone(),
+            reality: self.reality.clone(),
+            reality_key: self.reality_key.clone(),
             raw: self.raw.clone(),
             http_path: self.http_path.clone(),
             tls_auto: self.tls_auto,
@@ -641,6 +681,7 @@ impl Listener {
             dial_timeout,
             local_address: self.local_address.clone(),
             tls_profile: self.tls_profile,
+            ech: self.ech.clone(),
             tcp_congestion: self.tcp_congestion.clone(),
         }
     }
@@ -663,6 +704,8 @@ impl ClientPath {
             kcp: self.kcp.clone(),
             parallax: self.parallax.clone(),
             parallax_key: self.parallax_key.clone(),
+            reality: self.reality.clone(),
+            reality_key: self.reality_key.clone(),
             raw: self.raw.clone(),
             http_path: self.http_path.clone(),
             tls_auto: self.tls_auto,
@@ -671,13 +714,14 @@ impl ClientPath {
             wire: self.wire.clone(),
             local_address: None,
             tls_profile: TlsProfile::Classic,
+            ech: None,
             tcp_congestion: self.tcp_congestion.clone(),
             maps: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortMap {
     #[serde(rename = "type")]
@@ -725,6 +769,11 @@ pub struct Listener {
     pub parallax: crate::parallax_carrier::Options,
     #[serde(skip)]
     pub parallax_key: Option<crate::parallax_carrier::Key>,
+    /// The website a REALITY carrier stands in for; the same on both servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality: Option<crate::reality_carrier::Options>,
+    #[serde(skip)]
+    pub reality_key: Option<crate::reality_carrier::Key>,
     #[serde(default)]
     pub raw: Option<crate::raw_packet::RawOptions>,
     #[serde(default = "default_http_path")]
@@ -746,6 +795,10 @@ pub struct Listener {
     /// What the TLS client of a dialing server looks like (see `TlsProfile`).
     #[serde(default, skip_serializing_if = "TlsProfile::is_classic")]
     pub tls_profile: TlsProfile,
+    /// Hides the site name of the TLS connection (see `ech`): "auto", or the site's ECH key list in
+    /// base64. Only the side that dials uses it, with `tls_profile` "chrome".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech: Option<String>,
     /// Overrides the top-level `tcp_congestion` for this listener's TCP connections. Absent keeps
     /// the program-wide setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -778,6 +831,11 @@ pub struct ClientPath {
     pub parallax: crate::parallax_carrier::Options,
     #[serde(skip)]
     pub parallax_key: Option<crate::parallax_carrier::Key>,
+    /// The website a REALITY carrier stands in for; the same on both servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality: Option<crate::reality_carrier::Options>,
+    #[serde(skip)]
+    pub reality_key: Option<crate::reality_carrier::Key>,
     #[serde(default)]
     pub raw: Option<crate::raw_packet::RawOptions>,
     #[serde(default = "default_http_path")]
@@ -813,6 +871,10 @@ pub struct ClientPath {
     /// What the TLS client of this side looks like (see `TlsProfile`).
     #[serde(default, skip_serializing_if = "TlsProfile::is_classic")]
     pub tls_profile: TlsProfile,
+    /// Hides the site name of the TLS connection (see `ech`): "auto", or the site's ECH key list in
+    /// base64. Only the side that dials uses it, with `tls_profile` "chrome".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech: Option<String>,
     /// Overrides the top-level `tcp_congestion` for this path's TCP connections. Absent keeps the
     /// program-wide setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1141,13 +1203,25 @@ pub fn server_can_dial(transport: Transport) -> bool {
 fn validate_tls_auto(tls_auto: bool, transport: Transport, has_tunnel_key: bool) -> Result<()> {
     if tls_auto {
         ensure!(
-            transport.uses_tls(),
-            "tls_auto requires a TLS carrier (https, wss or xhttps)"
+            transport.has_certificate(),
+            "tls_auto requires a TLS carrier (https, wss, xhttps, grpc or http2)"
         );
         ensure!(
             has_tunnel_key,
             "tls_auto derives the certificate from tunnel_key; set tunnel_key"
         );
+    }
+    Ok(())
+}
+
+fn validate_reality(transport: Transport, reality: Option<&crate::reality_carrier::Options>, has_key: bool) -> Result<()> {
+    match reality {
+        Some(options) => {
+            ensure!(transport == Transport::Reality, "reality belongs to the reality transport");
+            options.site()?;
+            ensure!(has_key, "REALITY requires tunnel_key");
+        }
+        None => ensure!(transport != Transport::Reality, "the reality transport needs reality.site, the website it stands in for"),
     }
     Ok(())
 }
@@ -1726,12 +1800,15 @@ impl Config {
                 .xhttp
                 .access_token
                 .get_or_insert_with(|| token.clone());
+            listener.reality_key = Some(crate::reality_carrier::Key::new(key.reality_key()));
             listener.parallax_key = Some(crate::parallax_carrier::Key::new(key.parallax_key()));
             listener.fec.parallax_lanes_key = Some(crate::parallax_lanes::Key::new(key.parallax_lanes_key()));
             listener.fec.lane_silence = Some(crate::parallax_lanes::silence_for(self.timeouts.probe_sec));
             listener.fec.packet_lane_key = Some(crate::packet_lane::Key::new(key.packet_lane_key()));
             listener.fec.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             listener.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
+            listener.fec.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
+            listener.kcp.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
             if let Some(raw)=&mut listener.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
         }
         for path in &mut self.paths {
@@ -1739,12 +1816,15 @@ impl Config {
                 path.auto_tls = tls.clone();
             }
             path.xhttp.access_token.get_or_insert_with(|| token.clone());
+            path.reality_key = Some(crate::reality_carrier::Key::new(key.reality_key()));
             path.parallax_key = Some(crate::parallax_carrier::Key::new(key.parallax_key()));
             path.fec.parallax_lanes_key = Some(crate::parallax_lanes::Key::new(key.parallax_lanes_key()));
             path.fec.lane_silence = Some(crate::parallax_lanes::silence_for(self.timeouts.probe_sec));
             path.fec.packet_lane_key = Some(crate::packet_lane::Key::new(key.packet_lane_key()));
             path.fec.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             path.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
+            path.fec.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
+            path.kcp.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
             if let Some(raw)=&mut path.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
         }
         Ok(())
@@ -1820,10 +1900,16 @@ impl Config {
             }
             ensure!(!fec.hopping.enabled||transport==Transport::FecUdp,"fec.hopping is for fec-udp tunnels (raw carriers have raw.hopping)");
             ensure!(!fec.hopping.enabled||shared_key,"port hopping requires tunnel_key or tunnel_key_file");
+            ensure!(fec.lookalike.is_none()||transport==Transport::FecUdp,"fec.lookalike is for fec-udp tunnels");
+            ensure!(fec.lookalike.is_none()||shared_key,"a lookalike requires tunnel_key or tunnel_key_file");
+            ensure!(fec.lookalike.is_none()||!fec.hopping.enabled,"a lookalike and port hopping cannot be used together: a call or a DTLS connection stays on its port");
         }
         for (transport,kcp) in self.listeners.iter().map(|entry|(entry.transport,&entry.kcp)).chain(self.paths.iter().map(|entry|(entry.transport,&entry.kcp))) {
             ensure!(!kcp.hopping.enabled||transport==Transport::Kcp,"kcp.hopping is for kcp tunnels");
             ensure!(!kcp.hopping.enabled||shared_key,"port hopping requires tunnel_key or tunnel_key_file");
+            ensure!(kcp.lookalike.is_none()||transport==Transport::Kcp,"kcp.lookalike is for kcp tunnels");
+            ensure!(kcp.lookalike.is_none()||shared_key,"a lookalike requires tunnel_key or tunnel_key_file");
+            ensure!(kcp.lookalike.is_none()||!kcp.hopping.enabled,"a lookalike and port hopping cannot be used together: a call or a DTLS connection stays on its port");
         }
         ensure!(
             self.crypto_level == 1 && self.crypto_min == 1,
@@ -2143,6 +2229,7 @@ impl Config {
                             || listener.parallax_key.is_some(),
                         "Parallax requires tunnel_key"
                     );
+                    validate_reality(listener.transport, listener.reality.as_ref(), listener.reality_key.is_some())?;
                     listener.tls_fragment.validate()?;
                     validate_tcp_congestion_override(listener.tcp_congestion.as_deref())?;
                     ensure!(
@@ -2168,6 +2255,7 @@ impl Config {
                         self.server_dials,
                         listener.transport,
                     )?;
+                    validate_ech(listener.ech.as_deref(), listener.tls_profile, self.server_dials, listener.transport, listener.tls_auto)?;
                     if self.server_dials {
                         ensure!(
                             server_can_dial(listener.transport),
@@ -2177,7 +2265,7 @@ impl Config {
                             listener.cert_file.is_none() && listener.key_file.is_none(),
                             "a dialing server uses ca_file/server_name (or tls_auto) for TLS"
                         );
-                        if listener.transport.uses_tls() {
+                        if listener.transport.has_certificate() {
                             if listener.tls_auto {
                                 ensure!(listener.ca_file.is_none(), "tls_auto replaces ca_file");
                                 if listener.server_name.is_some() {
@@ -2188,11 +2276,11 @@ impl Config {
                             }
                         } else {
                             ensure!(
-                                listener.ca_file.is_none() && listener.server_name.is_none(),
+                                (listener.ca_file.is_none() || listener.transport == Transport::Reality) && listener.server_name.is_none(),
                                 "ca_file and server_name require a TLS transport"
                             );
                         }
-                    } else if listener.transport.uses_tls() {
+                    } else if listener.transport.has_certificate() {
                         ensure!(
                             listener.tls_auto
                                 || listener.cert_file.is_some() && listener.key_file.is_some(),
@@ -2228,6 +2316,7 @@ impl Config {
                         );
                         if listener.transport == Transport::FecUdp
                             && listener.fec.knock
+                            && listener.fec.lookalike.is_none()
                             && addr.port() != 0
                         {
                             ensure!(
@@ -2302,6 +2391,7 @@ impl Config {
                         path.transport != Transport::Parallax || path.parallax_key.is_some(),
                         "Parallax requires tunnel_key"
                     );
+                    validate_reality(path.transport, path.reality.as_ref(), path.reality_key.is_some())?;
                     path.tls_fragment.validate()?;
                     validate_tcp_congestion_override(path.tcp_congestion.as_deref())?;
                     validate_tls_auto(
@@ -2315,6 +2405,7 @@ impl Config {
                         path.transport,
                     )?;
                     validate_tls_profile(path.tls_profile, !self.server_dials, path.transport)?;
+                    validate_ech(path.ech.as_deref(), path.tls_profile, !self.server_dials, path.transport, path.tls_auto)?;
                     if self.server_dials {
                         ensure!(
                             server_can_dial(path.transport),
@@ -2328,7 +2419,7 @@ impl Config {
                             self.path_pool(path).0 == 1,
                             "with server_dials the client listens; the server's connection_pool sets the number of connections, so keep the client's at 1"
                         );
-                        if path.transport.uses_tls() {
+                        if path.transport.has_certificate() {
                             ensure!(
                                 path.tls_auto
                                     || path.cert_file.is_some() && path.key_file.is_some(),
@@ -2345,7 +2436,7 @@ impl Config {
                                 "cert_file and key_file require a TLS transport"
                             );
                         }
-                    } else if path.transport.uses_tls() {
+                    } else if path.transport.has_certificate() {
                         if path.tls_auto {
                             ensure!(path.ca_file.is_none(), "tls_auto replaces ca_file");
                             if path.server_name.is_some() {
@@ -2356,7 +2447,7 @@ impl Config {
                         }
                     } else {
                         ensure!(
-                            path.ca_file.is_none() && path.server_name.is_none(),
+                            (path.ca_file.is_none() || path.transport == Transport::Reality) && path.server_name.is_none(),
                             "ca_file and server_name require a TLS transport"
                         );
                     }
@@ -2418,6 +2509,7 @@ impl Config {
                 listener.transport = Transport::Tcp;
                 listener.raw = None;
                 listener.fec = Default::default();
+                listener.kcp = Default::default();
                 listener.xhttp = Default::default();
                 listener.http_path = default_http_path();
                 listener.cert_file = None;
@@ -2426,8 +2518,10 @@ impl Config {
                 listener.server_name = None;
                 listener.tls_auto = false;
                 listener.auto_tls = None;
+                listener.reality = None;
                 listener.tls_fragment = Default::default();
                 listener.tls_profile = Default::default();
+                listener.ech = None;
                 listener.local_address = None;
             }
             Mode::Client => {
@@ -2439,6 +2533,7 @@ impl Config {
                 path.transport = Transport::Tcp;
                 path.raw = None;
                 path.fec = Default::default();
+                path.kcp = Default::default();
                 path.xhttp = Default::default();
                 path.http_path = default_http_path();
                 path.cert_file = None;
@@ -2447,8 +2542,10 @@ impl Config {
                 path.server_name = None;
                 path.tls_auto = false;
                 path.auto_tls = None;
+                path.reality = None;
                 path.tls_fragment = Default::default();
                 path.tls_profile = Default::default();
+                path.ech = None;
                 path.local_address = None;
             }
         }
@@ -3155,6 +3252,32 @@ mod tests {
             }
         }
         assert!(seen >= 10);
+        Ok(())
+    }
+
+    /// What the outer carrier looks like does not reach the plain TCP link inside the TUN.
+    #[test]
+    fn tun_forwarding_leaves_the_outer_carriers_looks_behind() -> Result<()> {
+        let key = crate::tunnel_key::TunnelKey::generate()?.display();
+        let mut outer = vec![
+            serde_json::json!({"transport": "kcp", "kcp": {"lookalike": "srtp"}}),
+            serde_json::json!({"transport": "kcp", "kcp": {"hopping": {"enabled": true, "first_port": 41000, "last_port": 41007}}}),
+            serde_json::json!({"transport": "fec-udp", "fec": {"lookalike": "dtls"}}),
+        ];
+        if cfg!(feature = "browser-tls") {
+            outer.push(serde_json::json!({"transport": "grpc", "server_name": "tunnel.example.com", "tls_profile": "chrome", "ech": "auto"}));
+        }
+        for mut path in outer {
+            path["addr"] = "203.0.113.10:8443".into();
+            let mut client: Config = serde_json::from_value(serde_json::json!({
+                "mode": "client", "tunnel_key": key, "allowed_targets": ["127.0.0.1:22"], "paths": [path],
+                "tun": {"name": "ez0", "address": "10.25.0.2", "peer_address": "10.25.0.1", "forwarding_port": 47475}
+            }))?;
+            client.prepare()?;
+            client.validate()?;
+            let inner = client.tun_forwarding_config().with_context(|| path.to_string())?.context("no inner link")?;
+            assert!(inner.paths[0].transport == Transport::Tcp && inner.paths[0].ech.is_none());
+        }
         Ok(())
     }
 

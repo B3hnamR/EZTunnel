@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "eztunnel"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -765,13 +765,16 @@ dependencies = [
  "blake2",
  "blake3",
  "boring",
+ "boring-sys",
  "brotli-decompressor",
  "bytes",
  "clap",
  "console",
  "dialoguer",
  "ed25519-dalek",
+ "foreign-types",
  "futures-util",
+ "h2",
  "hex",
  "hkdf",
  "hmac",
@@ -785,6 +788,7 @@ dependencies = [
  "mimalloc",
  "p256",
  "rcgen 0.13.2",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

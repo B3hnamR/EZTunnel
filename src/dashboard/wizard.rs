@@ -12,19 +12,25 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 /// The carriers the dashboard can set up, in the order it offers them.
-pub const TRANSPORTS: [&str; 10] =
-    ["tcp", "wss", "xhttps", "https", "parallax", "fec-udp", "kcp", "xhttp", "ws", "http"];
+pub const TRANSPORTS: [&str; 13] =
+    ["tcp", "wss", "xhttps", "https", "grpc", "http2", "reality", "parallax", "fec-udp", "kcp", "xhttp", "ws", "http"];
 
 /// Which of the optional choices a carrier has, for the form (`GET /api/new-tunnel`).
 pub fn options_of(transport: Transport) -> Value {
     json!({
         "tls": transport.uses_tls(),
+        "sni": transport.has_certificate(),
+        "site": transport == Transport::Reality,
         "congestion": !plan::uses_udp(transport) && !plan::is_raw(transport),
         "pacer": matches!(transport, Transport::FecUdp),
         "speed": crate::manager::speed::applies(transport, false),
         "parallax": transport == Transport::Parallax,
         "game": !plan::is_raw(transport),
         "hopping": plan::uses_udp(transport),
+        "lookalike": plan::uses_udp(transport),
+        // Through a CDN, and hiding the domain there (ECH).
+        "cdn": plan::can_use_cdn(transport),
+        "ech": plan::can_use_cdn(transport) && transport.has_certificate() && cfg!(feature = "browser-tls"),
     })
 }
 
@@ -50,10 +56,12 @@ fn transport_of(word: &str) -> Result<Transport> {
 /// (where the dialing end connects), `carry` ("ports" or "socks"), `ports`, `protocol`
 /// ("tcp", "udp" or "both"), `socks_bind`, `reach` ("local" or "any"); optional, each only where
 /// the carrier has it: `parallax_mode` ("stream" or "packet"), `tls_profile` ("classic" or
-/// "chrome"), `tls_fragment`, `tcp_congestion` (an algorithm name or "system"), `fec_pacer`,
+/// "chrome"), `sni` (the site name shown in TLS), `site` (REALITY: the website it stands in for) with an optional `site_address` (its IP address), `tls_fragment`, `tcp_congestion` (an algorithm name or "system"), `fec_pacer`,
 /// `speed` ("default", "normal", "fast", "fast2", "fast3"), `pool` (1 to 16), `game` (Game mode:
 /// game UDP on the direct datagram path in copies) with `game_port`, `game_copies` and, for a
-/// direct tunnel, `iran_address` (how the foreign server reaches the Iran server).
+/// direct tunnel, `iran_address` (how the foreign server reaches the Iran server); `lookalike`
+/// ("srtp" or "dtls": what the packets of FEC-UDP and KCP look like); `cdn` (the domain of the CDN
+/// in front of the listening end, which the other end connects to instead of `address`) with `ech`.
 pub fn build(form: &Value) -> Result<Built> {
     build_with_key(form, TunnelKey::generate()?.display())
 }
@@ -63,9 +71,9 @@ pub const FAILOVER_MOST: usize = 4;
 
 /// The form keys that belong to one carrier. A failover form sets none of them for the whole
 /// tunnel: every carrier gets its defaults.
-const CARRIER_KEYS: [&str; 13] = [
-    "transport", "ipv6_transport", "tunnel_port", "parallax_mode", "tls_profile", "tls_fragment", "tcp_congestion",
-    "fec_pacer", "speed", "pool", "game", "game_port", "game_copies",
+const CARRIER_KEYS: [&str; 20] = [
+    "transport", "ipv6_transport", "tunnel_port", "parallax_mode", "tls_profile", "tls_fragment", "sni", "site", "site_address", "tcp_congestion",
+    "fec_pacer", "speed", "pool", "game", "game_port", "game_copies", "hopping", "lookalike", "cdn", "ech",
 ];
 
 /// The failover form's own keys besides `carriers`.
@@ -98,7 +106,7 @@ pub fn build_failover(form: &Value) -> Result<Built> {
     let mut merged: Option<Built> = None;
     for (index, carrier) in carriers.iter().enumerate() {
         let word = carrier["transport"].as_str().unwrap_or("").trim();
-        ensure!(TRANSPORTS.contains(&word), "carrier {}: choose one of {}", index + 1, TRANSPORTS.join(", "));
+        ensure!(TRANSPORTS.contains(&word) && word != "reality", "carrier {}: choose one of {}", index + 1, TRANSPORTS.join(", ").replace("reality, ", ""));
         let transport = transport_of(word)?;
         let port = match &carrier["tunnel_port"] {
             Value::Null => plan::default_tunnel_port(transport),
@@ -159,8 +167,25 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
     let chosen = if ipv6_entry { text("ipv6_transport") } else { text("transport") };
     ensure!(!(ipv6_entry && chosen.is_empty()), "choose the transport to run over IPv6");
     let game_entry = chosen == "game";
-    let transport = if game_entry { Transport::FecUdp } else { transport_of(&chosen)? };
+    // TCPMUX, WSSMUX, WSMUX: a carrier set up for many users. ICMP: raw packets that look like ping.
+    let mux = plan::mux_transport(&chosen);
+    let icmp = chosen == "icmp";
+    // SRTP, DTLS: FEC-UDP that looks like other traffic.
+    let look_entry = plan::look_named(&chosen);
+    ensure!(!(icmp && ipv6_entry), "ICMP runs between IPv4 addresses");
+    let transport = match mux {
+        Some(carrier) => carrier,
+        None if game_entry || look_entry.is_some() => Transport::FecUdp,
+        None if icmp => Transport::FecRaw,
+        None => transport_of(&chosen)?,
+    };
+    let real_ip = |key: &str, whose: &str| -> Result<std::net::Ipv4Addr> {
+        text(key).parse().ok().filter(|ip: &std::net::Ipv4Addr| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast())
+            .with_context(|| format!("ICMP needs the {whose} server's IPv4 address"))
+    };
+    let raw_ends = if icmp { Some((real_ip("iran_address", "Iran")?, real_ip("foreign_address", "foreign")?)) } else { None };
     let direction = match text("direction").as_str() {
+        _ if icmp => Direction::Reverse, // packets go both ways; nobody dials
         "" | "reverse" => Direction::Reverse,
         "direct" => Direction::Direct,
         other => bail!("unknown direction {other}"),
@@ -173,7 +198,18 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
             .filter(|p| *p > 0)
             .context("the tunnel port must be 1 to 65535")?,
     };
-    let address = text("address");
+    let cdn = match text("cdn").to_ascii_lowercase() {
+        domain if domain.is_empty() => None,
+        domain => {
+            ensure!(plan::can_use_cdn(transport), "{} does not go through a CDN", text("transport"));
+            plan::check_sni(&domain).context("the CDN's domain must be a name such as tunnel.example.com")?;
+            ensure!(!ipv6_entry, "a tunnel through a CDN has no IPv6 entry: the CDN chooses the addresses");
+            Some(domain)
+        }
+    };
+    let ech = form["ech"] == true;
+    ensure!(!ech || cdn.is_some() && options_of(transport)["ech"] == true, "ECH hides the domain of a CDN in a TLS transport");
+    let address = raw_ends.map_or_else(|| cdn.clone().unwrap_or_else(|| text("address")), |(iran, _)| iran.to_string());
     ensure!(!address.is_empty(), "the address of the server the other end connects to is missing");
     let ipv6 = ipv6_entry || address.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok();
     ensure!(
@@ -210,16 +246,45 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
         other => bail!("unknown Parallax mode {other}"),
     };
     let tls_profile = match text("tls_profile").as_str() {
-        "" | "classic" => crate::config::TlsProfile::Classic,
+        "" => None,
+        "classic" => Some(crate::config::TlsProfile::Classic),
         "chrome" => {
             offered("tls_profile", "tls")?;
-            crate::config::TlsProfile::Chrome
+            Some(crate::config::TlsProfile::Chrome)
         }
         other => bail!("unknown TLS look {other}"),
     };
     if flag("tls_fragment") {
         offered("tls_fragment", "tls")?;
     }
+    // The certificate comes from the tunnel key, so any site name can be shown in the handshake.
+    let sni = match text("sni").to_ascii_lowercase() {
+        name if name.is_empty() => None,
+        name => {
+            offered("sni", "sni")?;
+            ensure!(cdn.is_none(), "through a CDN the name is the CDN's domain");
+            plan::check_sni(&name)?;
+            Some(name)
+        }
+    };
+    let site = match text("site") {
+        site if site.is_empty() => {
+            ensure!(transport != Transport::Reality, "REALITY needs the website it stands in for");
+            None
+        }
+        site => {
+            offered("site", "site")?;
+            crate::reality_carrier::Options { site: site.clone(), address: None }.site()?;
+            Some(site.to_ascii_lowercase())
+        }
+    };
+    let site_address = match text("site_address") {
+        address if address.is_empty() => None,
+        address => {
+            offered("site_address", "site")?;
+            Some(address.parse::<std::net::IpAddr>().context("the website's address must be an IP address")?)
+        }
+    };
     let congestion = match text("tcp_congestion").as_str() {
         "" => None,
         word => {
@@ -260,6 +325,15 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
             Some((first, last))
         }
     };
+    let lookalike = match (look_entry, text("lookalike").as_str()) {
+        (Some(look), _) => look,
+        (None, "" | "none") => crate::udp_look::Look::None,
+        (None, word) => {
+            offered("lookalike", "lookalike")?;
+            plan::look_named(word).with_context(|| format!("unknown lookalike {word}"))?
+        }
+    };
+    ensure!(lookalike.is_none() || hopping.is_none(), "a lookalike and port hopping cannot be used together");
     let pool = match &form["pool"] {
         Value::Null => None,
         value => Some(
@@ -293,8 +367,8 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
             }
         };
         ensure!(
-            direction == Direction::Reverse || iran_host.is_some(),
-            "Game mode in a direct tunnel needs the Iran server's address"
+            direction == Direction::Reverse && cdn.is_none() || iran_host.is_some(),
+            "Game mode in a direct tunnel or through a CDN needs the Iran server's address"
         );
         Some(plan::GamePlan { port, copies, iran_host })
     } else {
@@ -306,18 +380,39 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
         plan.carry = carry;
         plan.protocol = protocol;
         plan.parallax_mode = parallax_mode;
-        plan.tls_profile = tls_profile;
+        if let Some(profile) = tls_profile {
+            plan.tls_profile = profile;
+        }
+        plan.reality_site = site.clone();
+        plan.reality_address = site_address;
         plan.tls_fragment = flag("tls_fragment");
+        plan.sni = sni.clone();
         plan.tcp_congestion = congestion.clone();
         plan.fec_pacer = flag("fec_pacer");
         plan.speed = speed;
         plan.hopping = hopping;
+        plan.lookalike = lookalike;
         if game.is_some() {
             plan.set_game(true);
             plan.game = game.clone();
         }
-        if let Some(pool) = pool {
+        if let Some(pool) = pool.filter(|_| !transport.single_session()) {
             plan.pool = pool;
+        }
+        if let Some((iran, foreign)) = raw_ends {
+            // Each end sends from the address the other one was given. Where that is not an address of
+            // the server itself (behind NAT), the server drops it when it saves the tunnel.
+            let (own, peer_ip) = if side == Side::Iran { (iran, foreign) } else { (foreign, iran) };
+            plan.raw = Some(plan::RawPlan { profile: "icmp".into(), peer_ip, ip_mode: plan::IpMode::Normal, interface: None, local_ip: Some(own), mirage: None });
+        }
+        if let Some(domain) = &cdn {
+            // The listening end is the CDN's origin: the CDN comes to its tunnel port.
+            plan.cdn = Some(plan::CdnPlan { domain: if plan.dials() { domain.clone() } else { String::new() } });
+            plan.xhttp_mode = crate::config::XhttpMode::Auto;
+            plan.ech = ech;
+            if plan.dials() {
+                plan.tunnel_port = plan::cdn_port(transport, plan.tunnel_port);
+            }
         }
         if plan.dials() {
             plan.peer_host = Some(address.clone());
@@ -350,14 +445,18 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
     let iran = plan_for(Side::Iran)?;
     let foreign = plan_for(Side::Foreign)?;
     let listening = if iran.dials() { Side::Foreign } else { Side::Iran };
-    let (iran, foreign) = (iran.to_json()?, foreign.to_json()?);
+    let (mut iran, mut foreign) = (iran.to_json()?, foreign.to_json()?);
+    if mux.is_some() {
+        (iran, foreign) = (plan::as_mux(&iran, pool)?, plan::as_mux(&foreign, pool)?);
+    }
     plan::check(&iran).context("the Iran end would not be valid")?;
     plan::check(&foreign).context("the foreign end would not be valid")?;
     Ok(Built { iran, foreign, listening })
 }
 
 /// Whether a configuration is one the dashboard may create (what `build` makes): an agent refuses
-/// anything else, so a hub can never install a raw-socket or TUN tunnel on it.
+/// anything else, so a hub can never install a TUN tunnel on it, nor a raw one other than ICMP
+/// between the two servers' own addresses.
 pub fn creatable(config: &Value) -> Result<()> {
     ensure!(config.get("tun").is_none_or(Value::is_null), "TUN tunnels are set up in the terminal manager");
     let entries = config["listeners"]
@@ -372,16 +471,210 @@ pub fn creatable(config: &Value) -> Result<()> {
     }
     for entry in entries {
         let transport = entry["transport"].as_str().unwrap_or("tcp");
+        let raw = entry.get("raw").filter(|raw| !raw.is_null());
+        if transport == "fec-raw" && raw.is_some_and(plain_icmp) {
+            continue;
+        }
         ensure!(TRANSPORTS.contains(&transport), "{transport} tunnels are set up in the terminal manager");
-        ensure!(entry.get("raw").is_none_or(Value::is_null), "raw tunnels are set up in the terminal manager");
+        ensure!(raw.is_none(), "raw tunnels are set up in the terminal manager");
     }
     plan::check(config)?;
     Ok(())
 }
 
+/// The website of a REALITY tunnel whose listening end `config` is.
+pub fn reality_of_listener(config: &Value) -> Option<crate::reality_carrier::Options> {
+    let listens = (config["mode"] == "server") != (config["server_dials"] == true);
+    let entry = if config["mode"] == "server" { &config["listeners"][0] } else { &config["paths"][0] };
+    if !listens || entry["transport"] != "reality" { return None; }
+    serde_json::from_value(entry["reality"].clone()).ok()
+}
+
+/// `config` with the raw carrier's own address left out when this server does not have it: behind
+/// NAT the address the other server knows is not one to send from.
+pub fn with_own_address(config: &Value, own: &[std::net::IpAddr]) -> Value {
+    let mut config = config.clone();
+    for key in ["listeners", "paths"] {
+        if let Some(raw) = config.get_mut(key).and_then(|list| list.get_mut(0)).and_then(|entry| entry.get_mut("raw")).and_then(Value::as_object_mut) {
+            let known = raw.get("local_ip").and_then(Value::as_str).and_then(|ip| ip.parse().ok()).is_none_or(|ip| own.contains(&ip));
+            if !known { raw.remove("local_ip"); }
+        }
+    }
+    config
+}
+
+/// The raw options of the ICMP entry and nothing more: no other packet type, interface or address.
+fn plain_icmp(raw: &Value) -> bool {
+    raw["profile"] == "icmp"
+        && raw.as_object().is_some_and(|raw| raw.keys().all(|key| ["profile", "peer_ip", "local_ip", "l4_port", "source_port"].contains(&key.as_str())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_name_is_shown_by_the_connecting_end_of_a_tls_carrier() {
+        for (direction, dialing, other) in [("reverse", "foreign", "iran"), ("direct", "iran", "foreign")] {
+            let mut f = form("wssmux", direction);
+            f["sni"] = json!(" WWW.Example.com ");
+            let built = build(&f).unwrap();
+            let ends = json!({"iran": built.iran["listeners"][0], "foreign": built.foreign["paths"][0]});
+            assert_eq!(ends[dialing]["server_name"], "www.example.com");
+            assert!(ends[other].get("server_name").is_none(), "the listening end needs nothing");
+            assert_eq!(ends[dialing]["tls_auto"], true);
+        }
+        for bad in ["localhost", "a b.com", "https://example.com", "example.com:443", "203.0.113.7", "-a.com", "a..com"] {
+            let mut f = form("https", "reverse");
+            f["sni"] = json!(bad);
+            assert!(build(&f).is_err(), "{bad}");
+        }
+        let mut f = form("tcp", "reverse");
+        f["sni"] = json!("www.example.com");
+        assert!(build(&f).unwrap_err().to_string().contains("does not apply"));
+    }
+
+    #[test]
+    fn a_reality_tunnel_has_the_same_website_on_both_ends_and_no_certificate() {
+        for direction in ["reverse", "direct"] {
+            let mut f = form("reality", direction);
+            assert!(build(&f).unwrap_err().to_string().contains("website"));
+            f["site"] = json!("WWW.Example.com");
+            let built = build(&f).unwrap();
+            for end in [&built.iran["listeners"][0], &built.foreign["paths"][0]] {
+                assert_eq!(end["reality"]["site"], "www.example.com");
+                assert!(end.get("tls_auto").is_none() && end.get("server_name").is_none());
+            }
+            creatable(&built.iran).unwrap();
+            creatable(&built.foreign).unwrap();
+            f["site_address"] = json!("198.51.100.80");
+            let built = build(&f).unwrap();
+            let (listening, dialing) = if direction == "reverse" { (&built.iran["listeners"][0], &built.foreign["paths"][0]) } else { (&built.foreign["paths"][0], &built.iran["listeners"][0]) };
+            assert_eq!(listening["reality"]["address"], "198.51.100.80");
+            assert!(dialing["reality"].get("address").is_none());
+            f["sni"] = json!("www.example.org");
+            assert!(build(&f).is_err(), "the website is the name");
+        }
+        let mut other = form("wss", "reverse");
+        other["site"] = json!("www.example.com");
+        assert!(build(&other).is_err());
+        let mut backup = form("tcp", "reverse");
+        backup["carriers"] = json!([{"transport": "tcp"}, {"transport": "reality", "tunnel_port": 8443}]);
+        assert!(build_failover(&backup).is_err());
+    }
+
+    #[test]
+    fn the_mux_entries_are_a_carrier_set_up_for_many_users() {
+        for (name, carrier) in plan::MUX {
+            let built = build(&form(name, "reverse")).unwrap();
+            let plain = build(&form(&plan::transport_name(carrier), "reverse")).unwrap();
+            for (end, before) in [(&built.iran, &plain.iran), (&built.foreign, &plain.foreign)] {
+                assert_eq!(end["max_streams"], 8192, "{name}");
+                assert_eq!(end["worker_threads"], 2, "not this server's number of processors");
+                assert_eq!(plan::shown_name(end), name);
+                assert_eq!(plan::shown_name(before), plan::transport_name(carrier), "the plain entry keeps its name");
+                creatable(end).unwrap();
+            }
+            assert_eq!(built.foreign["paths"][0]["connection_pool"], 9);
+            let mut chosen = form(name, "reverse");
+            chosen["pool"] = json!(3);
+            assert_eq!(build(&chosen).unwrap().foreign["paths"][0]["connection_pool"], 3, "the user's own number wins");
+            // Over IPv6 and in the other direction too.
+            assert_eq!(plan::shown_name(&build(&form(name, "direct")).unwrap().iran), name);
+        }
+        assert!(plan::mux_transport("tcp").is_none());
+    }
+
+    #[test]
+    fn a_cdn_tunnel_dials_the_domain_and_can_hide_it() {
+        for transport in ["xhttps", "grpc"] {
+            let mut f = form(transport, "reverse");
+            f["cdn"] = json!("Tunnel.Example.com");
+            f["tunnel_port"] = json!(2053);
+            let built = build(&f).unwrap();
+            let (listener, path) = (&built.iran["listeners"][0], &built.foreign["paths"][0]);
+            assert!(listener["addr"].as_str().unwrap().ends_with(":2053") && listener["tls_auto"] == true);
+            assert_eq!((&path["addr"], &path["server_name"]), (&json!("tunnel.example.com:2053"), &json!("tunnel.example.com")));
+            // A port no CDN passes on needs a rule there, and the CDN's usual port is dialed.
+            f["tunnel_port"] = json!(9000);
+            assert_eq!(build(&f).unwrap().foreign["paths"][0]["addr"], "tunnel.example.com:443");
+            assert!(path.get("tls_auto").is_none() && path.get("ech").is_none());
+            f["ech"] = json!(true);
+            if cfg!(feature = "browser-tls") {
+                let path = build(&f).unwrap().foreign["paths"][0].clone();
+                assert_eq!((&path["ech"], &path["tls_profile"]), (&json!("auto"), &json!("chrome")));
+            } else {
+                assert!(build(&f).is_err());
+            }
+            f["cdn"] = json!("");
+            assert!(build(&f).is_err(), "ECH without a CDN");
+        }
+        for (transport, domain) in [("tcp", "tunnel.example.com"), ("grpc", "203.0.113.7"), ("grpc", "https://x.example.com")] {
+            let mut f = form(transport, "reverse");
+            f["cdn"] = json!(domain);
+            assert!(build(&f).is_err(), "{transport} {domain}");
+        }
+    }
+
+    #[test]
+    fn lookalikes_are_entries_of_their_own_and_an_option_of_udp_carriers() {
+        for (entry, carrier) in [("srtp", "fec-udp"), ("dtls", "fec-udp")] {
+            let built = build(&form(entry, "reverse")).unwrap();
+            for (end, key) in [(&built.iran, "listeners"), (&built.foreign, "paths")] {
+                assert_eq!((&end[key][0]["transport"], &end[key][0]["fec"]["lookalike"]), (&json!(carrier), &json!(entry)));
+                assert_eq!(plan::shown_name(end), entry);
+                creatable(end).unwrap();
+            }
+        }
+        let mut kcp = form("kcp", "direct");
+        kcp["lookalike"] = json!("srtp");
+        assert_eq!(build(&kcp).unwrap().iran["listeners"][0]["kcp"]["lookalike"], "srtp");
+        kcp["hopping"] = json!(true);
+        assert!(build(&kcp).is_err(), "not together with hopping");
+        let mut tcp = form("tcp", "reverse");
+        tcp["lookalike"] = json!("srtp");
+        assert!(build(&tcp).is_err());
+        let mut odd = form("fec-udp", "reverse");
+        odd["lookalike"] = json!("quic");
+        assert!(build(&odd).is_err());
+    }
+
+    #[test]
+    fn icmp_runs_between_the_two_real_addresses_and_nothing_else_raw_is_created() {
+        let mut f = form("icmp", "direct");
+        assert!(build(&f).unwrap_err().to_string().contains("IPv4"), "both addresses are needed");
+        f["iran_address"] = json!("203.0.113.7");
+        f["foreign_address"] = json!("198.51.100.9");
+        f["pool"] = json!(4);
+        let built = build(&f).unwrap();
+        let (iran, foreign) = (&built.iran["listeners"][0], &built.foreign["paths"][0]);
+        assert_eq!((&iran["raw"]["peer_ip"], &foreign["raw"]["peer_ip"]), (&json!("198.51.100.9"), &json!("203.0.113.7")));
+        assert_eq!(iran["raw"]["profile"], "icmp");
+        assert_eq!((&iran["raw"]["local_ip"], &foreign["raw"]["local_ip"]), (&json!("203.0.113.7"), &json!("198.51.100.9")), "a server with several addresses uses this one");
+        assert!(built.iran.get("server_dials").is_none() && foreign.get("connection_pool").is_none());
+        for end in [&built.iran, &built.foreign] {
+            assert_eq!(plan::shown_name(end), "icmp");
+            creatable(end).unwrap();
+        }
+        // Only this: another packet type, or an address that is not this server's, is refused.
+        for (key, value) in [("profile", json!("tcp")), ("spoof_src_ip", json!("192.0.2.1")), ("interface", json!("eth0"))] {
+            let mut other = built.foreign.clone();
+            other["paths"][0]["raw"][key] = value;
+            assert!(creatable(&other).is_err(), "{key}");
+        }
+        let own = |ip: &str| [ip.parse().unwrap()];
+        assert_eq!(with_own_address(&built.iran, &own("203.0.113.7")), built.iran);
+        assert!(with_own_address(&built.iran, &own("10.0.0.5"))["listeners"][0]["raw"].get("local_ip").is_none(), "behind NAT");
+        let mut six = f.clone();
+        six["transport"] = json!("ipv6");
+        six["ipv6_transport"] = json!("icmp");
+        assert!(build(&six).is_err());
+        // One firewall rule on each end: the kernel does not answer the tunnel's pings.
+        let config = plan::check(&built.iran).unwrap();
+        let rules = crate::manager::rawfw::rules(&crate::manager::rawfw::endpoints(&config).unwrap(), "t");
+        assert_eq!(rules.iter().map(|r| r.command("-I")).collect::<Vec<_>>(),
+            ["iptables -w 2 -t mangle -I OUTPUT -p icmp -d 198.51.100.9 -m comment --comment eztunnel:t --icmp-type echo-reply -j DROP"]);
+    }
 
     fn form(transport: &str, direction: &str) -> Value {
         json!({"name": "game", "transport": transport, "direction": direction, "address": "203.0.113.7",
@@ -392,7 +685,10 @@ mod tests {
     fn both_ends_share_one_key_and_the_right_end_dials() {
         for transport in TRANSPORTS {
             for direction in ["reverse", "direct"] {
-                let f = form(transport, direction);
+                let mut f = form(transport, direction);
+                if transport == "reality" {
+                    f["site"] = json!("www.example.com");
+                }
                 let peer = "203.0.113.7:";
                 let built = build(&f).unwrap_or_else(|e| panic!("{transport} {direction}: {e:#}"));
                 assert_eq!(built.iran["tunnel_key"], built.foreign["tunnel_key"]);

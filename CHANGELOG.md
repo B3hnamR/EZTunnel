@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.16.0 (2026-12-20)
+
+### New transports
+
+- **REALITY** (`reality`): you choose a real website and the listening server stands in for it. Whoever
+  connects (a filter, a scanner, a browser) is passed on to that website and gets its own
+  handshake, certificate and pages. The other server makes a real TLS 1.3 handshake with the
+  website too, then sends one record that only a holder of the tunnel key can make, and the
+  connection becomes the tunnel's. A recorded connection that is played back reaches the website and
+  nothing else. The connecting side looks like Chrome by default. Both servers need the same website
+  (`reality.site`), and the listening one must reach it: creating the tunnel tries it first and says why
+  it cannot. `reality.address` is for a server that cannot look up names.
+- **GRPC** (`grpc`): every tunnel connection is one gRPC call that streams both ways over HTTP/2 and
+  TLS. It is made to pass through a CDN that forwards gRPC, and takes several calls on one
+  connection as a CDN sends them. Use a tunnel port the CDN passes on, such as 8443.
+- **HTTP2** (`http2`): one long HTTP/2 request inside TLS, for servers that connect directly.
+- **TCPMUX, WSSMUX, WSMUX**: TCP, WSS and WS with the Many users settings already applied. On the wire
+  they are the plain transports. A tunnel that already has those settings is now listed by this name.
+- **ICMP**: FEC-RAW with packets that look like ping, for routes that only let ping through. One
+  firewall rule keeps the system from answering the tunnel's own packets; without it almost
+  nothing gets through. The terminal asks before adding it, the dashboard adds it.
+- **SRTP, DTLS**: FEC-UDP whose packets look like a voice or video call, or like a DTLS connection, for
+  routes that block UDP they do not know. KCP can have the same look in its settings ("Looks like").
+- **ECH**: a tunnel through a CDN can hide its domain in the TLS handshake; a filter sees only the CDN's
+  own name. The key and the address are looked up over encrypted DNS.
+- **Site name shown in TLS (SNI)**: choose the name a filter sees for WSS, HTTPS, XHTTPS, GRPC and
+  HTTP2, when creating a tunnel and later in its settings.
+
+### Forwarded ports change without a restart
+
+- Adding, removing or pointing a forwarded port elsewhere no longer restarts the tunnel. Connections
+  that are open go on; a removed port takes nobody new while its TCP connections finish. If a new
+  port is in use, nothing changes and you are told which one. The tunnel still restarts when
+  something else changed too, for its first port below 1024, and once for a tunnel started by an
+  older version.
+
+### Dashboard
+
+- New look: new fonts, themes in light and dark, a search box for pages, tunnels and actions
+  (Ctrl K), clearer server and tunnel cards, and a live stream of each tunnel's traffic: blue is
+  received, white is sent, red is lost.
+- **Several dashboards for one server**: a server can be joined to more than one dashboard and
+  managed from each. Joining, leaving or pausing one leaves the others alone and restarts no
+  tunnel. This needs 0.16.0 or later on that server.
+- The new-tunnel form and the edit screen have all the new transports and settings. Tunnels through a
+  CDN can now be created in the dashboard too.
+
+### Transport check
+
+- One check in two steps: find which transports work, then tune the best of them. Ranking by speed
+  now always measures the speed.
+- It tests GRPC and HTTP2, and REALITY when you choose it and enter a website. It also tests
+  FEC-UDP looking like a call and like DTLS. The quick check is 30 tests instead of 22.
+
+### Fixed
+
+- A tunnel that cannot connect now says why in the log of the connecting server, at once and then every
+  ten minutes. Before, that log stayed silent.
+- The dashboard's Health page stopped loading on a server with both IPv4 and IPv6.
+- Creating a tunnel on a server with a very slow disk failed although the tunnel was being set up; the
+  dashboard now waits long enough.
+- A tunnel through a CDN was set up to connect to the CDN on port 443 (80 without TLS) whatever port the
+  server listens on. Cloudflare and others come to the server on the port they were connected to, so it
+  needed a rule in the CDN. It now connects on the tunnel port when the CDN passes that port on.
+- A KCP tunnel with port hopping that carries TUN + ports did not start.
+- A server that joined a dashboard again after being removed there is accepted again.
+
+### Compatibility
+
+- Tunnels from 0.15.0 and earlier keep working, also with 0.16.0 on one end only. A new transport
+  needs 0.16.0 on both servers.
+
 ## 0.15.0 (2026-12-10)
 
 ### FEC-UDP and KCP

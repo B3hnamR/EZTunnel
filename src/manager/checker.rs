@@ -385,11 +385,21 @@ fn choose_tune(iran_ip: IpAddr, foreign_ip: IpAddr, suggested: Vec<Transport>) -
         return Ok(None);
     };
     let mut options = Options::tune(presets[depth], transports);
+    ask_site(&mut options)?;
     let Some(priority) = choose_priority()? else {
         return Ok(None);
     };
     options.priority = priority;
     confirm_options(options, iran_ip, foreign_ip)
+}
+
+/// REALITY cases need the website they stand in for. Both servers listen in turn, so both must reach it.
+fn ask_site(options: &mut Options) -> Result<()> {
+    if options.transports.contains(&Transport::Reality) {
+        let current = Some(options.reality_site.clone()).filter(|site| !site.is_empty());
+        (options.reality_site, options.reality_address) = wizard::ask_reality_site(current.as_deref(), true)?;
+    }
+    Ok(())
 }
 
 /// A find check: preset, priority and (for Custom) every option; then the summary.
@@ -438,6 +448,9 @@ fn choose_find(iran_ip: IpAddr, foreign_ip: IpAddr) -> Result<Option<Options>> {
 /// The summary, with a way into every option, until the check starts or the operator goes back.
 fn confirm_options(mut options: Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Result<Option<Options>> {
     loop {
+        if options.measure_what_is_ranked() {
+            ui::note("Ranking by speed needs a speed: the download and upload tests are on.");
+        }
         if let Err(error) = options.validate() {
             ui::fail(&format!("{error:#}"));
             if !custom(&mut options, iran_ip, foreign_ip)? {
@@ -632,7 +645,7 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
         .iter()
         .map(|t| options.transports.contains(t) && unavailable(*t, iran_ip, foreign_ip).is_none())
         .collect();
-    let Some(chosen) = multi("Transports to check", &items, &defaults)? else {
+    let Some(chosen) = multi("Transports to check (for TCPMUX, WSSMUX or WSMUX, check TCP, WSS or WS)", &items, &defaults)? else {
         return Ok(false);
     };
     let mut transports = Vec::new();
@@ -647,6 +660,7 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
         }
     }
     options.transports = transports;
+    ask_site(options)?;
     if options.transports.contains(&Transport::Tun) {
         let items: Vec<String> = checker::TUN_PROFILES
             .iter()
@@ -714,6 +728,7 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
         TunFragment,
         ParallaxPacket,
         Game,
+        Lookalikes,
     }
     let mut rows: Vec<(Pick, String, bool)> = vec![
         (Pick::Ping, format!("Ping              {}", ui::dim("short requests through the tunnel")), options.pings > 0),
@@ -745,6 +760,10 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
     }
     if find && any_parallax {
         rows.push((Pick::ParallaxPacket, format!("Parallax packet mode {}", ui::dim("also check Parallax with lanes and error correction")), options.parallax_packet));
+    }
+    let any_fec_udp = chosen_has(|t| t == Transport::FecUdp);
+    if find && any_fec_udp {
+        rows.push((Pick::Lookalikes, format!("UDP lookalikes     {}", ui::dim("also check fec-udp looking like a call (SRTP) and like DTLS")), options.lookalikes));
     }
     let items: Vec<String> = rows.iter().map(|(_, label, _)| label.clone()).collect();
     let defaults: Vec<bool> = rows.iter().map(|(_, _, on)| *on).collect();
@@ -796,6 +815,7 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
         options.also_fragment = has(Pick::TunFragment);
         options.parallax_packet = !any_parallax || has(Pick::ParallaxPacket);
         options.also_game = has(Pick::Game);
+        options.lookalikes = !any_fec_udp || has(Pick::Lookalikes);
     } else {
         ui::note("A tune check runs every option each transport has; rounds repeat every case so one noisy run does not decide.");
         options.rounds = ask_number("Rounds of every case", u64::from(options.rounds), 1..=3)? as u8;
@@ -1595,6 +1615,8 @@ fn create_from(store: &Store, report: &Report, me: Side, case: &CaseResult) -> R
             peer_host: Some(other.clone()),
             ipv6: case.spec.ipv6,
             tested:Some(case.spec),
+            reality_site: Some(report.options.reality_site.clone()).filter(|site| !site.is_empty()),
+            reality_address: report.options.reality_address,
         }),
     )?;
     Ok(())

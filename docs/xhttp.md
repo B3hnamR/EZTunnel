@@ -93,6 +93,8 @@ For the client, use the path's `addr` as the origin bind address. `tls_auto` giv
 
 These fragments accompany the usual `mode` and `tunnel_key`. Complete files are in `examples/server-xhttp-cdn-server-dials.json` and `examples/client-xhttp-cdn-server-dials.json`. Without `server_dials`, the server listens and the client dials as usual. Behind a CDN every user arrives from a few edge addresses, so set `xhttp.max_requests_per_ip` to 0 on the listening side (the manager does this when you answer that the tunnel goes through a CDN).
 
+**The port.** A CDN such as Cloudflare comes to the server on the same port it was dialed on. Let the server listen on a port the CDN supports (443, 2053, 2083, 2087, 2096 or 8443 with TLS; 80, 2052, 2082, 2086, 2095, 8080 or 8880 without) and dial the domain on that port. The manager and the dashboard do this: the connecting side dials the tunnel port when it is one of these. With any other tunnel port they dial 443 (80 without TLS), and the CDN needs a rule that changes the port it uses towards the server.
+
 Configure your own proxy/CDN to route the Host and path to the origin, preserve request bodies, disable caching, and stream the download response. The core sends `Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no`. TLS verification stays enabled; no insecure TLS switch is provided. A custom origin CA can be supplied explicitly. An HTTP proxy/CDN must support streaming responses; finite uploads do not remove that requirement. External CDN deployments have not been verified merely by the local tests.
 
 ## Packet framing and limits

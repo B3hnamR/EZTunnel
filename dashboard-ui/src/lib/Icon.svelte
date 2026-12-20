@@ -11,6 +11,7 @@
     maintenance: [["path", { d: "M14 6a4 4 0 0 0-5 5L4 16l4 4 5-5a4 4 0 0 0 5-5l-3 3-3-1-1-3z" }]],
     settings: [["circle", { cx: 12, cy: 12, r: 3 }], ["path", { d: "M12 3v2m0 14v2m9-9h-2M5 12H3m15.4-6.4-1.4 1.4M7 17l-1.4 1.4m12.8 0L17 17M7 7 5.6 5.6" }]],
     play: [["path", { d: "M8 5v14l11-7z" }]],
+    note: [["circle", { cx: 12, cy: 12, r: 9 }], ["path", { d: "M12 7.5v5.5M12 16.4v.1" }]],
     pause: [["path", { d: "M8 5v14M16 5v14" }]],
     x: [["path", { d: "M6 6l12 12M18 6 6 18" }]],
     warn: [["path", { d: "M12 4 2.5 20h19zM12 10v4m0 3h.01" }]],
@@ -34,6 +35,9 @@
     lock: [["rect", { x: 5, y: 11, width: 14, height: 9, rx: 2 }], ["path", { d: "M8 11V8a4 4 0 0 1 8 0v3" }]],
     download: [["path", { d: "M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19h14" }]],
     dice: [["rect", { x: 4, y: 4, width: 16, height: 16, rx: 3 }], ["circle", { cx: 8.5, cy: 8.5, r: 1.5, fill: "currentColor", stroke: "none" }], ["circle", { cx: 15.5, cy: 8.5, r: 1.5, fill: "currentColor", stroke: "none" }], ["circle", { cx: 12, cy: 12, r: 1.5, fill: "currentColor", stroke: "none" }], ["circle", { cx: 8.5, cy: 15.5, r: 1.5, fill: "currentColor", stroke: "none" }], ["circle", { cx: 15.5, cy: 15.5, r: 1.5, fill: "currentColor", stroke: "none" }]],
+    more: [["path", { d: "M5 12h.01M12 12h.01M19 12h.01", "stroke-width": 3 }]],
+    side: [["path", { d: "m8 9 4-4 4 4M8 15l4 4 4-4" }]],
+    moon: [["path", { d: "M20 14.500A8.500 8.500 0 0 1 9.500 4 8.500 8.500 0 1 0 20 14.500Z" }]],
     chevron: [["path", { d: "m9 6 6 6-6 6" }]],
     grid: [["rect", { x: 4, y: 4, width: 7, height: 7, rx: 1.5 }], ["rect", { x: 13, y: 4, width: 7, height: 7, rx: 1.5 }], ["rect", { x: 4, y: 13, width: 7, height: 7, rx: 1.5 }], ["rect", { x: 13, y: 13, width: 7, height: 7, rx: 1.5 }]],
     rows: [["rect", { x: 4, y: 5, width: 16, height: 4, rx: 1.5 }], ["rect", { x: 4, y: 11, width: 16, height: 4, rx: 1.5 }], ["path", { d: "M4 19h16" }]],
@@ -42,7 +46,7 @@
   let { name, cls = "" } = $props();
 </script>
 
-<svg class="i {cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" data-i={name} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+<svg class="i {cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" data-i={name} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
   {#each I[name] as [tag, attrs]}
     {#if tag === "rect"}<rect {...attrs} />{:else if tag === "circle"}<circle {...attrs} />{:else}<path {...attrs} />{/if}
   {/each}

@@ -10,7 +10,7 @@
   import { t, num } from "./i18n.svelte.js";
   import { live } from "./live.svelte.js";
   import { fleet } from "./servers.svelte.js";
-  import { usedPorts, randomPort } from "./view.js";
+  import { usedPorts, randomPort, isSite, isIpText } from "./view.js";
 
   let { name = "", server = "local", onclose } = $props();
   let dialog = $state();
@@ -298,6 +298,9 @@
   );
   const changedSettings = $derived((screen?.settings ?? []).filter(settingChanged).length);
 
+  const siteOk = $derived(form.carrier?.site == null || isSite(form.carrier.site.trim().replace(/:\d{1,5}$/, "")));
+  const siteIpOk = $derived(!form.carrier?.site_address?.trim() || isIpText(form.carrier.site_address.trim()));
+  const sniOk = $derived(!form.carrier?.sni?.trim() || isSite(form.carrier.sni.trim()));
   /** Only what differs from the saved settings. */
   const changes = $derived.by(() => {
     if (!screen) return {};
@@ -324,6 +327,10 @@
     if (was.pool != null && whole(now.pool) && +plain(now.pool) !== was.pool) carrier.pool = +plain(now.pool);
     if (was.tls_profile != null && now.tls_profile !== was.tls_profile) carrier.tls_profile = now.tls_profile;
     if (was.tls_fragment != null && now.tls_fragment !== was.tls_fragment) carrier.tls_fragment = now.tls_fragment;
+    if (was.site != null && now.site.trim().toLowerCase() !== was.site && siteOk) carrier.site = now.site.trim().toLowerCase();
+    // Another website drops the address on the server, so an address still written here goes along.
+    if (was.site_address != null && siteIpOk && (now.site_address.trim() !== was.site_address || (carrier.site && now.site_address.trim()))) carrier.site_address = now.site_address.trim();
+    if (was.sni != null && now.sni.trim() !== was.sni && sniOk) carrier.sni = now.sni.trim();
     if (was.game && now.game) {
       const g = now.game;
       const same = g.on === was.game.on && (!g.on || (+g.port === was.game.port && +g.copies === was.game.copies && (g.iran_address ?? "") === (was.game.iran_address ?? "")));
@@ -334,6 +341,8 @@
       const same = h.on === was.hopping.on && (!h.on || (+plain(h.first) === was.hopping.first && +plain(h.last) === was.hopping.last));
       if (!same) carrier.hopping = h.on ? { on: true, first: +plain(h.first), last: +plain(h.last) } : { on: false };
     }
+    if (was.lookalike != null && now.lookalike !== was.lookalike) carrier.lookalike = now.lookalike;
+    if (was.ech != null && now.ech !== was.ech) carrier.ech = now.ech;
     if (was.mtu_discovery != null && now.mtu_discovery !== was.mtu_discovery) carrier.mtu_discovery = now.mtu_discovery;
     if (Object.keys(carrier).length) out.carrier = carrier;
     if (tunnelChange) out.tunnel_ports = tunnelChange;
@@ -382,9 +391,14 @@
     if (c.carrier?.pool != null) rows.push([t("chPool"), num(screen.carrier.pool), num(c.carrier.pool)]);
     if (c.carrier?.tls_profile) rows.push([t("chTlsLook"), t(screen.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic"), t(c.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic")]);
     if (c.carrier?.game) rows.push([t("chGame"), screen.carrier.game.on ? `${t("chOn")} · ${screen.carrier.game.copies}× · ${screen.carrier.game.port}` : t("chOff"), c.carrier.game.on ? `${t("chOn")} · ${c.carrier.game.copies}× · ${c.carrier.game.port}` : t("chOff")]);
+    if (c.carrier?.site) rows.push([t("realitySite"), screen.carrier.site, c.carrier.site]);
+    if (c.carrier?.site_address != null) rows.push([t("realityAddress"), screen.carrier.site_address || t("chNone"), c.carrier.site_address || t("chNone")]);
+    if (c.carrier?.sni != null) rows.push([t("ntSni"), screen.carrier.sni || t("chNone"), c.carrier.sni || t("chNone")]);
     if (c.carrier?.tls_fragment != null) rows.push([t("chTlsFrag"), screen.carrier.tls_fragment ? t("chOn") : t("chOff"), c.carrier.tls_fragment ? t("chOn") : t("chOff")]);
     const hopName = (h) => (h.on ? `${t("chOn")} · ${h.first}-${h.last}` : t("chOff"));
     if (c.carrier?.hopping) rows.push([t("hopH"), hopName(screen.carrier.hopping), hopName(c.carrier.hopping)]);
+    if (c.carrier?.lookalike != null) rows.push([t("lookH"), t("lookNames")[screen.carrier.lookalike], t("lookNames")[c.carrier.lookalike]]);
+    if (c.carrier?.ech != null) rows.push([t("echOn"), screen.carrier.ech ? t("chOn") : t("chOff"), c.carrier.ech ? t("chOn") : t("chOff")]);
     if (c.carrier?.mtu_discovery != null) rows.push([t("mtuH"), screen.carrier.mtu_discovery ? t("chOn") : t("chOff"), c.carrier.mtu_discovery ? t("chOn") : t("chOff")]);
     if (c.speed_limit) {
       const was = screen.speed_limit;
@@ -410,7 +424,7 @@
   const poolError = $derived(poolChanged && (!whole(form.carrier.pool) || +plain(form.carrier.pool) < 1 || +plain(form.carrier.pool) > 16) ? t("poolErr") : "");
   /** Speed modes exist for KCP and FEC carriers, and for Parallax in packet mode. */
   const speedShown = $derived(screen?.carrier?.speed != null || (screen?.carrier?.parallax_mode != null && form.carrier?.parallax_mode === "packet"));
-  const invalid = $derived(Boolean(tunnelError || hopError || speedError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
+  const invalid = $derived(Boolean(!sniOk || !siteOk || !siteIpOk || tunnelError || hopError || speedError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
   const portsChanged = $derived(Boolean(changes.ports || changes.proxy_protocol != null));
 
   function failureText(status) {
@@ -433,7 +447,7 @@
       const sent = kind === "edit" ? changes : null;
       // Port hopping must match too: it goes to the other end the same way.
       const alsoThere = [];
-      if (sent?.tunnel_ports || sent?.carrier?.hopping) {
+      if (sent?.tunnel_ports || sent?.carrier?.hopping || sent?.carrier?.lookalike != null || sent?.carrier?.site) {
         for (const o of onlineOthers) {
           const there = await getEditable(o.name, o.server);
           const body = {};
@@ -451,6 +465,22 @@
               return;
             }
             body.carrier = { hopping: sent.carrier.hopping };
+          }
+          // What the packets look like has to match as well.
+          if (sent.carrier?.lookalike != null) {
+            if (there.status !== 200 || there.data?.carrier?.lookalike == null) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            body.carrier = { ...body.carrier, lookalike: sent.carrier.lookalike };
+          }
+          // REALITY's website is the same on both servers.
+          if (sent.carrier?.site) {
+            if (there.status !== 200 || there.data?.carrier?.site == null) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            body.carrier = { ...body.carrier, site: sent.carrier.site };
           }
           alsoThere.push({ ...o, body });
         }
@@ -495,9 +525,9 @@
       } else if (data.restarted && data.came_up === false) {
         say(t("notUpT", name), true);
       } else if (kind === "undo") {
-        say(t(data.restarted ? "undoneRestartedT" : "undoneT", name));
+        say(t(data.live ? "undoneLiveT" : data.restarted ? "undoneRestartedT" : "undoneT", name));
       } else {
-        say(t(data.restarted ? "savedRestartedT" : "savedT", name));
+        say(t(data.live ? "savedLiveT" : data.restarted ? "savedRestartedT" : "savedT", name));
       }
       shut();
     } catch {
@@ -591,6 +621,29 @@
                 </div>
               {/if}
             </div>
+            {#if screen.carrier.site != null}
+              <div class="mt12">
+                <label class="flabel" for="ed-site">{t("realitySite")}</label>
+                <input id="ed-site" class="input ltr" bind:value={form.carrier.site} autocomplete="off" spellcheck="false" aria-invalid={!siteOk} aria-describedby="ed-site-h" />
+                <p id="ed-site-h" class="small m0 {siteOk ? 'muted' : 'bad-t'}">{t(siteOk ? "realitySiteEdit" : "realitySiteErr")}</p>
+                {#if screen.carrier.site_address != null}
+                  <label class="flabel mt12" for="ed-site-ip">{t("realityAddress")}</label>
+                  <input id="ed-site-ip" class="input ltr" bind:value={form.carrier.site_address} autocomplete="off" spellcheck="false" aria-invalid={!siteIpOk} aria-describedby="ed-site-ip-h" />
+                  <p id="ed-site-ip-h" class="small m0 {siteIpOk ? 'muted' : 'bad-t'}">{t(siteIpOk ? "realityAddressHelp" : "realityAddressErr")}</p>
+                {/if}
+              </div>
+            {/if}
+            {#if screen.carrier.sni != null}
+              <div class="mt12">
+                <label class="flabel" for="ed-sni">{t("ntSni")}</label>
+                <input id="ed-sni" class="input ltr" bind:value={form.carrier.sni} placeholder="www.example.com" autocomplete="off" spellcheck="false" aria-invalid={!sniOk} aria-describedby="ed-sni-h" />
+                <p id="ed-sni-h" class="small m0 {sniOk ? 'muted' : 'bad-t'}">{t(sniOk ? "ntSniHelp" : "ntSniErr")}</p>
+              </div>
+            {/if}
+            {#if screen.carrier.ech != null}
+              <label class="chk mt12"><input type="checkbox" bind:checked={form.carrier.ech} onchange={() => { if (form.carrier.ech && form.carrier.tls_profile != null) form.carrier.tls_profile = "chrome"; }} /><span>{t("echOn")}</span></label>
+              <p class="muted small m0">{t("echHelp")}</p>
+            {/if}
             {#if form.carrier.game}
               <label class="chk mt12"><input type="checkbox" bind:checked={form.carrier.game.on} /><span>{t("ntGame")}</span></label>
               <p class="muted small m0">{t("ntGameHelp")}</p>
@@ -632,11 +685,26 @@
             {/if}
           </section>
         {/if}
+        {#if screen.carrier?.lookalike != null}
+          <section class="ed-sec" aria-labelledby="ed-look-h">
+            <header><h3 id="ed-look-h">{t("lookH")}</h3>{#if changes.carrier?.lookalike != null}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
+            <p class="muted small m0" id="ed-look-help">{t("lookHelp")}</p>
+            <select class="input mt12" aria-labelledby="ed-look-h" aria-describedby="ed-look-help" bind:value={form.carrier.lookalike} onchange={() => { if (form.carrier.lookalike !== "none" && form.carrier.hopping) form.carrier.hopping.on = false; }}>
+              {#each ["none", "srtp", "dtls"] as v}<option value={v}>{t("lookNames")[v]}</option>{/each}
+            </select>
+            {#if changes.carrier?.lookalike != null && onlineOthers.length}
+              <div class="note info" role="note"><Icon name="route" /><span>{t("hopBoth", onlineOthers.map((o) => `${o.name} · ${o.serverName}`).join(", "))}</span></div>
+            {:else if changes.carrier?.lookalike != null}
+              <div class="note warn" role="note"><Icon name="warn" /><span>{t("lookAlone")}</span></div>
+            {/if}
+          </section>
+        {/if}
         {#if screen.carrier?.hopping}
           <section class="ed-sec" aria-labelledby="ed-hop-h">
             <header><h3 id="ed-hop-h">{t("hopH")}</h3>{#if changes.carrier?.hopping || changes.carrier?.mtu_discovery != null}<span class="dot" title={t("changesN", 1)}></span>{/if}</header>
             <p class="muted small m0">{t("hopHelp")}</p>
-            <label class="switch mt12"><input type="checkbox" role="switch" bind:checked={form.carrier.hopping.on} />{t("hopOn")}</label>
+            <label class="switch mt12"><input type="checkbox" role="switch" bind:checked={form.carrier.hopping.on} disabled={(form.carrier.lookalike ?? "none") !== "none"} />{t("hopOn")}</label>
+            {#if (form.carrier.lookalike ?? "none") !== "none"}<p class="muted small m0">{t("lookNoHop")}</p>{/if}
             {#if form.carrier.hopping.on}
               <div class="ed-grid">
                 <div><label class="flabel" for="ed-hop1">{t("hopFirst")}</label><input id="ed-hop1" class="input ltr" inputmode="numeric" bind:value={form.carrier.hopping.first} aria-invalid={Boolean(hopError)} aria-describedby="ed-hop-note" /></div>
@@ -812,7 +880,7 @@
       {#if problem}
         <div class="note bad" role="alert"><Icon name="warn" /><span>{problem.text}{#if problem.detail}{" "}<span class="ltr">{problem.detail}</span>{/if}</span></div>
       {:else if changed}
-        <div class="note info" role="note"><Icon name="restart" /><span>{t("saveNote")}</span></div>
+        <div class="note info" role="note"><Icon name="restart" /><span>{t(Object.keys(changes).join() === "ports" ? "savePortsNote" : "saveNote")}</span></div>
       {/if}
       {#if askUndo}
         <div class="note warn eundo" role="alert">
@@ -841,7 +909,7 @@
       </div>
       <button class="btn" onclick={shut} disabled={working}>{t("cancel")}</button>
       <button class="btn primary" onclick={() => run("edit")} disabled={!changed || invalid || working} aria-busy={pending[key] === "edit"} title="Ctrl+Enter">
-        {pending[key] === "edit" ? t("saving") : t("saveRestart")}
+        {pending[key] === "edit" ? t("saving") : t(Object.keys(changes).join() === "ports" ? "save" : "saveRestart")}
       </button>
     </div>
   {/if}

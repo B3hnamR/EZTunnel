@@ -49,6 +49,8 @@ pub struct EditOutcome {
     /// It did not stay up, so the previous settings were put back (and started again).
     pub reverted: bool,
     pub detail: Option<String>,
+    /// Only forwarded ports changed, and the running tunnel took them without a restart.
+    pub live: bool,
 }
 
 /// What an action did.
@@ -363,6 +365,14 @@ fn pair_differs(config: &serde_json::Value, name: &str, pair: &str) -> Option<an
 }
 
 impl LocalOps {
+    /// REALITY's listening end is no use without its website, so that is tried before anything is saved.
+    fn try_website(config: &serde_json::Value) -> Result<()> {
+        match super::wizard::reality_of_listener(config) {
+            Some(website) => crate::reality_carrier::check_site(&website, crate::manager::own_addresses()),
+            None => Ok(()),
+        }
+    }
+
     fn install_new(store: &Store, name: &str, install: impl FnOnce() -> Result<()>, remove_service: impl FnOnce() -> Result<()>) -> Result<()> {
         if let Err(error) = install() {
             if let Err(cleanup) = remove_service().and_then(|_| store.remove_locked(name)) {
@@ -389,7 +399,16 @@ impl LocalOps {
     fn save_with_revert(store: &Store, name: &str, edited: &serde_json::Value) -> Result<EditOutcome> {
         let had_service = service::state(store, name) != State::NoService;
         let earlier = store.previous_bytes(name);
+        let before = store.read(name)?;
         store.save(name, edited)?;
+        match service::change_ports_live(store, name, &before, edited) {
+            service::LivePorts::Done => return Ok(EditOutcome { changed: true, live: true, came_up: Some(true), ..EditOutcome::default() }),
+            service::LivePorts::Refused(why) => {
+                store.take_back_save(name, earlier.as_deref()).context("put the previous settings back")?;
+                bail!("{why}. Nothing was changed.");
+            }
+            service::LivePorts::Restart => {}
+        }
         if !store.system || !had_service {
             return Ok(EditOutcome { changed: true, ..EditOutcome::default() });
         }
@@ -399,7 +418,7 @@ impl LocalOps {
         }
         store.take_back_save(name, earlier.as_deref()).context("put the previous settings back")?;
         let (back_up, _) = Self::restart_saved(store, name);
-        Ok(EditOutcome { changed: true, restarted: true, came_up: Some(back_up), reverted: true, detail: problem })
+        Ok(EditOutcome { changed: true, restarted: true, came_up: Some(back_up), reverted: true, detail: problem, live: false })
     }
 }
 
@@ -473,6 +492,9 @@ impl Ops for LocalOps {
         if edited == config {
             return Ok(EditOutcome::default());
         }
+        if super::wizard::reality_of_listener(&edited) != super::wizard::reality_of_listener(&config) {
+            Self::try_website(&edited)?;
+        }
         Self::save_with_revert(&store, name, &edited)
     }
 
@@ -485,7 +507,11 @@ impl Ops for LocalOps {
         }
         let had_service = service::state(&store, name) != State::NoService;
         let earlier = store.previous_bytes(name);
+        let before = store.read(name)?;
         store.restore_previous(name)?;
+        if service::change_ports_live(&store, name, &before, &store.read(name)?) == service::LivePorts::Done {
+            return Ok(EditOutcome { changed: true, live: true, came_up: Some(true), ..EditOutcome::default() });
+        }
         if !store.system || !had_service {
             return Ok(EditOutcome { changed: true, ..EditOutcome::default() });
         }
@@ -497,7 +523,7 @@ impl Ops for LocalOps {
         // return, and the undone version stays the one to go back to.
         store.take_back_save(name, earlier.as_deref()).context("put the settings from before back")?;
         let (back_up, _) = Self::restart_saved(&store, name);
-        Ok(EditOutcome { changed: true, restarted: true, came_up: Some(back_up), reverted: true, detail: problem })
+        Ok(EditOutcome { changed: true, restarted: true, came_up: Some(back_up), reverted: true, detail: problem, live: false })
     }
 
     fn create(&self, name: &str, config: &serde_json::Value) -> Result<Outcome> {
@@ -507,6 +533,8 @@ impl Ops for LocalOps {
             Self::store()
         })()
         .map_err(|error| anyhow::anyhow!("{UNCHANGED}: {error:#}"))?;
+        Self::try_website(config).map_err(|error| anyhow::anyhow!("{UNCHANGED}: {error:#}"))?;
+        let config = &super::wizard::with_own_address(config, &crate::manager::own_addresses());
         // As context, so a busy lock keeps its code under the same words.
         let _lock = store.lock(name, false).context(UNCHANGED)?;
         if store.names()?.iter().any(|n| n == name) {
@@ -516,7 +544,17 @@ impl Ops for LocalOps {
         if !store.system {
             return Ok(Outcome { changed: true, came_up: None });
         }
-        Self::install_new(&store, name, || service::install_with(&store, name, &installed_program()), || service::remove(name))?;
+        let install = || {
+            service::install_with(&store, name, &installed_program())?;
+            // ICMP: without the rule that keeps the kernel from answering the tunnel's packets,
+            // those answers take the place of the tunnel's and almost nothing gets through.
+            let parsed = crate::manager::plan::check(config)?;
+            if crate::manager::rawfw::endpoints(&parsed).is_some() {
+                crate::manager::rawfw::enable(name, &parsed).context("ICMP needs one firewall rule, and it could not be added")?;
+            }
+            Ok(())
+        };
+        Self::install_new(&store, name, install, || service::remove(name))?;
         let up = service::watch_started(|| service::state(&store, name) == State::Running, std::thread::sleep);
         Ok(Outcome { changed: true, came_up: Some(up) })
     }

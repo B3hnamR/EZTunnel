@@ -1,7 +1,7 @@
 //! Authenticated reverse forwarding. Every task is owned by a enclosing JoinSet;
 //! dropping `run` closes tunnels, listeners, and forwarded sockets.
 use crate::{
-    config::{ClientPath, Config, Listener, MapKind, Mode, decode_key},
+    config::{ClientPath, Config, Listener, Mode, decode_key},
     limits::{AcceptBackoff, PendingLimiter, RetryPause, jitter},
     stats::{Stats, report},
     transport::{self, SecureConnection},
@@ -27,6 +27,7 @@ use tokio::{
 
 mod control;
 mod failover;
+mod live_ports;
 mod quality;
 mod socks_udp;
 
@@ -1030,11 +1031,19 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                     limit => limit,
                 },
             );
+            // The forwarded ports can change while the tunnel runs when one listener holds them all
+            // (with failover it is the first one).
+            let (changes, mut wanted_ports) = if config.listeners.len() == 1 || config.failover.enabled {
+                let (sender, receiver) = mpsc::channel(4);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
             if let Some(path) = control_path.clone() {
                 let (all, stats, tuning) =
                     (all.clone(), stats.clone(), Tuning::from_config(&config));
                 let gaming=gaming.clone();
-                tasks.spawn(async move { control::serve(&path, Some(all), stats, tuning,gaming).await });
+                tasks.spawn(async move { control::serve(&path, Some(all), stats, tuning,gaming,changes).await });
             }
             let fresh_ms = config.heartbeat_sec.saturating_mul(3000).max(1000);
             let locals: Vec<Arc<Pool>> = config
@@ -1088,6 +1097,7 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                     stats.clone(),
                     gaming.clone(),
                     speed.clone(),
+                    wanted_ports.take(),
                 ));
             }
             if let Some(addr) = &config.socks5 {
@@ -1110,7 +1120,7 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
             if let Some(path) = control_path.clone() {
                 let (stats, tuning) = (stats.clone(), Tuning::from_config(&config));
                 let gaming=gaming.clone();
-                tasks.spawn(async move { control::serve(&path, None, stats, tuning,gaming).await });
+                tasks.spawn(async move { control::serve(&path, None, stats, tuning,gaming,None).await });
             }
             let slots = Arc::new(Semaphore::new(config.max_connections));
             let pending =
@@ -1170,6 +1180,7 @@ async fn server_listener(
     stats: Arc<Stats>,
     gaming: Option<Arc<crate::gaming::Hub>>,
     speed: Arc<crate::rate::Caps>,
+    mut wanted_ports: Option<mpsc::Receiver<live_ports::Change>>,
 ) -> Result<()> {
     let mut socket = if config.server_dials {
         None
@@ -1186,39 +1197,19 @@ async fn server_listener(
         .map(|key| decode_key(key))
         .collect::<Result<_>>()?;
     let allowed = Arc::new(allowed);
-    let mut maps = JoinSet::new();
-    for map in listener.maps.clone() {
-        // The tunnel's cap and this port's own.
-        let rate = crate::rate::Limit::of(&[&speed, &crate::rate::Caps::new(&map.speed_limit.unwrap_or_default())]);
-        match map.kind {
-            MapKind::Tcp => {
-                maps.spawn(tcp_map(
-                    map.bind,
-                    map.target,
-                    map.proxy_protocol,
-                    front.clone(),
-                    users.clone(),
-                    config.max_streams,
-                    Tuning::from_config(&config),
-                    stats.clone(),
-                    rate,
-                ));
-            }
-            MapKind::Udp => {
-                maps.spawn(udp_map(
-                    map.bind,
-                    map.target,
-                    front.clone(),
-                    users.clone(),
-                    config.max_streams,
-                    Tuning::from_config(&config),
-                    stats.clone(),
-                    gaming.clone(),
-                    rate,
-                ));
-            }
-        }
-    }
+    let mut ports = live_ports::Ports::open(
+        live_ports::Shared {
+            sessions: front,
+            users,
+            max_streams: config.max_streams,
+            tuning: Tuning::from_config(&config),
+            stats: stats.clone(),
+            gaming,
+            speed,
+        },
+        &listener.maps,
+    )
+    .await?;
     let mut connections = JoinSet::new();
     let mut backoff = AcceptBackoff::new();
     // Tied to this listener's own loop, not a detached task: it must stop exactly when this
@@ -1296,9 +1287,13 @@ async fn server_listener(
                     Err(error) => tracing::warn!(%error, "tunnel session task failed"),
                 }}
             }
-            result = maps.join_next(), if !maps.is_empty() => {
-                result.context("map task missing")?.context("map task panicked")??;
-                bail!("map listener stopped");
+            failed = ports.failed() => failed?,
+            wanted = async { match &mut wanted_ports { Some(changes) => changes.recv().await, None => std::future::pending().await } } => {
+                // No sender left: this process has no control socket, and the ports stay as they are.
+                let Some(live_ports::Change { maps, answer }) = wanted else { wanted_ports = None; continue; };
+                let mut next = (*config).clone();
+                next.listeners[0].maps = maps.clone();
+                let _ = answer.send(ports.change(&next, maps).await);
             }
         }
     }
@@ -1373,12 +1368,25 @@ async fn server_reverse_path(
                     tracing::debug!(%error, "reverse session closed");
                 }
             }
-            Err(error) => tracing::debug!(%error, "reverse dial failed"),
+            Err(error) => dial_failed(&listener.addr, &error),
         }
         if extra {
             return Ok(());
         }
         time::sleep(jitter(retry.next(started.elapsed(), dead))).await;
+    }
+}
+
+/// Says why the other server is not reached: at once, then every ten minutes while it lasts, and not
+/// once for each connection of the pool.
+fn dial_failed(address: &str, error: &anyhow::Error) {
+    static TOLD: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    tracing::debug!(%address, error = format!("{error:#}"), "connecting to the other server failed");
+    let mut told = TOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    told.retain(|(_, at)| at.elapsed() < Duration::from_secs(600));
+    if !told.iter().any(|(known, _)| known == address) {
+        told.push((address.to_string(), Instant::now()));
+        tracing::warn!(%address, reason = format!("{error:#}"), "cannot connect to the other server; trying again");
     }
 }
 
@@ -1475,7 +1483,7 @@ async fn client_path(
                     tracing::debug!(%error, "tunnel connection ended");
                 }
             }
-            Err(error) => tracing::debug!(address = %path.addr, %error, "tunnel connection failed"),
+            Err(error) => dial_failed(&path.addr, &error),
         }
         // An extra session of a grown pool is not kept up: the pool opens another when needed.
         if extra {
@@ -2248,30 +2256,30 @@ async fn udp_idle(activity: &Mutex<Instant>, idle: Duration) {
 
 #[allow(clippy::too_many_arguments)]
 async fn tcp_map(
+    listener: live_ports::Held<TcpListener>,
     bind: String,
-    target: String,
-    proxy_version: Option<u8>,
+    mut rules: watch::Receiver<live_ports::Rules>,
     pool: Sessions,
     users: Arc<PendingLimiter>,
     limit: usize,
     tuning: Tuning,
     stats: Arc<Stats>,
-    rate: crate::rate::Limit,
 ) -> Result<()> {
-    let listener = TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("bind TCP map {bind}"))?;
     let permits = Arc::new(Semaphore::new(limit));
     let mut tasks = JoinSet::new();
     let mut backoff = AcceptBackoff::new();
     tracing::info!(address = %bind, "TCP map ready");
     loop {
         tokio::select! {
+            changed = rules.changed() => {
+                if changed.is_err() { break; }
+            }
             accepted = listener.accept() => {
                 let (socket, user) = match accepted {
                     Ok(accepted) => { backoff.succeeded(); accepted }
                     Err(error) => { backoff.failed("accept", error).await?; continue; }
                 };
+                let live_ports::Rules { target, proxy_protocol: proxy_version, rate } = rules.borrow().clone();
                 // Who connected to which address, for the destination's PROXY header.
                 let proxy = proxy_version.and_then(|version| {
                     crate::wire::ProxyInfo::new(version, user, socket.local_addr().ok()?)
@@ -2286,8 +2294,6 @@ async fn tcp_map(
                 let Some(session) = pool.pick() else { stats.refuse_stream(); continue; };
                 let Ok((id, mut rx)) = session.register(None) else { stats.refuse_stream(); continue; };
                 let guard = StreamGuard { session: session.clone(), id };
-                let target = target.clone();
-                let rate = rate.clone();
                 tasks.spawn(async move {
                     let (_permit, _guard, _user) = (permit, guard, user_slot);
                     session_scope(&session, close_stream(&session, id, async {
@@ -2306,6 +2312,13 @@ async fn tcp_map(
             result = tasks.join_next(), if !tasks.is_empty() => { log_forward_result(result); }
         }
     }
+    // The port was taken out of the list: nobody new, and whoever is connected finishes.
+    drop(listener);
+    tracing::info!(address = %bind, connections = tasks.len(), "TCP map closed");
+    while let Some(result) = tasks.join_next().await {
+        log_forward_result(Some(result));
+    }
+    Ok(())
 }
 
 fn log_forward_result(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>) {
@@ -2317,21 +2330,18 @@ fn log_forward_result(result: Option<std::result::Result<Result<()>, tokio::task
 }
 
 async fn udp_map(
+    socket: live_ports::Held<UdpSocket>,
     bind: String,
-    target: String,
+    mut rules: watch::Receiver<live_ports::Rules>,
     pool: Sessions,
     users: Arc<PendingLimiter>,
     limit: usize,
     tuning: Tuning,
     stats: Arc<Stats>,
     gaming: Option<Arc<crate::gaming::Hub>>,
-    rate: crate::rate::Limit,
 ) -> Result<()> {
-    let socket = Arc::new(
-        UdpSocket::bind(&bind)
-            .await
-            .with_context(|| format!("bind UDP map {bind}"))?,
-    );
+    let socket = Arc::new(socket);
+    let live_ports::Rules { mut target, mut rate, .. } = rules.borrow().clone();
     let mut peers: HashMap<SocketAddr, mpsc::Sender<QueuedDatagram>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut backoff = AcceptBackoff::new();
@@ -2343,6 +2353,13 @@ async fn udp_map(
     tracing::info!(address = %bind, "UDP map ready");
     loop {
         tokio::select! {
+            changed = rules.changed() => {
+                // Closed: the socket goes, and with it the conversations that answer through it.
+                if changed.is_err() { break; }
+                // Another destination: each sender's next packet starts a new conversation there.
+                live_ports::Rules { target, rate, .. } = rules.borrow().clone();
+                peers.clear();
+            }
             _ = prune.tick() => {
                 peers.retain(|_, sender| !sender.is_closed());
             }
@@ -2485,6 +2502,8 @@ async fn udp_map(
             result = tasks.join_next(), if !tasks.is_empty() => { log_forward_result(result); }
         }
     }
+    tracing::info!(address = %bind, "UDP map closed");
+    Ok(())
 }
 
 async fn socks_listener(

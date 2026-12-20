@@ -47,6 +47,9 @@ pub struct Pairing {
     pub http_path: Option<String>,
     #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
     pub sni: Option<String>,
+    /// REALITY: the website.
+    #[serde(rename = "ts", default, skip_serializing_if = "Option::is_none")]
+    pub reality_site: Option<String>,
     #[serde(rename = "x", default, skip_serializing_if = "Option::is_none")]
     pub xhttp_mode: Option<XhttpMode>,
     /// Parallax packet mode; absent means stream mode.
@@ -102,6 +105,9 @@ pub struct Pairing {
     /// FEC-UDP and KCP: port hopping over (first, last).
     #[serde(rename = "j", default, skip_serializing_if = "Option::is_none")]
     pub hopping: Option<(u16, u16)>,
+    /// FEC-UDP and KCP: what the packets look like.
+    #[serde(rename = "lk", default, skip_serializing_if = "crate::udp_look::Look::is_none")]
+    pub lookalike: crate::udp_look::Look,
     /// KCP: MTU discovery is on at the creating end.
     #[serde(rename = "kd", default, skip_serializing_if = "std::ops::Not::not")]
     pub kcp_mtu_discovery: bool,
@@ -381,7 +387,7 @@ pub fn from_config(
         }
     }
     // A dialing creator already knows the CDN domain from its own settings.
-    let cdn = cdn.or_else(|| entry["xhttp"]["host"].as_str().map(str::to_string));
+    let cdn = cdn.or_else(|| super::plan::cdn_domain(entry).map(str::to_string));
     let mut settings = BTreeMap::new();
     for setting in relevant(&Scope::of_config(config)?) {
         if is_local_only(setting.name) {
@@ -405,6 +411,7 @@ pub fn from_config(
         cdn,
         http_path: entry["http_path"].as_str().map(str::to_string),
         sni: entry["server_name"].as_str().map(str::to_string),
+        reality_site: entry["reality"]["site"].as_str().map(str::to_string),
         xhttp_mode: entry["xhttp"]
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok()),
@@ -416,6 +423,7 @@ pub fn from_config(
         ipv6: is_ipv6(config),
         low_delay: entry["fec"]["profile"].as_str() == Some("gaming"),
         hopping: super::plan::hopping_of(config),
+        lookalike: super::plan::lookalike_of(config).unwrap_or_default(),
         kcp_mtu_discovery: transport == Transport::Kcp && entry["kcp"]["mtu_discovery"] == true,
         // Both only mean something on the side that dials; on a listener they are not in effect,
         // and sending them would switch them on at the other end without anyone asking.
@@ -456,7 +464,7 @@ pub struct Missing {
     /// The Iran server must choose between port forwarding and SOCKS5.
     pub carry: bool,
     /// This server is the origin behind the other server's CDN: the code holds the CDN's port
-    /// (80 or 443), not the port the CDN forwards to, so this server must pick its own.
+    /// port, which may not be the one the CDN forwards to, so this server must confirm its own.
     pub port: bool,
 }
 
@@ -514,7 +522,9 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
             Some(domain) => {
                 plan.cdn = Some(CdnPlan {
                     domain: domain.to_string(),
-                })
+                });
+                // The code has the port the other server listens on.
+                plan.tunnel_port = super::plan::cdn_port(plan.transport, pairing.port);
             }
             None => {
                 plan.peer_host = Some(
@@ -530,13 +540,12 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
         plan.cdn = Some(CdnPlan {
             domain: String::new(),
         });
-        // The code has the port the other server dials on the CDN. The CDN forwards to a port of
-        // the origin that only this server knows; suggest one the usual CDNs support.
-        plan.tunnel_port = if plan.transport.uses_tls() {
-            8443
-        } else {
-            8080
-        };
+        // The code has the port the other server dials on the CDN, usually the one the CDN comes
+        // to this server on. A CDN's standard port is often taken here and may have a rule that
+        // leads elsewhere: suggest another one the usual CDNs support.
+        if matches!(pairing.port, 80 | 443) {
+            plan.tunnel_port = super::plan::default_tunnel_port(plan.transport);
+        }
         missing.port = true;
     }
     if let Some(path) = &pairing.http_path {
@@ -545,6 +554,7 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
     if plan.dials() && plan.cdn.is_none() {
         plan.sni = pairing.sni.clone();
     }
+    plan.reality_site = pairing.reality_site.clone();
     if let Some(mode) = pairing.xhttp_mode {
         plan.xhttp_mode = mode;
     }
@@ -564,6 +574,9 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
     plan.hopping = pairing.hopping.filter(|_| super::plan::uses_udp(plan.transport));
     if let Some((first, last)) = plan.hopping {
         ensure!(first >= 1024 && last >= first && last - first < 256, "the code's port hopping range is not valid");
+    }
+    if super::plan::uses_udp(plan.transport) {
+        plan.lookalike = pairing.lookalike;
     }
     plan.kcp_mtu_discovery = pairing.kcp_mtu_discovery;
     if pairing.ipv6 {
@@ -784,20 +797,29 @@ mod tests {
 
     #[test]
     fn the_origin_of_a_cdn_tunnel_is_asked_for_its_own_port() {
-        // Foreign dials through a CDN (edge port 443); Iran is the origin and imports the code.
+        // Foreign dials through a CDN; Iran is the origin and imports the code.
         let mut creator = plan(Side::Foreign, Direction::Reverse, Transport::Xhttps);
         creator.cdn = Some(CdnPlan {
             domain: "tunnel.example.com".into(),
         });
-        let config = creator.to_json().unwrap();
-        let code = encode(&from_config(&config, None, None).unwrap()).unwrap();
-        let (origin, missing) = to_plan(&decode(&code).unwrap()).unwrap();
-        assert!(missing.port, "the origin must be asked for its port");
-        assert_eq!(origin.side, Side::Iran);
-        assert_ne!(
-            origin.tunnel_port, 443,
-            "the CDN edge port is not the origin's"
-        );
+        for (dialed, suggested) in [(443, 8443), (8443, 8443), (2053, 2053)] {
+            creator.tunnel_port = dialed;
+            let config = creator.to_json().unwrap();
+            let code = encode(&from_config(&config, None, None).unwrap()).unwrap();
+            let (origin, missing) = to_plan(&decode(&code).unwrap()).unwrap();
+            assert!(missing.port, "the origin must be asked for its port");
+            assert_eq!((origin.side, origin.tunnel_port), (Side::Iran, suggested));
+        }
+        // The other way round: the origin creates the tunnel and names its CDN domain.
+        for (listens, dialed) in [(8443, 8443), (9000, 443)] {
+            let mut origin = plan(Side::Iran, Direction::Reverse, Transport::Xhttps);
+            origin.cdn = Some(CdnPlan { domain: String::new() });
+            origin.tunnel_port = listens;
+            let config = origin.to_json().unwrap();
+            let code = encode(&from_config(&config, None, Some("tunnel.example.com".into())).unwrap()).unwrap();
+            let (dialer, _) = to_plan(&decode(&code).unwrap()).unwrap();
+            assert_eq!(dialer.to_json().unwrap()["paths"][0]["addr"], format!("tunnel.example.com:{dialed}"));
+        }
         // Without a CDN the port in the code is the one to listen on.
         let plain = plan(Side::Foreign, Direction::Reverse, Transport::Xhttps);
         let config = plain.to_json().unwrap();
@@ -1038,6 +1060,32 @@ mod tests {
         // An IPv4 tunnel says nothing of IPv6.
         let plain = plan(Side::Iran, Direction::Reverse, Transport::Tcp).to_json().unwrap();
         assert!(!is_ipv6(&plain));
+    }
+
+    #[test]
+    fn a_lookalike_travels_and_takes_the_place_of_hopping() {
+        use super::super::plan::{hopping_of, lookalike_of, set_hopping, set_lookalike, shown_name};
+        use crate::udp_look::Look;
+        for (transport, look, shown) in [(Transport::FecUdp, Look::Srtp, "srtp"), (Transport::FecUdp, Look::Dtls, "dtls"), (Transport::Kcp, Look::Srtp, "kcp")] {
+            let mut creator = Plan::new(crate::tunnel_key::TunnelKey::generate().unwrap().display(), Side::Iran, Direction::Reverse, transport);
+            creator.ports = super::super::plan::parse_ports("443").unwrap();
+            creator.lookalike = look;
+            let mut config = creator.to_json().unwrap();
+            super::super::plan::check(&config).unwrap();
+            assert_eq!((lookalike_of(&config), shown_name(&config).as_str()), (Some(look), shown));
+            let code = encode(&from_config(&config, Some("203.0.113.7".into()), None).unwrap()).unwrap();
+            let (other, _) = to_plan(&decode(&code).unwrap()).unwrap();
+            assert_eq!(other.lookalike, look);
+            // Hopping is refused next to it; choosing a lookalike switches hopping off.
+            set_hopping(&mut config, Some((41000, 41007))).unwrap();
+            assert!(super::super::plan::check(&config).is_err());
+            set_lookalike(&mut config, Look::Dtls).unwrap();
+            assert_eq!((hopping_of(&config), lookalike_of(&config)), (None, Some(Look::Dtls)));
+            super::super::plan::check(&config).unwrap();
+            set_lookalike(&mut config, Look::None).unwrap();
+            assert_eq!(lookalike_of(&config), Some(Look::None));
+            assert!(!config.to_string().contains("lookalike"));
+        }
     }
 
     #[test]

@@ -5,9 +5,9 @@
   import Icon from "../lib/Icon.svelte";
   import { serverTool } from "../lib/api.js";
   import { say, ask } from "../lib/actions.svelte.js";
-  import { fleet, LOCAL } from "../lib/servers.svelte.js";
+  import { fleet, LOCAL, serverName } from "../lib/servers.svelte.js";
   import { t, num, pct, amount, clock, list } from "../lib/i18n.svelte.js";
-  import Ring from "../lib/Ring.svelte";
+  import CheckBlocks from "../lib/CheckBlocks.svelte";
 
   let { server = LOCAL } = $props();
   const remote = $derived(server !== LOCAL);
@@ -148,7 +148,7 @@
 
   // Every server at a glance: its score and counts; a card opens that server's details below.
   const all = $derived([
-    { id: LOCAL, name: t("thisServer"), online: true },
+    { id: LOCAL, name: serverName(), online: true },
     ...fleet.list.map((s) => ({ id: s.id, name: s.name, online: s.online })),
   ]);
   let overview = $state({});
@@ -188,7 +188,6 @@
       {@const o = overview[p.id]}
       {@const n = o?.checks ? tally(o.checks) : null}
       <button type="button" class="panel hc-srv" class:on={p.id === server} aria-pressed={p.id === server} onclick={() => open(p.id)} disabled={!p.online && p.id !== server}>
-        <Ring value={n ? (n.ok / Math.max(1, o.checks.length)) * 100 : null} label={t("hcNOk")} id="hcs-{p.id}" tone={n ? (n.bad ? "bad" : n.warn ? "warn" : "ok") : null} />
         <span class="hc-srv-t">
           <b>{p.name}</b>
           {#if !p.online}<span class="muted small">{t("offline")}</span>
@@ -197,7 +196,7 @@
           {:else if n.bad}<span class="bad-t small">{t("hcBadCount", num(n.bad))}</span>
           {:else if n.warn}<span class="warn-t small">{t("hcWarnCount", num(n.warn))}</span>
           {:else}<span class="ok-t small">{t("hcAllOk")}</span>{/if}
-          {#if n}<span class="muted small">{t("hcScore", num(n.ok), num(o.checks.length))}</span>{/if}
+          {#if n}<CheckBlocks levels={o.checks.map((c) => c.level)} label={t("hcScore", num(n.ok), num(o.checks.length))} />{/if}
         </span>
       </button>
     {/each}
@@ -211,7 +210,7 @@
 {:else}
   <section class="panel hc-top" aria-label={t("health")}>
     <div class="hc-score">
-      <Ring value={checks ? (okCount / Math.max(1, checks.length)) * 100 : null} label={t("hcNOk")} id="hc" tone={counts.bad ? "bad" : counts.warn ? "warn" : "ok"} />
+      <p class="hero-n num">{checks ? num(okCount) : "-"}<small>{checks ? `${t("of")} ${num(checks.length)}` : ""}</small></p>
       <div>
         <h2 role="status">
           {#if checks}
@@ -219,6 +218,7 @@
           {:else if checking}<span class="muted">{t("hcRunning")}</span>{:else}-{/if}
         </h2>
         <p class="muted small m0">{checks ? t("hcScore", num(okCount), num(checks.length)) : ""}{#if checkedAt}<span class="act-sep">·</span>{t("hcChecked", clock(checkedAt))}{/if}</p>
+        {#if checks}<CheckBlocks levels={checks.map((c) => c.level)} label={t("hcScore", num(okCount), num(checks.length))} />{/if}
       </div>
     </div>
     <div class="hc-counts">
@@ -249,14 +249,14 @@
             {/each}
           </ul>
         {:else}
-          <div class="hc-clear"><span class="hc-clear-i"><Icon name="check" /></span><div><b>{t("hcNothing")}</b><p class="muted small m0">{t("hcNothingSub")}</p></div></div>
+          <div class="hc-clear"><span class="hc-clear-i"><Icon name="check" /></span><div><b>{t("hcNothing")}</b><p class="muted small m0">{t("hcNothingSub", serverName(server))}</p></div></div>
         {/if}
       </section>
 
       <section class="panel" aria-labelledby="hc-sys">
-        <h3 id="hc-sys" class="sec-h">{t("hcSystem")}<span class="muted small hc-h-n">{num(passing.length)} {t("hcPassing")}</span></h3>
+        <h3 id="hc-sys" class="sec-h"><span class="ltr">{serverName(server)}</span><span class="muted small hc-h-n">{num(passing.length)} {t("hcPassing")}</span></h3>
         <ul class="hc-tiles">
-          {#each passing as c (c.id)}
+          {#each passing as c, i (c.id + i)}
             <li><span class="mark ok" aria-hidden="true"></span><div><b>{t("hc")[c.id] ?? c.id}</b><span class="muted small">{describe(c)}</span></div></li>
           {/each}
         </ul>

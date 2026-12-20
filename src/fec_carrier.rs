@@ -140,6 +140,12 @@ pub struct FecOptions {
     /// `mtu`) and uses it, instead of losing every full-size packet on a path that carries less.
     /// A server before 0.15.0 does not answer, and `mtu` is used as it is.
     pub mtu_discovery: bool,
+    /// FEC-UDP: makes the packets look like other UDP traffic (see `udp_look`). Both ends must have
+    /// the same; needs tunnel_key.
+    #[serde(skip_serializing_if = "crate::udp_look::Look::is_none")]
+    pub lookalike: crate::udp_look::Look,
+    #[serde(skip)]
+    pub lookalike_key: Option<crate::udp_look::Key>,
     /// Plain KCP (the `kcp` carrier on this path): its settings, and no FEC envelope.
     #[serde(skip)]
     pub plain: Option<crate::config::KcpOptions>,
@@ -184,6 +190,8 @@ impl Default for FecOptions {
             tcp_fallback: crate::packet_lane::Options::default(),
             hopping: crate::udp_hop::Options::default(),
             mtu_discovery: true,
+            lookalike: crate::udp_look::Look::None,
+            lookalike_key: None,
             plain: None,
             packet_lane_key: None,
             parallax_lanes_key: None,
@@ -292,6 +300,7 @@ impl FecOptions {
         // constructing KCP/FEC shards. Never rely on a too-large raw send failing.
         if raw && self.packet_hopping_enabled {mtu.saturating_sub(crate::port_hop::OVERHEAD).max(256)}
         else if !raw && self.hopping.enabled {mtu.saturating_sub(crate::udp_hop::OVERHEAD).max(256)}
+        else if !raw {mtu.saturating_sub(self.lookalike.overhead()).max(256)}
         else{mtu}
     }
     /// Bytes the envelope puts in front of each KCP packet: none for plain KCP.
@@ -312,6 +321,8 @@ impl FecOptions {
             parity_max: 1,
             hopping: kcp.hopping.clone(),
             mtu_discovery: kcp.mtu_discovery,
+            lookalike: kcp.lookalike,
+            lookalike_key: kcp.lookalike_key.clone(),
             plain: Some(kcp.clone()),
             ..Self::default()
         }
@@ -404,6 +415,8 @@ enum NetworkSocket {
     /// FEC-UDP or KCP with port hopping.
     HopClient(crate::udp_hop::Client),
     HopServer(crate::udp_hop::Server),
+    /// FEC-UDP or KCP whose packets look like other UDP traffic.
+    Look(crate::udp_look::Socket),
 }
 impl NetworkSocket {
     /// Parallax packet lanes: whether the session behind `peer` was heard (padding too) within
@@ -414,7 +427,7 @@ impl NetworkSocket {
             _ => false,
         }
     }
-    fn payload_limit(&self)->Option<usize>{match self{Self::Udp(_)=>None,Self::Raw(socket)=>Some(socket.max_payload()),Self::Multipath{raw,..}=>raw.payload_limit(),Self::Lanes(_)=>Some(crate::parallax_lanes::MAX_PACKET),Self::HopClient(_)|Self::HopServer(_)=>None}}
+    fn payload_limit(&self)->Option<usize>{match self{Self::Udp(_)=>None,Self::Raw(socket)=>Some(socket.max_payload()),Self::Multipath{raw,..}=>raw.payload_limit(),Self::Lanes(_)=>Some(crate::parallax_lanes::MAX_PACKET),Self::HopClient(_)|Self::HopServer(_)|Self::Look(_)=>None}}
     fn lane_active(&self)->bool {
         match self {Self::Multipath{lane,last_raw,idle,..}=>lane.connected()&&last_raw.lock().unwrap_or_else(|e|e.into_inner()).elapsed()>=*idle,_=>false}
     }
@@ -433,6 +446,7 @@ impl NetworkSocket {
             Self::Lanes(lanes) => lanes.send_to(data, peer).await,
             Self::HopClient(client) => client.send(data).await,
             Self::HopServer(server) => server.send_to(data, peer).await,
+            Self::Look(socket) => socket.send_to(data, peer).await,
         }
     }
     /// Receives the datagrams that are waiting: up to 64 from a UDP socket in one system call,
@@ -467,6 +481,7 @@ impl NetworkSocket {
             }
             Self::HopClient(client) => client.recv_batch(incoming).await,
             Self::HopServer(server) => server.recv_batch(incoming).await,
+            Self::Look(socket) => socket.recv_batch(incoming).await,
         }
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -478,6 +493,7 @@ impl NetworkSocket {
             Self::Lanes(lanes) => Ok(lanes.local_addr()),
             Self::HopClient(client) => client.local_addr(),
             Self::HopServer(server) => Ok(server.local_addr()),
+            Self::Look(socket) => socket.local_addr(),
         }
     }
     fn set_socket_buffer_bytes(&self, bytes: usize) -> io::Result<()> {
@@ -490,6 +506,7 @@ impl NetworkSocket {
             Self::Lanes(_) => Ok(()),
             Self::HopClient(client) => client.set_buffers(bytes),
             Self::HopServer(server) => server.set_buffers(bytes),
+            Self::Look(socket) => socket.set_buffers(bytes),
         }
     }
 
@@ -1706,6 +1723,10 @@ impl PacketSink for FecSink {
             // (which also makes the moves to new ports).
             NetworkSocket::HopClient(client) => encoded.iter().take_while(|packet| client.try_send(packet).unwrap_or(false)).count(),
             NetworkSocket::HopServer(server) => encoded.iter().take_while(|packet| server.try_send_to(packet, self.peer).unwrap_or(false)).count(),
+            NetworkSocket::Look(socket) => socket.try_send(encoded, self.peer).unwrap_or_else(|error| {
+                tracing::debug!(%error, "fec send failed");
+                encoded.len()
+            }),
         };
         for packet in encoded.iter().skip(sent) {
             if self.delayed.try_send(packet.to_vec()).is_err() {
@@ -1752,8 +1773,9 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
     }
     let lanes = path.transport == Transport::Parallax;
     let hopping = !raw && !lanes && options.hopping.enabled;
-    if lanes || hopping {
-        // Hopping packets are authenticated; the knock would only tell the port away.
+    let look = if raw || lanes { crate::udp_look::Look::None } else { options.lookalike };
+    if lanes || hopping || !look.is_none() {
+        // These packets are authenticated; the knock would only give the port away.
         options.knock = false;
     }
     let peer = if raw {
@@ -1796,7 +1818,12 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
     } else {
         let socket = crate::carrier::udp_for_peer(peer, path.local_address.as_deref()).await?;
         socket.connect(peer).await?;
-        (NetworkSocket::Udp(socket), peer)
+        if look.is_none() {
+            (NetworkSocket::Udp(socket), peer)
+        } else {
+            let key = options.lookalike_key.as_ref().context("a lookalike requires tunnel_key")?;
+            (NetworkSocket::Look(crate::udp_look::Socket::dialing(socket, look, key, peer).await?), peer)
+        }
     };
     let outside = Arc::new(if lanes { network } else { network.fallback(&options,false,peer).await? });
     if let Some(limit)=outside.payload_limit(){mtu=mtu.min(limit);ensure!(mtu>=512,"raw Mirage overhead leaves less than the minimum 512-byte FEC MTU; reduce padding/redundancy or increase interface MTU");}
@@ -1996,7 +2023,8 @@ impl FecListener {
         }
         let lanes = settings.transport == Transport::Parallax;
         let hopping = !raw && !lanes && options.hopping.enabled;
-        if raw || lanes || hopping {
+        let look = if raw || lanes { crate::udp_look::Look::None } else { options.lookalike };
+        if raw || lanes || hopping || !look.is_none() {
             options.knock = false;
         }
         let mut mtu = options.envelope_mtu(raw);
@@ -2024,11 +2052,13 @@ impl FecListener {
                     .context("bind the hopping UDP ports")?,
             )
         } else {
-            NetworkSocket::Udp(
-                UdpSocket::bind(&settings.addr)
-                    .await
-                    .context("bind fec-udp UDP listener")?,
-            )
+            let socket = UdpSocket::bind(&settings.addr).await.context("bind fec-udp UDP listener")?;
+            if look.is_none() {
+                NetworkSocket::Udp(socket)
+            } else {
+                let key = options.lookalike_key.as_ref().context("a lookalike requires tunnel_key")?;
+                NetworkSocket::Look(crate::udp_look::Socket::listening(socket, look, key)?)
+            }
         };
         let fallback_peer=if raw {
             let raw=settings.raw.as_ref().context("raw options")?;
@@ -2998,6 +3028,71 @@ mod path_tests {
 
     fn key() -> crate::udp_hop::Key {
         crate::udp_hop::Key::new(zeroize::Zeroizing::new([9; 32]))
+    }
+
+    /// Both carriers behind both lookalikes: the tunnel's bytes arrive whole, and nothing a watcher
+    /// sees on the way is one of the carrier's own packets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lookalikes_carry_fec_and_kcp() -> Result<()> {
+        use crate::udp_look::{Key, Look};
+        let key = |byte: u8| Some(Key::new(zeroize::Zeroizing::new([byte; 32])));
+        for look in [Look::Srtp, Look::Dtls] {
+            for kcp in [false, true] {
+                let mut settings: Listener = serde_json::from_value(serde_json::json!({
+                    "addr": "127.0.0.1:0", "transport": if kcp { "kcp" } else { "fec-udp" }, "kcp": {"mtu_discovery": true}
+                }))?;
+                (settings.fec.lookalike, settings.kcp.lookalike) = (look, look);
+                (settings.fec.lookalike_key, settings.kcp.lookalike_key) = (key(5), key(5));
+                let listener = if kcp { FecListener::bind_kcp(&settings).await? } else { FecListener::bind(&settings).await? };
+                let server = listener.local_addr();
+                let running = echo(listener);
+                // A relay that notes the first byte of every packet.
+                let relay = UdpSocket::bind("127.0.0.1:0").await?;
+                let address = relay.local_addr()?;
+                let seen = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+                let noted = seen.clone();
+                let watcher = tokio::spawn(async move {
+                    let (mut client, mut buffer) = (None, vec![0; 2048]);
+                    loop {
+                        let Ok((size, from)) = relay.recv_from(&mut buffer).await else { continue };
+                        assert!(size <= 1350, "no packet above the MTU");
+                        noted.lock().unwrap().insert(buffer[0]);
+                        if from == server {
+                            if let Some(client) = client { let _ = relay.send_to(&buffer[..size], client).await; }
+                        } else {
+                            client = Some(from);
+                            let _ = relay.send_to(&buffer[..size], server).await;
+                        }
+                    }
+                });
+                let mut path: ClientPath = serde_json::from_value(serde_json::json!({
+                    "addr": address.to_string(), "transport": if kcp { "kcp" } else { "fec-udp" }, "kcp": {"mtu_discovery": true}
+                }))?;
+                (path.fec.lookalike, path.kcp.lookalike) = (look, look);
+                (path.fec.lookalike_key, path.kcp.lookalike_key) = (key(5), key(5));
+                let mut client = if kcp { connect_kcp(&path).await? } else { connect(&path).await? };
+                let block: Vec<u8> = (0..1_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
+                let (mut reading, mut writing) = tokio::io::split(&mut client);
+                let mut back = vec![0; block.len()];
+                let (sent, received) = tokio::join!(
+                    async { writing.write_all(&block).await?; writing.flush().await },
+                    timeout(Duration::from_secs(30), reading.read_exact(&mut back)),
+                );
+                sent?;
+                received??;
+                assert_eq!(back, block, "{look:?} kcp={kcp}");
+                let kinds: Vec<u8> = seen.lock().unwrap().iter().copied().collect();
+                assert_eq!(kinds, if look == Look::Srtp { vec![0, 1, 0x80] } else { vec![20, 22, 23] });
+                // Another key, or no lookalike, gets nowhere and says why.
+                path.addr = server.to_string();
+                (path.fec.lookalike_key, path.kcp.lookalike_key) = (key(6), key(6));
+                let refused = if kcp { connect_kcp(&path).await } else { connect(&path).await };
+                assert!(format!("{:#}", refused.err().expect("a wrong key")).contains("lookalike"));
+                watcher.abort();
+                running.abort();
+            }
+        }
+        Ok(())
     }
 
     /// Echoes everything on every stream the listener accepts.

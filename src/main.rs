@@ -168,13 +168,44 @@ enum AgentCommand {
         #[arg(long, default_value = "/etc/eztunnel-agent")]
         config_dir: PathBuf,
     },
-    /// Show whether this server reaches its dashboard, and why a way to it did not work.
+    /// Show whether this server reaches its dashboards, and why a way to one did not work.
     Status {
+        /// Only this dashboard (its id from `agent list`).
+        #[arg(long)]
+        id: Option<String>,
         #[arg(long, default_value = "/etc/eztunnel-agent")]
         config_dir: PathBuf,
     },
-    /// Stop the agent and forget the dashboard. Tunnels on this server keep running.
-    Leave,
+    /// List the dashboards this server is joined to, with their ids.
+    List {
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+    },
+    /// Leave a dashboard (the only one, or --id ID, or --all). Tunnels on this server keep running.
+    Leave {
+        /// The dashboard to leave (its id from `agent list`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Leave every dashboard and stop the agent.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+    },
+    /// Stop connecting to one dashboard for now (it stays joined).
+    Pause {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+    },
+    /// Connect to a paused dashboard again.
+    Resume {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "/etc/eztunnel-agent")]
+        config_dir: PathBuf,
+    },
 }
 
 #[cfg(feature = "dashboard")]
@@ -343,6 +374,9 @@ enum CheckCommand {
         /// Check Parallax in stream mode only (by default packet mode is checked too).
         #[arg(long)]
         no_parallax_packet: bool,
+        /// Check fec-udp as it is only (by default also looking like a call and like DTLS).
+        #[arg(long)]
+        no_lookalikes: bool,
         /// Also check each non-raw transport with Game mode on.
         #[arg(long)]
         also_game: bool,
@@ -524,8 +558,11 @@ async fn run(cli: Cli) -> Result<()> {
             Command::Agent { action } => match action {
                 AgentCommand::Join { code, config_dir, no_service } => eztunnel::dashboard::agent_join(&code, &config_dir, !no_service).await?,
                 AgentCommand::Run { config_dir } => eztunnel::dashboard::agent_run(&config_dir).await?,
-                AgentCommand::Status { config_dir } => eztunnel::dashboard::agent_status(&config_dir)?,
-                AgentCommand::Leave => eztunnel::dashboard::agent_leave()?,
+                AgentCommand::Status { id, config_dir } => eztunnel::dashboard::agent_status(&config_dir, id.as_deref())?,
+                AgentCommand::List { config_dir } => eztunnel::dashboard::agent_list(&config_dir)?,
+                AgentCommand::Leave { id, all, config_dir } => eztunnel::dashboard::agent_leave(&config_dir, id.as_deref(), all)?,
+                AgentCommand::Pause { id, config_dir } => eztunnel::dashboard::agent_pause(&config_dir, &id, true)?,
+                AgentCommand::Resume { id, config_dir } => eztunnel::dashboard::agent_pause(&config_dir, &id, false)?,
             },
             #[cfg(feature = "dashboard")]
             Command::Dashboard { action } => match action {
@@ -608,6 +645,7 @@ async fn run(cli: Cli) -> Result<()> {
                         also_browser_tls,
                         also_tls_fragment,
                         no_parallax_packet,
+                        no_lookalikes,
                         also_game,
                         also_congestion,
                         also_pacer,
@@ -655,6 +693,7 @@ async fn run(cli: Cli) -> Result<()> {
                         options.browser_tls = also_browser_tls;
                         options.tls_fragment = also_tls_fragment;
                         options.parallax_packet = !no_parallax_packet;
+                        options.lookalikes = !no_lookalikes;
                         options.also_game = also_game;
                         options.dialers = match directions {
                             DirectionsArg::Both => vec![Side::Foreign, Side::Iran],
@@ -674,6 +713,9 @@ async fn run(cli: Cli) -> Result<()> {
                             PriorityArg::Hiding => Priority::Hiding,
                             PriorityArg::Lossy => Priority::Lossy,
                         };
+                        if options.measure_what_is_ranked() {
+                            eprintln!("Ranking by speed needs a speed: the download and upload tests are on.");
+                        }
                         options.validate()?;
                         let me = match role {
                             RoleArg::Iran => Side::Iran,

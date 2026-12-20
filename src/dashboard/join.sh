@@ -12,7 +12,15 @@ installer=https://raw.githubusercontent.com/B3hnamR/EZTunnel/main/scripts/instal
 installed=/usr/local/bin/eztunnel
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-can_join() { [[ -x $1 ]] && "$1" agent --help >/dev/null 2>&1; }
+# A server already joined to a dashboard needs a version that can join several (0.16.0 and later
+# have `agent list`); one not joined yet only needs the agent.
+if [[ -s /etc/eztunnel-agent/agent.json ]]; then
+  can_join() { [[ -x $1 ]] && "$1" agent list --help >/dev/null 2>&1; }
+  needs='join more than one dashboard'
+else
+  can_join() { [[ -x $1 ]] && "$1" agent --help >/dev/null 2>&1; }
+  needs='join a dashboard'
+fi
 
 code=${1:-}
 [[ $code == ezj1-* ]] || die 'Run it with the join code the dashboard shows: bash join.sh CODE'
@@ -29,11 +37,11 @@ printf 'Checking the latest EZTunnel release (in %s; nothing is installed yet) .
 curl -fsSL "$installer" -o "$work/install-latest.sh"
 EZTUNNEL_NO_MENU=1 bash "$work/install-latest.sh" --prefix "$work/try" >/dev/null 2>&1
 if ! can_join "$work/try/bin/eztunnel"; then
-  die 'The latest EZTunnel release cannot join a dashboard yet. Nothing on this server was changed.'
+  die "The latest EZTunnel release cannot $needs yet. Nothing on this server was changed."
 fi
 
 if [[ -x $installed ]]; then
-  printf '\nThis server has %s, which cannot join a dashboard.\n' "$("$installed" --version 2>/dev/null || echo 'an older EZTunnel')"
+  printf '\nThis server has %s, which cannot %s.\n' "$("$installed" --version 2>/dev/null || echo 'an older EZTunnel')" "$needs"
   printf 'It will be updated to %s.\n' "$("$work/try/bin/eztunnel" --version)"
   printf 'Running tunnels are not restarted and keep the version they started with; the old program is kept as a backup.\n'
   if [[ -t 0 ]]; then
@@ -42,5 +50,5 @@ if [[ -x $installed ]]; then
   fi
 fi
 EZTUNNEL_NO_MENU=1 bash "$work/install-latest.sh"
-can_join "$installed" || die 'The installed program cannot join a dashboard.'
+can_join "$installed" || die "The installed program cannot $needs."
 "$installed" agent join "$code"

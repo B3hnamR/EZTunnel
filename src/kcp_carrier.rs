@@ -60,6 +60,8 @@ pub enum Incoming {
     Xhttp(crate::carrier::BoxIo),
     Fec(crate::carrier::BoxIo),
     Parallax(crate::carrier::BoxIo, IpAddr),
+    Http2(crate::carrier::BoxIo, IpAddr),
+    Reality(crate::carrier::BoxIo, IpAddr),
 }
 
 impl Incoming {
@@ -69,7 +71,7 @@ impl Incoming {
             Self::Tcp(stream) => stream.peer_addr().ok().map(|a| a.ip()),
             Self::Kcp(_, peer) => Some(peer.ip()),
             Self::Xhttp(_) | Self::Fec(_) => None,
-            Self::Parallax(_, ip) => Some(*ip),
+            Self::Parallax(_, ip) | Self::Http2(_, ip) | Self::Reality(_, ip) => Some(*ip),
         }
     }
 }
@@ -80,6 +82,8 @@ pub enum Acceptor {
     Xhttp(crate::xhttp_carrier::Acceptor),
     Fec(Box<crate::fec_carrier::FecListener>),
     Parallax(crate::parallax_carrier::Acceptor),
+    Http2(crate::h2_carrier::Acceptor),
+    Reality(crate::reality_carrier::Acceptor),
 }
 
 impl Acceptor {
@@ -108,6 +112,10 @@ impl Acceptor {
             Ok(Self::Xhttp(
                 crate::xhttp_carrier::Acceptor::bind(listener).await?,
             ))
+        } else if listener.transport == Transport::Reality {
+            Ok(Self::Reality(crate::reality_carrier::Acceptor::bind(listener).await?))
+        } else if listener.transport.uses_http2() {
+            Ok(Self::Http2(crate::h2_carrier::Acceptor::bind(listener).await?))
         } else if listener.transport == Transport::Kcp && listener.kcp.own_path() {
             Ok(Self::Fec(Box::new(
                 crate::fec_carrier::FecListener::bind_kcp(listener).await?,
@@ -149,6 +157,14 @@ impl Acceptor {
             Self::Parallax(listener) => {
                 let (io, ip) = listener.accept().await?;
                 Ok(Incoming::Parallax(io, ip))
+            }
+            Self::Http2(listener) => {
+                let (io, ip) = listener.accept().await?;
+                Ok(Incoming::Http2(io, ip))
+            }
+            Self::Reality(listener) => {
+                let (io, ip) = listener.accept().await?;
+                Ok(Incoming::Reality(io, ip))
             }
         }
     }

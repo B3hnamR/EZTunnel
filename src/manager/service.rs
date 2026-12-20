@@ -759,8 +759,72 @@ pub fn control_path(name: &str) -> String {
     format!("/run/eztunnel-{name}/control.sock")
 }
 
-/// Sends one request to a running tunnel and returns its answer.
+/// Sends one request to a running tunnel and returns its answer; a refusal is an error.
 pub fn control(
+    name: &str,
+    request: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    let answer = ask_tunnel(name, request, timeout)?;
+    if answer["ok"] != true {
+        anyhow::bail!(
+            "{}",
+            answer["error"]
+                .as_str()
+                .unwrap_or("the tunnel refused the request")
+        );
+    }
+    Ok(answer)
+}
+
+/// What a running tunnel did with a new list of forwarded ports.
+#[derive(Debug, PartialEq)]
+pub enum LivePorts {
+    /// The ports are open; nobody was disconnected.
+    Done,
+    /// It cannot be done (a port is in use): nothing changed, and a restart would not help.
+    Refused(String),
+    /// This change needs a restart, or the running program is older than live changes.
+    Restart,
+}
+
+/// Whether two configurations differ in the forwarded ports of the first listener only.
+pub fn only_ports_differ(before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    if before == after || before["listeners"][0]["maps"].is_null() || after["listeners"][0]["maps"].is_null() {
+        return false;
+    }
+    let mut same = after.clone();
+    same["listeners"][0]["maps"] = before["listeners"][0]["maps"].clone();
+    same == *before
+}
+
+/// Changes the forwarded ports of a running tunnel from `before` to `after` (already saved)
+/// without a restart, when nothing else differs and its service needs no new rights for them.
+pub fn change_ports_live(store: &Store, name: &str, before: &serde_json::Value, after: &serde_json::Value) -> LivePorts {
+    if !store.system || !only_ports_differ(before, after) || state(store, name) != State::Running {
+        return LivePorts::Restart;
+    }
+    let privileges_of = |config: &serde_json::Value| serde_json::from_value::<Config>(config.clone()).ok().map(|c| privileges(&c));
+    match (privileges_of(before), privileges_of(after)) {
+        (Some(old), Some(new)) if old == new => {}
+        _ => return LivePorts::Restart,
+    }
+    store.give_to_service(&store.path(name));
+    let request = serde_json::json!({"cmd": "ports", "maps": after["listeners"][0]["maps"]});
+    live_answer(ask_tunnel(name, &request, std::time::Duration::from_secs(15)).ok())
+}
+
+fn live_answer(answer: Option<serde_json::Value>) -> LivePorts {
+    match answer {
+        Some(answer) if answer["ok"] == true => LivePorts::Done,
+        Some(answer) if answer["refused"] == true => {
+            LivePorts::Refused(answer["error"].as_str().unwrap_or("the tunnel refused the ports").to_string())
+        }
+        _ => LivePorts::Restart,
+    }
+}
+
+fn ask_tunnel(
     name: &str,
     request: &serde_json::Value,
     timeout: std::time::Duration,
@@ -780,16 +844,7 @@ pub fn control(
     std::io::BufReader::new(stream)
         .read_line(&mut line)
         .context("no answer from the tunnel")?;
-    let answer: serde_json::Value = serde_json::from_str(&line).context("unreadable answer")?;
-    if answer["ok"] != true {
-        anyhow::bail!(
-            "{}",
-            answer["error"]
-                .as_str()
-                .unwrap_or("the tunnel refused the request")
-        );
-    }
-    Ok(answer)
+    serde_json::from_str(&line).context("unreadable answer")
 }
 
 /// Whether ufw is installed and enabled.
@@ -909,6 +964,28 @@ pub fn port_busy(port: u16, protocol: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_change_of_ports_is_made_live() {
+        use serde_json::json;
+        let before = json!({"mode": "server", "heartbeat_sec": 10, "listeners": [{"addr": "0.0.0.0:7000", "maps": [{"type": "tcp", "bind": "0.0.0.0:8080", "target": "127.0.0.1:80"}]}]});
+        let mut ports = before.clone();
+        ports["listeners"][0]["maps"][0]["target"] = json!("127.0.0.1:81");
+        assert!(only_ports_differ(&before, &ports));
+        assert!(!only_ports_differ(&before, &before), "nothing to do");
+        let mut more = ports.clone();
+        more["heartbeat_sec"] = json!(5);
+        assert!(!only_ports_differ(&before, &more), "another setting changed too");
+        let client = json!({"mode": "client", "paths": []});
+        assert!(!only_ports_differ(&client, &json!({"mode": "client", "paths": [1]})));
+        // A program from before live changes answers that it does not know the request.
+        assert_eq!(live_answer(Some(json!({"ok": false, "error": "unknown command"}))), LivePorts::Restart);
+        assert_eq!(live_answer(Some(json!({"ok": false, "restart": true, "refused": false, "error": "x"}))), LivePorts::Restart);
+        assert_eq!(live_answer(None), LivePorts::Restart);
+        assert_eq!(live_answer(Some(json!({"ok": false, "refused": true, "error": "TCP port 80 is in use"}))), LivePorts::Refused("TCP port 80 is in use".into()));
+        assert_eq!(live_answer(Some(json!({"ok": true, "opened": 1}))), LivePorts::Done);
+    }
+
     #[test]
     fn first_start_installs_a_saved_only_tunnel_and_propagates_failure() {
         use std::cell::Cell;

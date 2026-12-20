@@ -1,6 +1,7 @@
 // The other servers (agents) this dashboard manages: polled while signed in, with a short live
 // series per tunnel so their cards can draw a spark line like local ones.
 import { getServers } from "./api.js";
+import { live } from "./live.svelte.js";
 
 const POINTS = 150;
 export const LOCAL = "local";
@@ -9,6 +10,9 @@ export const fleet = $state({ list: [], loaded: false, error: false, offlineAfte
 
 /** The name this server is shown under: the one set on the dashboard, else its hostname. */
 export const localName = (hostname) => fleet.localName || hostname || "";
+/** The name of any server: this one or a joined one. */
+export const serverName = (id = LOCAL) =>
+  id === LOCAL || !id ? localName(live.snapshot?.host?.hostname) : fleet.list.find((s) => s.id === id)?.name ?? id;
 /** id -> tunnel name -> recent download rates. */
 export const fleetSeries = $state({});
 

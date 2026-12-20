@@ -43,6 +43,8 @@ mod with_dashboard {
         Join,
         AgentRestart,
         Leave,
+        Pause,
+        Resume,
     }
 
     /// A domain name a certificate can name: labels of letters, digits and hyphens, at least one dot.
@@ -115,14 +117,27 @@ mod with_dashboard {
         if s.set_up {
             steps.push((Step::Remove, "Remove the dashboard from this server"));
         }
-        match (&s.joined_to, s.set_up) {
-            (Some(_), _) => {
-                steps.push((Step::AgentRestart, "Restart the agent"));
-                steps.push((Step::Leave, "Leave the dashboard (tunnels keep running)"));
+        let joined = s.dashboards.len();
+        if joined == 0 {
+            if !s.set_up {
+                steps.push((Step::Join, "Join this server to a dashboard on another server"));
             }
-            (None, false) => steps.push((Step::Join, "Join this server to a dashboard on another server")),
-            (None, true) => {}
+            return steps;
         }
+        if joined < dashboard::MOST_DASHBOARDS {
+            steps.push((Step::Join, "Join another dashboard too (the ones it has stay)"));
+        }
+        steps.push((Step::AgentRestart, "Restart the agent"));
+        if s.dashboards.iter().any(|d| !d.paused) && joined > 1 {
+            steps.push((Step::Pause, "Pause one dashboard (stop connecting to it for now)"));
+        }
+        if s.dashboards.iter().any(|d| d.paused) {
+            steps.push((Step::Resume, "Resume a paused dashboard"));
+        }
+        steps.push((
+            Step::Leave,
+            if joined == 1 { "Leave the dashboard (tunnels keep running)" } else { "Leave one dashboard (tunnels keep running)" },
+        ));
         steps
     }
 
@@ -143,18 +158,27 @@ mod with_dashboard {
 tunnel live and lets you create, edit, start and stop tunnels on all your servers from a browser.",
             );
         }
-        match &s.joined_to {
-            Some(hub) => {
-                ui::info(&format!(
-                    "Agent: joined to the dashboard at {hub} ({})",
-                    if s.agent_running { "running" } else { "stopped" }
-                ));
-                for line in dashboard::agent_link_lines() {
-                    ui::note(&format!("  {line}"));
+        if s.dashboards.is_empty() {
+            if !s.set_up {
+                ui::note("Agent: not joined. To manage this server from a dashboard elsewhere, join it with the code that dashboard shows.");
+            }
+        } else {
+            ui::info(&format!(
+                "Agent: {} ({})",
+                dashboard::agent_title(&s.dashboards),
+                if s.agent_running { "running" } else { "stopped" }
+            ));
+            for joined in &s.dashboards {
+                if s.dashboards.len() > 1 {
+                    ui::info(&format!("  {}  {}", ui::accent(&joined.address), ui::dim(&format!("id {}", joined.id))));
+                }
+                for line in dashboard::agent_joined_lines(joined) {
+                    ui::note(&format!("    {line}"));
                 }
             }
-            None if !s.set_up => ui::note("Agent: not joined. To manage this server from a dashboard elsewhere, join it with the code that dashboard shows."),
-            None => {}
+            if s.dashboards.len() > 1 {
+                ui::note("Every dashboard here manages all of this server's tunnels.");
+            }
         }
         eprintln!();
     }
@@ -188,8 +212,8 @@ tunnel live and lets you create, edit, start and stop tunnels on all your server
             let delete = ui::confirm("Also delete the web dashboard's settings, history and backups?", false)?;
             dashboard::remove(state_dir(), delete)?;
         }
-        if s.joined_to.is_some() {
-            dashboard::agent_leave()?;
+        if !s.dashboards.is_empty() {
+            dashboard::agent_leave(Path::new(dashboard::AGENT_DIR), None, true)?;
         }
         Ok(())
     }
@@ -312,12 +336,39 @@ Let's Encrypt checks this server over port 80 for about a minute, so port 80 mus
                 ui::ok("The agent restarted.");
             }
             Step::Leave => {
-                if ui::confirm("Leave the dashboard? It stops managing this server; tunnels keep running.", false)? {
-                    dashboard::agent_leave()?;
+                let Some(joined) = pick(s, "Leave which dashboard?", |_| true)? else { return Ok(()) };
+                if ui::confirm(&format!("Leave the dashboard at {}? It stops managing this server; tunnels keep running.", joined.address), false)? {
+                    let id = (s.dashboards.len() > 1).then_some(joined.id.as_str());
+                    dashboard::agent_leave(Path::new(dashboard::AGENT_DIR), id, false)?;
                 }
+            }
+            Step::Pause => {
+                let Some(joined) = pick(s, "Pause which dashboard?", |d| !d.paused)? else { return Ok(()) };
+                dashboard::agent_pause(Path::new(dashboard::AGENT_DIR), &joined.id, true)?;
+            }
+            Step::Resume => {
+                let Some(joined) = pick(s, "Resume which dashboard?", |d| d.paused)? else { return Ok(()) };
+                dashboard::agent_pause(Path::new(dashboard::AGENT_DIR), &joined.id, false)?;
             }
         }
         Ok(())
+    }
+
+    /// One of the joined dashboards that `fits`: the only one at once, or chosen from a list.
+    fn pick<'a>(
+        s: &'a Summary,
+        prompt: &str,
+        fits: impl Fn(&dashboard::JoinedDashboard) -> bool,
+    ) -> Result<Option<&'a dashboard::JoinedDashboard>> {
+        let fitting: Vec<&dashboard::JoinedDashboard> = s.dashboards.iter().filter(|d| fits(d)).collect();
+        if fitting.len() <= 1 {
+            return Ok(fitting.first().copied());
+        }
+        let rows: Vec<String> = fitting
+            .iter()
+            .map(|d| format!("{:<28} {}", d.address, ui::dim(&format!("id {}", d.id))))
+            .collect();
+        Ok(ui::choose(prompt, &rows, 0)?.map(|i| fitting[i]))
     }
 
     #[cfg(test)]
@@ -331,9 +382,13 @@ Let's Encrypt checks this server over port 80 for about a minute, so port 80 mus
                 running,
                 url: "https://203.0.113.10:40000".into(),
                 certificate: "self-signed".into(),
-                joined_to: joined.then(|| "198.51.100.20:40000".to_string()),
+                dashboards: if joined { vec![dashboard_at("198.51.100.20:40000", "a1b2c3d4e5", false)] } else { Vec::new() },
                 agent_running: joined,
             }
+        }
+
+        fn dashboard_at(address: &str, id: &str, paused: bool) -> dashboard::JoinedDashboard {
+            dashboard::JoinedDashboard { id: id.into(), address: address.into(), paused, state: None }
         }
 
         #[test]
@@ -350,7 +405,14 @@ Let's Encrypt checks this server over port 80 for about a minute, so port 80 mus
         fn each_state_offers_only_the_steps_that_fit_it() {
             let only = |s: &Summary| steps(s).into_iter().map(|(step, _)| step).collect::<Vec<_>>();
             assert_eq!(only(&summary(false, false, false, false)), [Step::SetUp, Step::Join]);
-            assert_eq!(only(&summary(false, false, false, true)), [Step::SetUp, Step::AgentRestart, Step::Leave]);
+            assert_eq!(only(&summary(false, false, false, true)), [Step::SetUp, Step::Join, Step::AgentRestart, Step::Leave]);
+            // Two dashboards, one paused: join a third, pause the other, resume the paused one.
+            let mut two = summary(false, false, false, true);
+            two.dashboards.push(dashboard_at("198.51.100.30:40000", "f0e1d2c3b4", true));
+            assert_eq!(only(&two), [Step::SetUp, Step::Join, Step::AgentRestart, Step::Pause, Step::Resume, Step::Leave]);
+            // A server running its own dashboard can still join others, once it is joined to one.
+            assert!(only(&summary(true, true, true, true)).contains(&Step::Join));
+            assert!(!only(&summary(true, true, true, false)).contains(&Step::Join));
             assert_eq!(only(&summary(true, false, false, false)), [Step::Reinstall, Step::Remove]);
             let running = only(&summary(true, true, true, false));
             assert_eq!(running[..2], [Step::Restart, Step::Stop]);

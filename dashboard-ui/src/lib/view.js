@@ -37,23 +37,20 @@ export function transportLabel(id) {
   return (id || "?").toUpperCase();
 }
 
-/** The transport a tunnel uses now: for a running failover tunnel, the carrier in use. */
+/** The transport a tunnel uses now, by the name people know (TCPMUX, ICMP): for a running failover
+ *  tunnel, the carrier in use. */
 export function shownTransport(x) {
-  return x?.failover?.carrier?.split(" ")[0] || x?.transport;
+  return x?.failover?.carrier?.split(" ")[0] || x?.shown || x?.transport;
 }
 
 export function isUp(x) {
   return x.state === "running" || x.state === "starting";
 }
+/** An IPv4 or IPv6 address, written out. */
+export const isIpText = (s) => /^(\d{1,3}\.){3}\d{1,3}$/.test(s) || (/^[0-9a-f:]+$/i.test(s) && s.split(":").length > 2);
 
-/** How a tunnel's link line is drawn: solid when working, moving while connecting, broken when down. */
-export function linkState(x) {
-  const [mark, label] = tunnelState(x);
-  if (x.state === "starting" || label === "connecting") return "live";
-  if (mark === "ok") return "ok";
-  if (mark === "warn") return "warn";
-  return "down";
-}
+/** A site name TLS can show: labels of letters, digits and hyphens with at least one dot. */
+export const isSite = (s) => s.length <= 253 && !/^[\d.]+$/.test(s) && /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(s);
 
 /** Ports the tunnels on every known server already use (their forwarded ports and tunnel ports). */
 export function usedPorts(snapshots) {

@@ -41,6 +41,14 @@ fn hostname() -> String {
 
 /// The address this server uses towards the internet. No packet is sent: connecting a UDP
 /// socket only selects a route.
+/// This server's own global addresses.
+pub(crate) fn own_addresses() -> Vec<std::net::IpAddr> {
+    #[cfg(feature = "dashboard")]
+    return crate::dashboard::server_addresses().iter().filter_map(|text| text.parse().ok()).collect();
+    #[cfg(not(feature = "dashboard"))]
+    local_ip().and_then(|text| text.parse().ok()).into_iter().collect()
+}
+
 pub(crate) fn local_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;

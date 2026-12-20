@@ -233,6 +233,8 @@ mod tests {
             Transport::Tcp,
             Transport::Wss,
             Transport::Xhttp,
+            Transport::Grpc,
+            Transport::Http2,
             Transport::Tun,
             Transport::Parallax,
         ] {

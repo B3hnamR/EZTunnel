@@ -11,12 +11,14 @@
   import EditPanel from "../lib/EditPanel.svelte";
   import { history, load, key, trimmed, summary } from "../lib/history.svelte.js";
   import { live } from "../lib/live.svelte.js";
-  import { fleet, fleetSeries, LOCAL } from "../lib/servers.svelte.js";
+  import { fleet, fleetSeries, LOCAL, localName } from "../lib/servers.svelte.js";
   import { getStatus, runTool } from "../lib/api.js";
-  import { pending, pendingKey, ask, say } from "../lib/actions.svelte.js";
-  import { t, num, pct, amount, duration, rate as mbit } from "../lib/i18n.svelte.js";
-  import { tunnelState, transportLabel, shownTransport, isUp, linkState, own } from "../lib/view.js";
-  import LinkLine from "../lib/LinkLine.svelte";
+  import { pending, pendingKey, ask, say, confirmAction, otherEnds } from "../lib/actions.svelte.js";
+  import { t, num, pct, amount, duration, listed, rate as mbit } from "../lib/i18n.svelte.js";
+  import { tunnelState, transportLabel, shownTransport, isUp, own } from "../lib/view.js";
+  import { speed, speedText } from "../lib/format.js";
+  import FlowKey from "../lib/FlowKey.svelte";
+  import Stream from "../lib/Stream.svelte";
 
   let { name, server = LOCAL } = $props();
   const remote = $derived(server !== LOCAL);
@@ -214,36 +216,84 @@
 </script>
 
 <div class="row-flex mb16 tbar">
-  <a class="btn ghost" href="#/tunnels{remote ? `?s=${encodeURIComponent(server)}` : ''}"><Icon name="route" />{t("allTunnels")}</a>
+  <a class="btn ghost" href="#/tunnels{remote ? `?s=${encodeURIComponent(server)}` : ''}"><Icon name="chevron" cls="back" />{t("allTunnels")}</a>
   <span class="grow"></span>
   <a class="btn" href="#/logs?t={encodeURIComponent(name)}{base}"><Icon name="logs" />{t("logs")}</a>
   <button class="btn" onclick={() => (editing = name)} disabled={!x || Boolean(x?.error) || Boolean(pending[busyKey])}><Icon name="edit" />{t("edit")}</button>
+  {#if x}
+    {#if isUp(x)}
+      <button class="btn" onclick={() => confirmAction(name, "stop", server, x.pair ?? null)} disabled={Boolean(pending[busyKey])}><Icon name="stop" />{t("stop")}</button>
+      <button class="btn" onclick={() => confirmAction(name, "restart", server, x.pair ?? null)} disabled={Boolean(pending[busyKey])} aria-busy={pending[busyKey] === "restart"}><Icon name="restart" />{t("restart")}</button>
+    {:else}
+      <button class="btn primary" onclick={() => confirmAction(name, "start", server, x.pair ?? null)} disabled={Boolean(pending[busyKey]) || Boolean(x.error)} aria-busy={pending[busyKey] === "start"}><Icon name="play" />{t("start")}</button>
+    {/if}
+  {/if}
 </div>
 
 {#if !x}
   <div class="panel act-empty">{(remote ? fleet.loaded : live.snapshot) ? t("noSuchTunnel", name) : t("loadingT")}</div>
 {:else}
   {@const [mark, label] = tunnelState(x)}
-  <section class="panel tcard mb16" aria-labelledby="tp-h">
-    <div class="hd">
-      <div class="grow">
-        <div class="title"><h2 id="tp-h" class="ltr">{x.name}</h2>{#if x.transport}<span class="code-chip">{transportLabel(shownTransport(x))}</span>{/if}{#if x.failover}<span class="code-chip" title={t("foH")}>{t("foH")}</span>{/if}</div>
-        <div class="meta">
-          {#if x.direction}<span>{t(x.direction)}</span>{/if}
-          {#if remote}{#if x.direction}<span aria-hidden="true">·</span>{/if}<span>{place?.name}</span>{/if}
-        </div>
+  {@const here = remote ? (place?.name ?? server) : localName(live.snapshot?.host?.hostname)}
+  {@const there = otherEnds(name, server, x.pair)[0]?.serverName ?? String(x.link ?? "").replace(/^→\s*/, "")}
+  <section class="tp-hero" aria-labelledby="tp-h">
+    <h2 id="tp-h" class="sr">{x.name}</h2>
+    <div class="tp-top">
+      <p class="hero-n ltr num">{isUp(x) ? speed(x.down_bps)[0] : "-"}<small>{isUp(x) ? speed(x.down_bps)[1] : ""}</small></p>
+      <div class="tp-meta">
+        <State {mark} {label} />
+        <span class="muted">{listed([x.transport && transportLabel(shownTransport(x)), x.failover && t("foH"), x.direction && t(x.direction)])}</span>
+        {#if isUp(x)}<span class="muted">{t("sentW", speedText(x.up_bps ?? 0))}</span>{/if}
       </div>
-      <State {mark} {label} />
     </div>
-    <LinkLine from={t(x.side || "iran")} to={x.link} state={linkState(x)} label={isUp(x) && x.rtt_ms != null ? `${num(x.rtt_ms)} ms` : ""} />
-    <div class="kv kv6">
+    <div class="tp-route">
+      <div><b class="ltr">{x.side === "foreign" ? there : here}</b><span class="muted small">{t("iran")}</span></div>
+      <Stream down={x.down_bps ?? 0} up={x.up_bps ?? 0} loss={x.loss_pct ?? 0} {mark} />
+      <div><b class="ltr">{x.side === "foreign" ? here : there}</b><span class="muted small">{t("foreign")}</span></div>
+    </div>
+    <FlowKey />
+    <div class="kv tp-kv">
       <div><b>{isUp(x) && x.rtt_ms != null ? `${num(x.rtt_ms)} ms` : "-"}</b><span>{t("ping")}</span></div>
       <div><b>{isUp(x) && x.loss_pct != null ? pct(x.loss_pct) : "-"}</b><span>{t("loss")}</span></div>
       <div><b>{isUp(x) && x.uptime_sec != null ? duration(x.uptime_sec) : "-"}</b><span>{t("uptime")}</span></div>
       <div><b>{x.sessions != null ? num(x.sessions) : "-"}</b><span>{t("sessions")}</span></div>
-      <div><b>{isUp(x) ? rate(x.down_bps) : "-"}</b><span>{t("down")}</span></div>
-      <div><b>{isUp(x) ? rate(x.up_bps) : "-"}</b><span>{t("up")}</span></div>
     </div>
+  </section>
+
+  <section class="panel mb16" aria-labelledby="tp-hist">
+    <div class="row-flex mb16">
+      <h3 id="tp-hist" class="sec-h grow m0">{t("historyH")}</h3>
+      <RangeTabs value={range} onchange={(r) => (range = r)} label="{t('rangeLabel')}: {name}" />
+    </div>
+    {#if range === "live"}
+      <div class="chart"><AreaChart recv={liveSeries} sent={[]} label="{t('traffic')}, {t('live')}" from={live.lastAt - liveSeries.length * 2000} to={live.lastAt} /></div>
+    {:else if !data}
+      <div class="chart-empty" role="status">{history[histKey]?.error ? t("historyError") : t("loadingT")}</div>
+    {:else if !points.length}
+      <div class="chart-empty">{t("noHistory")}</div>
+    {:else}
+      <div class="chart">
+        {#if range === "30d"}
+          <BarChart {points} label="{t('traffic')}, {t('d30')}" />
+        {:else}
+          <AreaChart recv={points.map((p) => (p.empty ? null : p.down / data.bucket_sec))} sent={points.map((p) => (p.empty ? null : p.up / data.bucket_sec))} label="{t('traffic')}, {t(range === '24h' ? 'h24' : 'd7')}" from={points[0].at} to={points.at(-1).at} />
+        {/if}
+      </div>
+      {#if sum}
+        <div class="kv mt12">
+          {#if range === "30d"}
+            <div><b>{size(sum.total)}</b><span>{t("totalR")}</span></div>
+            <div><b>{size(sum.busiest)}</b><span>{t("busiest")}</span></div>
+            <div><b>{size(sum.average)}</b><span>{t("dailyAvg")}</span></div>
+          {:else}
+            <div><b>{rate(sum.peak)}</b><span>{t("peak")}</span></div>
+            <div><b>{rate(sum.average)}</b><span>{t("avg")}</span></div>
+            <div><b>{rate(sum.low)}</b><span>{t("low")}</span></div>
+          {/if}
+          {#if own(data.tunnels, name)?.uptime_pct != null}<div><b>{pct(own(data.tunnels, name).uptime_pct)}</b><span>{t("uptimeRange")}</span></div>{/if}
+        </div>
+      {/if}
+    {/if}
   </section>
 
   {@const fo = status?.failover ?? x.failover}
@@ -276,7 +326,7 @@
     </section>
   {/if}
 
-  <div class="tp-grid">
+  <div class="tp-grid tp-split">
     <section class="panel" aria-labelledby="tp-now">
       <h3 id="tp-now" class="sec-h">{t("figuresNow")}</h3>
       {#if status}
@@ -295,6 +345,7 @@
       {#if x.last_drop && isUp(x)}<p class="muted small">{t("lastDrop")} <span class="ltr">{x.last_drop}</span></p>{/if}
     </section>
 
+    <div class="st-stack">
     <section class="panel" aria-labelledby="tp-limit">
       <h3 id="tp-limit" class="sec-h">{t("limitH")}</h3>
       {#if x.quota}
@@ -311,45 +362,7 @@
         <div class="row-flex mt12"><button class="btn" onclick={() => (editing = name)} disabled={Boolean(pending[busyKey])}>{t("setLimit")}</button></div>
       {/if}
     </section>
-  </div>
 
-  <section class="panel mt16" aria-labelledby="tp-hist">
-    <div class="row-flex mb16">
-      <h3 id="tp-hist" class="sec-h grow m0">{t("historyH")}</h3>
-      <RangeTabs value={range} onchange={(r) => (range = r)} label="{t('rangeLabel')}: {name}" />
-    </div>
-    {#if range === "live"}
-      <div class="chart"><AreaChart recv={liveSeries} sent={[]} label="{t('traffic')}, {t('live')}" id="tpl" /></div>
-    {:else if !data}
-      <div class="chart-empty" role="status">{history[histKey]?.error ? t("historyError") : t("loadingT")}</div>
-    {:else if !points.length}
-      <div class="chart-empty">{t("noHistory")}</div>
-    {:else}
-      <div class="chart">
-        {#if range === "30d"}
-          <BarChart values={points.map((p) => p.down + p.up)} label="{t('traffic')}, {t('d30')}" />
-        {:else}
-          <AreaChart recv={points.map((p) => p.down / data.bucket_sec)} sent={points.map((p) => p.up / data.bucket_sec)} label="{t('traffic')}, {t(range === '24h' ? 'h24' : 'd7')}" id="tph" />
-        {/if}
-      </div>
-      {#if sum}
-        <div class="kv mt12">
-          {#if range === "30d"}
-            <div><b>{size(sum.total)}</b><span>{t("totalR")}</span></div>
-            <div><b>{size(sum.busiest)}</b><span>{t("busiest")}</span></div>
-            <div><b>{size(sum.average)}</b><span>{t("dailyAvg")}</span></div>
-          {:else}
-            <div><b>{rate(sum.peak)}</b><span>{t("peak")}</span></div>
-            <div><b>{rate(sum.average)}</b><span>{t("avg")}</span></div>
-            <div><b>{rate(sum.low)}</b><span>{t("low")}</span></div>
-          {/if}
-          {#if own(data.tunnels, name)?.uptime_pct != null}<div><b>{pct(own(data.tunnels, name).uptime_pct)}</b><span>{t("uptimeRange")}</span></div>{/if}
-        </div>
-      {/if}
-    {/if}
-  </section>
-
-  <div class="tp-grid mt16">
     <section class="panel" aria-labelledby="tp-speed">
       <h3 id="tp-speed" class="sec-h">{t("speedH")}</h3>
       {#if x.side === "foreign"}
@@ -406,6 +419,7 @@
       {/if}
       {#if pairError}<p class="small bad-t">{pairError}</p>{/if}
     </section>
+    </div>
   </div>
 {/if}
 

@@ -1,7 +1,7 @@
 <script>
   // Which server a page shows: this one or a joined server. Changing it changes the address, so the
   // choice survives a reload and can be shared.
-  import { fleet, LOCAL } from "./servers.svelte.js";
+  import { fleet, LOCAL, serverName } from "./servers.svelte.js";
   import { t } from "./i18n.svelte.js";
   import Icon from "./Icon.svelte";
 
@@ -21,7 +21,7 @@
   <span>{t("server")}</span>
   <i class="on" class:off={value !== LOCAL && !fleet.list.find((s) => s.id === value)?.online} aria-hidden="true"></i>
   <select id="srv-pick-{route}" value={value} onchange={(e) => pick(e.currentTarget.value)}>
-    <option value={LOCAL}>{t("thisServer")}</option>
+    <option value={LOCAL}>{serverName()}</option>
     {#each fleet.list as s (s.id)}
       <option value={s.id}>{s.name}{s.online ? "" : ` (${t("offline")})`}</option>
     {/each}

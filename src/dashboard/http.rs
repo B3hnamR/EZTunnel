@@ -37,6 +37,9 @@ const MAX_BODY: usize = 8 * 1024;
 const CSRF_HEADER: &str = "x-eztunnel";
 /// Longest an action may take, including watching a started tunnel come up (about 15 s).
 const ACTION_TIMEOUT: Duration = Duration::from_secs(40);
+/// Creating one end of a tunnel: several files, a service account and a service, each of which a
+/// server with an overloaded disk can take tens of seconds for.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(100);
 /// Longest restart-all may take.
 const ALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Live logs watched at once, across every browser.
@@ -2248,15 +2251,38 @@ async fn new_tunnel_options(State(state): State<Arc<AppState>>, headers: HeaderM
         .iter()
         .map(|word| {
             let transport: crate::config::Transport = serde_json::from_value(json!(word)).expect("listed transport");
-            json!({"name": word, "port": crate::manager::plan::default_tunnel_port(transport), "udp": crate::manager::plan::uses_udp(transport),
+            json!({"name": word, "reality": transport == crate::config::Transport::Reality, "port": crate::manager::plan::default_tunnel_port(transport), "udp": crate::manager::plan::uses_udp(transport),
                    "options": super::wizard::options_of(transport)})
         })
         .collect();
-    // GAME first among the special entries: FEC-UDP with Game mode switched on.
     let mut transports = transports;
+    // The MUX entries, each after the carrier it sets up for many users.
+    for (name, carrier) in crate::manager::plan::MUX {
+        let word = crate::manager::plan::transport_name(carrier);
+        let at = transports.iter().position(|t| t["name"] == word.as_str()).map_or(transports.len(), |i| i + 1);
+        let mut entry = transports[at - 1].clone();
+        entry["name"] = json!(name);
+        entry["mux"] = json!(true);
+        transports.insert(at, entry);
+    }
+    let raw = crate::config::Transport::FecRaw;
+    transports.push(json!({"name": "icmp", "icmp": true, "port": crate::manager::plan::default_tunnel_port(raw), "udp": false,
+        "options": super::wizard::options_of(raw)}));
+    // The UDP lookalikes: FEC-UDP, listed right after it.
+    for name in ["dtls", "srtp"] {
+        let at = transports.iter().position(|t| t["name"] == "fec-udp").map_or(transports.len() - 1, |i| i);
+        let mut entry = transports[at].clone();
+        entry["name"] = json!(name);
+        entry["look"] = json!(name);
+        // What it looks like is the entry itself, and it stays on its port.
+        entry["options"]["lookalike"] = json!(false);
+        entry["options"]["hopping"] = json!(false);
+        transports.insert(at + 1, entry);
+    }
     // IPv6: any of these transports between the servers' IPv6 addresses.
     let mut over_ipv6: Vec<&str> = super::wizard::TRANSPORTS.to_vec();
-    over_ipv6.push("game");
+    over_ipv6.extend(crate::manager::plan::MUX.map(|(name, _)| name));
+    over_ipv6.extend(["srtp", "dtls", "game"]);
     transports.push(json!({"name": "ipv6", "ipv6": true, "transports": over_ipv6,
         "port": crate::manager::plan::default_tunnel_port(crate::config::Transport::Tcp), "udp": false,
         "options": super::wizard::options_of(crate::config::Transport::Tcp)}));
@@ -2346,7 +2372,7 @@ async fn new_tunnel_owned(State(state): State<Arc<AppState>>, request: Request) 
         // happened on that server, and must be cleaned up like one that answered. A refusal
         // before anything was written (a name taken meanwhile) leaves nothing of ours there.
         created.push((at, side));
-        let outcome = run_on_held(&state, at, json!({"op": "create", "name": name, "config": config}), ACTION_TIMEOUT, Some(busy.clone())).await;
+        let outcome = run_on_held(&state, at, json!({"op": "create", "name": name, "config": config}), CREATE_TIMEOUT, Some(busy.clone())).await;
         if let Err(failure) = &outcome
             && format!("{failure:#}").contains(ops::UNCHANGED)
         {

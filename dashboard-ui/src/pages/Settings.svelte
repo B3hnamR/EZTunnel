@@ -6,9 +6,15 @@
   import { getSettings, saveSettings, setPassword, getSessions, revokeSession, testTelegram, setAddress } from "../lib/api.js";
   import { refreshFleet } from "../lib/servers.svelte.js";
   import { say, ask } from "../lib/actions.svelte.js";
-  import { t, num, duration, ui, setTheme, clock } from "../lib/i18n.svelte.js";
+  import { t, num, duration, clock } from "../lib/i18n.svelte.js";
   import { copyText } from "../lib/share.js";
   import { plainDigits } from "../lib/view.js";
+  import Appearance from "../lib/Appearance.svelte";
+
+  /** Which part is open, from the address: #/settings?v=telegram. */
+  let { tab = "" } = $props();
+  const TABS = [["", "stTabAccess"], ["telegram", "stTabTg"], ["network", "stTabMore"], ["look", "stTabLook"]];
+  const part = $derived(TABS.some(([id]) => id === tab) ? tab : "");
 
   let info = $state(null);
   // The first load failed: say so and offer to try again, instead of "Loading" for ever.
@@ -199,7 +205,13 @@
   const origin = typeof location !== "undefined" ? location.origin : "";
 </script>
 
-{#if !info}
+<div class="st-wrap">
+<nav class="st-nav" aria-label={t("settings")}>{#each TABS as [id, word]}<a href="#/settings{id ? `?v=${id}` : ''}" aria-current={part === id ? "page" : undefined}>{t(word)}</a>{/each}</nav>
+<div class="st-body">
+{#if part === "look"}
+  <Appearance />
+  <p class="muted small m0">{t("pwaNote")}</p>
+{:else if !info}
   {#if loadFailed}
     <div class="panel act-empty" role="alert">
       <p class="m0">{t("stLoadFailed")}</p>
@@ -208,55 +220,10 @@
   {:else}
     <div class="panel act-empty">{t("loadingT")}</div>
   {/if}
-{:else}
-  <div class="tp-grid">
-    <section class="panel" aria-labelledby="st-panel">
-      <h3 id="st-panel" class="sec-h">{t("stPanel")}</h3>
-      <dl class="facts">
-        <div><dt>{t("stAddress")}</dt><dd class="ltr">{info.panel.https ? "https" : "http"}://{info.panel.address}:{info.panel.port}</dd></div>
-        <div><dt>{t("stCert")}</dt><dd>{#if info.panel.cert}{info.panel.cert.lets_encrypt ? "Let's Encrypt" : t("stSelfSigned")}{#if certLeft != null && (info.panel.cert.lets_encrypt || certLeft < 400 * 86400)}{" · "}{t("stCertLeft", duration(Math.max(0, certLeft)))}{/if}{:else}-{/if}</dd></div>
-        <div><dt>{t("versionF")}</dt><dd class="ltr">{info.panel.version}</dd></div>
-        <div><dt>{t("stData")}</dt><dd class="ltr mono">{info.panel.state_dir}</dd></div>
-      </dl>
-      <p class="muted small m0 mt12">{t("stPanelNote")}</p>
-      <div class="cmdline ltr mt12">eztunnel dashboard certificate --lets-encrypt</div>
-      <div class="st-addr mt16">
-        <span class="flabel" id="st-addr-l">{t("addrH")}</span>
-        <div class="addr-pick" role="radiogroup" aria-labelledby="st-addr-l">
-          <button type="button" class="tchip" role="radio" aria-checked={addr.choice === ""} aria-pressed={addr.choice === ""} onclick={() => (addr.choice = "")}>{t("addrAuto", info.panel.address_auto ?? info.panel.address)}</button>
-          {#each info.panel.addresses ?? [] as a}
-            <button type="button" class="tchip ltr" role="radio" aria-checked={addr.choice === a} aria-pressed={addr.choice === a} onclick={() => (addr.choice = a)}>{a}</button>
-          {/each}
-          <button type="button" class="tchip" role="radio" aria-checked={addr.choice === "other"} aria-pressed={addr.choice === "other"} onclick={() => (addr.choice = "other")}>{t("addrOther")}</button>
-        </div>
-        {#if addr.choice === "other"}
-          <input class="input ltr mt8" bind:value={addr.other} placeholder="203.0.113.10" autocomplete="off" spellcheck="false" aria-labelledby="st-addr-l" />
-        {/if}
-        <p class="muted small m0 mt8">{t("addrHelp")}</p>
-        {#if addrChanged}<button class="btn primary mt8" onclick={saveAddress} disabled={saving === "address"} aria-busy={saving === "address"}>{t("addrSave")}</button>{/if}
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="st-pw">
-      <h3 id="st-pw" class="sec-h">{t("pwH")}</h3>
-      <form onsubmit={changePassword}>
-        <input type="text" class="sr" autocomplete="username" value="admin" readonly tabindex="-1" aria-hidden="true" />
-        <label class="flabel" for="pw-cur">{t("pwCurrent")}</label>
-        <input id="pw-cur" class="input" type="password" autocomplete="current-password" bind:value={pw.current} />
-        <label class="flabel mt12" for="pw-new">{t("pwNew")}</label>
-        <input id="pw-new" class="input" type="password" autocomplete="new-password" bind:value={pw.next} aria-invalid={Boolean(pwError)} />
-        <label class="flabel mt12" for="pw-again">{t("pwAgain")}</label>
-        <input id="pw-again" class="input" type="password" autocomplete="new-password" bind:value={pw.again} aria-invalid={Boolean(pwError)} aria-describedby="pw-help" />
-        <p id="pw-help" class="small m0 ehelp {pwError ? 'bad-t' : 'muted'}">{pwError || t("pwHelp")}</p>
-        <button class="btn primary mt12" disabled={saving === "password" || !pw.current || !pw.next || pw.next !== pw.again || Boolean(pwError)}>{t("pwChange")}</button>
-      </form>
-    </section>
-  </div>
-
-  <div class="tp-grid mt16 st-pair">
+{:else if part === "telegram"}
   <section class="panel" aria-labelledby="st-tg">
     <div class="sec-row">
-      <h3 id="st-tg" class="sec-h grow m0">{t("tgH")}</h3>
+      <h2 id="st-tg" class="sec-h grow m0">{t("tgH")}</h2>
       <span class="pill {tgState === 'on' ? 'ok' : 'off'}">{t(tgState === "on" ? "tgStateOn" : tgState === "off" ? "tgStateOff" : "tgStateNone")}</span>
     </div>
     <p class="muted small">{t("tgAbout")}</p>
@@ -306,9 +273,9 @@
     <p class="muted small m0 mt12">{t("tgTestNote")}</p>
   </section>
 
-  <div class="st-stack">
+{:else if part === "network"}
     <section class="panel" aria-labelledby="st-proxy">
-      <h3 id="st-proxy" class="sec-h">{t("pxH")}</h3>
+      <h2 id="st-proxy" class="sec-h">{t("pxH")}</h2>
       <label class="flabel" for="st-px">{t("pxLabel")}</label>
       <div class="row-flex">
         <input id="st-px" class="input ltr grow" bind:value={form.proxy} placeholder="socks5h://127.0.0.1:1080" autocomplete="off" spellcheck="false" />
@@ -317,27 +284,8 @@
       <p class="muted small m0 mt12">{t("pxHelp")}</p>
     </section>
 
-    <section class="panel" aria-labelledby="st-ses">
-      <div class="row-flex mb16">
-        <h3 id="st-ses" class="sec-h grow m0">{t("sesH")}</h3>
-        <button class="btn" onclick={() => end("others")} disabled={sessions.length < 2}>{t("sesAll")}</button>
-      </div>
-      <ul class="row-list">
-        {#each sessions as s (s.id)}
-          <li>
-            <span class="mark {s.current ? 'ok' : 'off'}" aria-hidden="true"></span>
-            <div class="grow bk-main"><b class="ltr">{s.ip ?? "?"}</b><span class="muted small">{t("sesAge", duration(Math.max(60, s.age_sec)), duration(Math.max(60, s.idle_sec)))}</span></div>
-            {#if s.current}<span class="pill ok">{t("sesThis")}</span>{:else}<button class="btn ghost" onclick={() => end(s.id)}><Icon name="logout" />{t("sesEnd")}</button>{/if}
-          </li>
-        {/each}
-      </ul>
-    </section>
-  </div>
-  </div>
-
-  <div class="tp-grid mt16">
     <section class="panel" aria-labelledby="st-mx">
-      <h3 id="st-mx" class="sec-h">{t("mxH")}</h3>
+      <h2 id="st-mx" class="sec-h">{t("mxH")}</h2>
       <p class="muted small">{t("mxAbout")}</p>
       {#if metricsToken}
         <div class="note warn" role="note"><Icon name="lock" /><span>{t("mxOnce")}</span></div>
@@ -354,15 +302,64 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="st-look">
-      <h3 id="st-look" class="sec-h">{t("lookH")}</h3>
-      <p class="muted small">{t("lookAbout")}</p>
-      <div class="tabs" role="group" aria-labelledby="st-look">
-        {#each ["dark", "light"] as th}
-          <button aria-pressed={ui.theme === th} onclick={() => setTheme(th)}>{t(th)}</button>
-        {/each}
+{:else}
+    <section class="panel" aria-labelledby="st-panel">
+      <h2 id="st-panel" class="sec-h">{t("stPanel")}</h2>
+      <dl class="facts">
+        <div><dt>{t("stAddress")}</dt><dd class="ltr">{info.panel.https ? "https" : "http"}://{info.panel.address}:{info.panel.port}</dd></div>
+        <div><dt>{t("stCert")}</dt><dd>{#if info.panel.cert}{info.panel.cert.lets_encrypt ? "Let's Encrypt" : t("stSelfSigned")}{#if certLeft != null && (info.panel.cert.lets_encrypt || certLeft < 400 * 86400)}{" · "}{t("stCertLeft", duration(Math.max(0, certLeft)))}{/if}{:else}-{/if}</dd></div>
+        <div><dt>{t("versionF")}</dt><dd class="ltr">{info.panel.version}</dd></div>
+        <div><dt>{t("stData")}</dt><dd class="ltr mono">{info.panel.state_dir}</dd></div>
+      </dl>
+      <p class="muted small m0 mt12">{t("stPanelNote")}</p>
+      <div class="cmdline ltr mt12">eztunnel dashboard certificate --lets-encrypt</div>
+      <div class="st-addr mt16">
+        <span class="flabel" id="st-addr-l">{t("addrH")}</span>
+        <div class="addr-pick" role="group" aria-labelledby="st-addr-l">
+          <button type="button" class="tchip" aria-pressed={addr.choice === ""} onclick={() => (addr.choice = "")}>{t("addrAuto", info.panel.address_auto ?? info.panel.address)}</button>
+          {#each info.panel.addresses ?? [] as a}
+            <button type="button" class="tchip ltr" aria-pressed={addr.choice === a} onclick={() => (addr.choice = a)}>{a}</button>
+          {/each}
+          <button type="button" class="tchip" aria-pressed={addr.choice === "other"} onclick={() => (addr.choice = "other")}>{t("addrOther")}</button>
+        </div>
+        {#if addr.choice === "other"}
+          <input class="input ltr mt8" bind:value={addr.other} placeholder="203.0.113.10" autocomplete="off" spellcheck="false" aria-labelledby="st-addr-l" />
+        {/if}
+        <p class="muted small m0 mt8">{t("addrHelp")}</p>
+        {#if addrChanged}<button class="btn primary mt8" onclick={saveAddress} disabled={saving === "address"} aria-busy={saving === "address"}>{t("addrSave")}</button>{/if}
       </div>
-      <p class="muted small m0 mt12">{t("pwaNote")}</p>
     </section>
-  </div>
+
+    <section class="panel" aria-labelledby="st-pw">
+      <h2 id="st-pw" class="sec-h">{t("pwH")}</h2>
+      <form onsubmit={changePassword}>
+        <input type="text" class="sr" autocomplete="username" value="admin" readonly tabindex="-1" aria-hidden="true" />
+        <label class="flabel" for="pw-cur">{t("pwCurrent")}</label>
+        <input id="pw-cur" class="input" type="password" autocomplete="current-password" bind:value={pw.current} />
+        <label class="flabel mt12" for="pw-new">{t("pwNew")}</label>
+        <input id="pw-new" class="input" type="password" autocomplete="new-password" bind:value={pw.next} aria-invalid={Boolean(pwError)} />
+        <label class="flabel mt12" for="pw-again">{t("pwAgain")}</label>
+        <input id="pw-again" class="input" type="password" autocomplete="new-password" bind:value={pw.again} aria-invalid={Boolean(pwError)} aria-describedby="pw-help" />
+        <p id="pw-help" class="small m0 ehelp {pwError ? 'bad-t' : 'muted'}">{pwError || t("pwHelp")}</p>
+        <button class="btn primary mt12" disabled={saving === "password" || !pw.current || !pw.next || pw.next !== pw.again || Boolean(pwError)}>{t("pwChange")}</button>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="st-ses">
+      <div class="row-flex mb16">
+        <h2 id="st-ses" class="sec-h grow m0">{t("sesH")}</h2>
+        <button class="btn" onclick={() => end("others")} disabled={sessions.length < 2}>{t("sesAll")}</button>
+      </div>
+      <ul class="row-list">
+        {#each sessions as s (s.id)}
+          <li>
+            <span class="mark {s.current ? 'ok' : 'off'}" aria-hidden="true"></span>
+            <div class="grow bk-main"><b class="ltr">{s.ip ?? "?"}</b><span class="muted small">{t("sesAge", duration(Math.max(60, s.age_sec)), duration(Math.max(60, s.idle_sec)))}</span></div>
+            {#if s.current}<span class="pill ok">{t("sesThis")}</span>{:else}<button class="btn ghost" onclick={() => end(s.id)}><Icon name="logout" />{t("sesEnd")}</button>{/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
 {/if}
+</div>
+</div>

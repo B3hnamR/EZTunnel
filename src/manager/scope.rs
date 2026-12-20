@@ -260,7 +260,7 @@ mod tests {
 
     fn every_transport() -> Vec<Transport> {
         [
-            "tcp", "tcp6", "kcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "parallax",
+            "tcp", "tcp6", "kcp", "http", "https", "ws", "wss", "xhttp", "xhttps", "grpc", "http2", "parallax",
             "fec-udp", "fec-raw", "fec-raw-gaming", "mirage", "tun",
         ]
         .iter()

@@ -1,7 +1,7 @@
 //! The step-by-step "New tunnel" screen.
 use super::plan::{
     Carry, CdnPlan, Direction, IpMode, Plan, Profile, Protocol, RawPlan, Side, TunPlan, check,
-    check_name, format_ports, is_raw, is_xhttp, parse_ports, transport_name, unicast_ipv4,
+    check_name, format_ports, can_use_cdn, is_raw, parse_ports, transport_name, unicast_ipv4,
 };
 use super::store::Store;
 use super::{rawfw, service, tune, ui};
@@ -28,6 +28,58 @@ fn is_game_row(label: &str) -> bool {
     label == GAME_LABEL
 }
 
+/// The transport list's MUX entries: a stream carrier with the Many users settings.
+const MUX_LABELS: [(&str, Transport); 3] = [
+    ("TCPMUX     TCP for many users: more shared connections, room for hundreds of people at once", Transport::Tcp),
+    ("WSSMUX     WSS for many users: more shared connections", Transport::Wss),
+    ("WSMUX      WS for many users: more shared connections", Transport::Ws),
+];
+
+fn is_mux_row(label: &str) -> bool {
+    MUX_LABELS.iter().any(|(row, _)| *row == label)
+}
+
+/// The transport list's ICMP entry: FEC-RAW whose packets look like ping.
+const ICMP_LABEL: &str =
+    "ICMP       packets look like ping, with error correction; for routes that only let ping through (needs root)";
+
+fn is_icmp_row(label: &str) -> bool {
+    label == ICMP_LABEL
+}
+
+/// The transport list's UDP lookalikes: FEC-UDP whose packets look like other traffic.
+const LOOK_LABELS: [(&str, crate::udp_look::Look); 2] = [
+    ("SRTP       FEC-UDP that looks like a voice or video call", crate::udp_look::Look::Srtp),
+    ("DTLS       FEC-UDP that looks like a DTLS connection (TLS over UDP)", crate::udp_look::Look::Dtls),
+];
+
+fn look_of_row(label: &str) -> crate::udp_look::Look {
+    LOOK_LABELS.iter().find(|(row, _)| *row == label).map(|(_, look)| *look).unwrap_or_default()
+}
+
+/// What the chosen row of the transport list adds to its transport.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Entry {
+    /// FEC-UDP with Game mode.
+    game: bool,
+    /// The Many users settings.
+    mux: bool,
+    /// FEC-RAW with ping-shaped packets.
+    icmp: bool,
+    /// FEC-UDP that looks like other traffic.
+    look: crate::udp_look::Look,
+    /// The servers talk over IPv6.
+    ipv6: bool,
+    /// Backup transports behind the same ports (the transport is then the main one).
+    failover: bool,
+}
+
+impl Entry {
+    fn of(label: &str) -> Self {
+        Self { game: is_game_row(label), mux: is_mux_row(label), icmp: is_icmp_row(label), look: look_of_row(label), ..Self::default() }
+    }
+}
+
 /// The transport list's IPv6 entry: any transport between the servers' IPv6 addresses, for a
 /// route that blocks or filters IPv4. It asks which transport next.
 const IPV6_LABEL: &str =
@@ -51,8 +103,8 @@ fn failover_transports() -> Vec<(Transport, &'static str)> {
     transports()
         .into_iter()
         .filter(|(transport, label)| {
-            !is_ipv6_row(label) && !is_game_row(label) && !is_failover_row(label) && !is_raw(*transport)
-                && *transport != Transport::Tun && *transport != Transport::Mirage
+            !is_ipv6_row(label) && !is_game_row(label) && !is_mux_row(label) && look_of_row(label).is_none() && !is_failover_row(label) && !is_raw(*transport)
+                && *transport != Transport::Tun && *transport != Transport::Mirage && *transport != Transport::Reality
         })
         .collect()
 }
@@ -67,19 +119,24 @@ fn ipv6_transports() -> Vec<(Transport, &'static str)> {
 
 /// Transports offered, with a short explanation of each.
 fn transports() -> Vec<(Transport, &'static str)> {
+    let [tcpmux, wssmux, wsmux] = MUX_LABELS.map(|(label, transport)| (transport, label));
+    let [srtp, dtls] = LOOK_LABELS.map(|(label, _)| (Transport::FecUdp, label));
     vec![
         (
             Transport::Tcp,
-            "TCP        plain and fast; a good first choice",
+            "TCP        simple and fast; best for most tunnels",
         ),
+        tcpmux,
         (
             Transport::Wss,
             "WSS        WebSocket inside TLS; looks like HTTPS (good where TCP is filtered)",
         ),
+        wssmux,
         (
             Transport::Ws,
             "WS         WebSocket without TLS; often blocked, most of all when the foreign server dials in; prefer WSS",
         ),
+        wsmux,
         (
             Transport::Xhttp,
             "XHTTP      HTTP requests; also works through a CDN",
@@ -94,6 +151,18 @@ fn transports() -> Vec<(Transport, &'static str)> {
         ),
         (Transport::Https, "HTTPS      HTTP upgrade inside TLS"),
         (
+            Transport::Grpc,
+            "GRPC       gRPC calls over HTTP/2 and TLS; works through a CDN with gRPC on",
+        ),
+        (
+            Transport::Http2,
+            "HTTP2      one long HTTP/2 request inside TLS",
+        ),
+        (
+            Transport::Reality,
+            "REALITY    the server stands in for a real website you choose; whoever probes it sees that website",
+        ),
+        (
             Transport::Kcp,
             "KCP        over UDP; plain KCP is easy to spot and often blocked, most of all when the foreign server dials in",
         ),
@@ -101,11 +170,14 @@ fn transports() -> Vec<(Transport, &'static str)> {
             Transport::FecUdp,
             "FEC-UDP    UDP with error correction; very lossy links",
         ),
+        srtp,
+        dtls,
         (Transport::Tcp, IPV6_LABEL),
         (
             Transport::FecRaw,
             "FEC-RAW    raw IP packets with error correction (advanced)",
         ),
+        (Transport::FecRaw, ICMP_LABEL),
         (
             Transport::Tun,
             "RAW-TUN    raw IP packets for a TUN tunnel (advanced)",
@@ -153,6 +225,34 @@ fn ipv6_replaces_tcp6_and_offers_every_non_raw_transport() {
         assert!(over.iter().any(|(t, _)| *t == wanted), "{wanted:?} over IPv6");
     }
     assert!(over.iter().any(|(_, label)| is_game_row(label)), "GAME over IPv6 too");
+}
+
+#[cfg(test)]
+#[test]
+fn the_ready_made_entries_follow_their_carriers() {
+    let list = transports();
+    for (label, carrier) in MUX_LABELS {
+        let at = list.iter().position(|(_, row)| *row == label).unwrap();
+        assert_eq!((list[at].0, list[at - 1].0), (carrier, carrier), "{label} comes after the carrier it sets up");
+        assert_eq!(Entry::of(label), Entry { mux: true, ..Entry::default() });
+        assert!(super::plan::mux_transport(&label.split_whitespace().next().unwrap().to_lowercase()) == Some(carrier));
+        assert!(ipv6_transports().iter().any(|(_, row)| *row == label) && !failover_transports().iter().any(|(_, row)| *row == label));
+    }
+    assert_eq!(list.iter().find(|(_, label)| is_icmp_row(label)).unwrap().0, Transport::FecRaw);
+    assert_eq!(Entry::of(ICMP_LABEL), Entry { icmp: true, ..Entry::default() });
+    for (label, look) in LOOK_LABELS {
+        assert_eq!(list.iter().find(|(_, row)| *row == label).unwrap().0, Transport::FecUdp);
+        assert_eq!(Entry::of(label), Entry { look, ..Entry::default() });
+        assert_eq!(super::plan::look_named(&label.split_whitespace().next().unwrap().to_lowercase()), Some(look));
+        assert!(ipv6_transports().iter().any(|(_, row)| *row == label) && !failover_transports().iter().any(|(_, row)| *row == label));
+    }
+    assert!(!ipv6_transports().iter().any(|(_, label)| is_icmp_row(label)), "IPv4 only");
+    // The Many users profile is what makes a tunnel of the wizard a MUX one.
+    let mut plan = Plan::new("k7m2q-9xa4b-c3d5e-f6g7h-j8k9m".into(), Side::Iran, Direction::Reverse, Transport::Wss);
+    plan.ports = super::plan::parse_ports("443").unwrap();
+    plan.apply_profile(Profile::ManyUsers);
+    assert_eq!(super::plan::shown_name(&plan.to_json().unwrap()), "wssmux");
+    assert_eq!(known_name(&plan), "wssmux", "the summary and the suggested name say what was chosen");
 }
 
 #[cfg(test)]
@@ -209,6 +309,9 @@ pub struct Prefill {
     /// The check's case ran over IPv6.
     pub ipv6: bool,
     pub tested:Option<crate::checker::CaseSpec>,
+    /// The website a REALITY case stood in for, and its IP address when one was given.
+    pub reality_site: Option<String>,
+    pub reality_address: Option<std::net::IpAddr>,
 }
 
 /// Runs the wizard. Returns the name of the created tunnel, or `None` if it was cancelled.
@@ -221,10 +324,8 @@ pub fn new_tunnel_with(store: &Store, prefill: Option<Prefill>) -> Result<Option
     let mut prefill = prefill;
     let mut previous = None;
     loop {
-        // The GAME entry of the transport list (a transport check's prefill is never it).
-        let mut chosen_game = false;
-        let mut chosen_failover = false;
-        let mut chosen_ipv6 = prefill.as_ref().is_some_and(|p| p.ipv6);
+        // What the row of the transport list adds (a transport check's prefill is a plain one).
+        let mut entry = Entry { ipv6: prefill.as_ref().is_some_and(|p| p.ipv6), ..Entry::default() };
         ui::banner("New tunnel");
         let (side, direction, transport) = match &prefill {
             Some(prefill) => {
@@ -240,10 +341,8 @@ pub fn new_tunnel_with(store: &Store, prefill: Option<Prefill>) -> Result<Option
                 (prefill.side, prefill.direction, prefill.transport)
             }
             None => match first_questions(store, previous)? {
-                First::Answers(side, direction, transport, game, ipv6, failover) => {
-                    chosen_game = game;
-                    chosen_ipv6 = ipv6;
-                    chosen_failover = failover;
+                First::Answers(side, direction, transport, chosen) => {
+                    entry = chosen;
                     (side, direction, transport)
                 }
                 First::Pairing(result) => return Ok(result),
@@ -253,7 +352,7 @@ pub fn new_tunnel_with(store: &Store, prefill: Option<Prefill>) -> Result<Option
         if prefill.is_some() && transport == Transport::Mirage && !super::mirage::consent()? {
             return Ok(None);
         }
-        match finish_wizard(store, side, direction, transport, prefill.clone(), chosen_game, chosen_ipv6, chosen_failover) {
+        match finish_wizard(store, side, direction, transport, prefill.clone(), entry) {
             Err(error) if ui::is_back(&error) => {
                 previous = Some((side, direction, transport));
                 prefill = None;
@@ -265,9 +364,7 @@ pub fn new_tunnel_with(store: &Store, prefill: Option<Prefill>) -> Result<Option
 }
 
 enum First {
-    /// The last values: the GAME entry was chosen; the servers talk over IPv6; the failover
-    /// entry was chosen (the transport is then the main one).
-    Answers(Side, Direction, Transport, bool, bool, bool),
+    Answers(Side, Direction, Transport, Entry),
     Pairing(Option<String>),
     Cancelled,
 }
@@ -393,7 +490,7 @@ fn first_questions(store: &Store, previous: Option<(Side, Direction, Transport)>
                 continue;
             };
             let (transport, label) = carriers[pick];
-            return Ok(First::Answers(side, direction, transport, is_game_row(label), true, false));
+            return Ok(First::Answers(side, direction, transport, Entry { ipv6: true, ..Entry::of(label) }));
         }
         if is_failover_row(list[choice].1) {
             ui::note(
@@ -404,10 +501,9 @@ fn first_questions(store: &Store, previous: Option<(Side, Direction, Transport)>
             let Some(pick) = ui::choose("Main transport", &labels, 0)? else {
                 continue;
             };
-            return Ok(First::Answers(side, direction, carriers[pick].0, false, false, true));
+            return Ok(First::Answers(side, direction, carriers[pick].0, Entry { failover: true, ..Entry::default() }));
         }
         let transport = list[choice].0;
-        let game = is_game_row(list[choice].1);
         if transport == Transport::Mirage && !super::mirage::consent()? {
             continue;
         }
@@ -424,7 +520,7 @@ fn first_questions(store: &Store, previous: Option<(Side, Direction, Transport)>
             );
             ui::warn("They need root rights and the real IPv4 address of each server.");
         }
-        return Ok(First::Answers(side, direction, transport, game, false, false));
+        return Ok(First::Answers(side, direction, transport, Entry::of(list[choice].1)));
     }
 }
 
@@ -435,10 +531,9 @@ fn finish_wizard(
     direction: Direction,
     transport: Transport,
     prefill: Option<Prefill>,
-    game: bool,
-    ipv6: bool,
-    failover: bool,
+    entry: Entry,
 ) -> Result<Option<String>> {
+    let Entry { game, mux, icmp, look, ipv6, failover } = entry;
     // 4. Shared tunnel key, with pairing-code import available from the first page.
     let (key, created_key) = {
         step(4, "tunnel key");
@@ -483,11 +578,14 @@ fn finish_wizard(
         plan.ipv6 = true;
         plan.listen_ip = "::".into();
     }
+    plan.lookalike = look;
     if let Some(prefill) = &prefill {
         if let Some(port) = prefill.port {
             plan.tunnel_port = port;
         }
         plan.peer_host = prefill.peer_host.clone();
+        plan.reality_site = prefill.reality_site.clone();
+        plan.reality_address = prefill.reality_address;
     }
 
     let mut page = 0usize;
@@ -498,6 +596,9 @@ fn finish_wizard(
         plan.protocol = super::plan::Protocol::Both;
         settings_choice = Profile::ALL.iter().position(|p| *p == Profile::Gaming).unwrap_or(0);
     }
+    if mux {
+        settings_choice = Profile::ALL.iter().position(|p| *p == Profile::ManyUsers).unwrap_or(0);
+    }
     loop {
         if page == 0 {
             // 5. Connection between the servers.
@@ -505,7 +606,7 @@ fn finish_wizard(
             let base = plan.clone();
             match ui::form(|| {
                 let mut draft = base.clone();
-                connection(&mut draft)?;
+                connection(&mut draft, icmp)?;
                 Ok(draft)
             }) {
                 Ok(draft) => plan = draft,
@@ -632,6 +733,8 @@ fn apply_tested(plan:&mut Plan,spec:crate::checker::CaseSpec){
         crate::checker::Variant::Pacer=>plan.fec_pacer=true,
         crate::checker::Variant::Packet=>plan.parallax_mode=crate::parallax_carrier::Mode::Packet,
         crate::checker::Variant::Game=>plan.set_game(true),
+        crate::checker::Variant::Srtp=>plan.lookalike=crate::udp_look::Look::Srtp,
+        crate::checker::Variant::Dtls=>plan.lookalike=crate::udp_look::Look::Dtls,
         crate::checker::Variant::Plain|crate::checker::Variant::Fragment=>{},
     }
     if let(Some(profile),Some(raw))=(spec.profile,&mut plan.raw){raw.profile=crate::checker::profile_name(profile).into();}
@@ -691,7 +794,7 @@ fn import_pairing(store: &Store) -> Result<Option<String>> {
         "This server becomes the {} of a {} tunnel over {}.",
         plan.side.label(),
         plan.direction.label().to_lowercase(),
-        transport_name(plan.transport)
+        known_name(&plan)
     ));
     let base = plan.clone();
     plan = ui::form(|| {
@@ -707,7 +810,7 @@ fn import_pairing(store: &Store) -> Result<Option<String>> {
         }
         if missing.port {
             ui::note(
-                "The other server connects through a CDN. The CDN must forward to a port of this server\n(the origin port). Use one the CDN supports, for example 8080 or 2052 for HTTP and 8443 or 2053 for HTTPS.",
+                "The other server connects through a CDN. The CDN comes to this server (the origin) on the\nport the other server connects to, unless a rule in the CDN changes it. Ports CDNs support: for example\n8080 or 2052 for HTTP and 8443 or 2053 for HTTPS.",
             );
             let prompt = "Tunnel port on this server (where the CDN forwards to)";
             plan.tunnel_port = ask_free_port(prompt, plan.tunnel_port, &["tcp"])?;
@@ -985,9 +1088,45 @@ pub fn show_pairing_code(config: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn connection(plan: &mut Plan) -> Result<()> {
+/// Asks for the website a REALITY tunnel stands in for. `listens`: this server is the one that has to
+/// reach it, so it is tried from here.
+pub(super) fn ask_reality_site(current: Option<&str>, listens: bool) -> Result<(String, Option<std::net::IpAddr>)> {
+    ui::note(
+        "The listening server passes every stranger on to a real website, so that website is what a\nfilter or a browser sees there. Only the other server, with the tunnel key, gets the tunnel.\nChoose a busy website that is allowed in Iran and has TLS 1.3. The listening server must\nreach it. Both servers need the same one.",
+    );
+    loop {
+        let site = ui::ask("Website to stand in for", current, |text: &String| {
+            crate::reality_carrier::Options { site: text.clone(), address: None }.site().map(|_| ()).map_err(|error| error.to_string())
+        })?;
+        let mut address = None;
+        loop {
+            if !listens {
+                return Ok((site, None));
+            }
+            let options = crate::reality_carrier::Options { site: site.clone(), address };
+            let Err(error) = crate::reality_carrier::check_site(&options, super::own_addresses()) else {
+                ui::ok(&format!("{site} answers this server over TLS 1.3."));
+                return Ok((site, address));
+            };
+            ui::warn(&format!("{error:#}"));
+            let choices = ["Choose another website", "Enter the website's IP address (this server cannot look up names)", "Use it anyway"].map(str::to_string);
+            match ui::choose_required("What now?", &choices, 0)? {
+                0 => break,
+                1 => {
+                    let text = ui::ask("IP address of the website", None, |text: &String| {
+                        text.parse::<std::net::IpAddr>().map(|_| ()).map_err(|_| "enter an IP address".to_string())
+                    })?;
+                    address = text.parse().ok();
+                }
+                _ => return Ok((site, address)),
+            }
+        }
+    }
+}
+
+fn connection(plan: &mut Plan, icmp: bool) -> Result<()> {
     let other = plan.side.other().label();
-    if let Some(raw) = raw_details(plan)? {
+    if let Some(raw) = raw_details(plan, icmp)? {
         if raw.profile == "dns" {
             // Port 53 is where a real resolver listens; anything else would be an odd-looking
             // "DNS" destination. The default raw tunnel port (4443) is never asked for a raw
@@ -1000,7 +1139,11 @@ fn connection(plan: &mut Plan) -> Result<()> {
     if plan.transport == Transport::Parallax {
         plan.parallax_mode = ask_parallax_mode(plan.parallax_mode)?;
     }
-    if is_xhttp(plan.transport) {
+    if plan.transport == Transport::Reality {
+        let (site, address) = ask_reality_site(plan.reality_site.as_deref(), !plan.dials())?;
+        (plan.reality_site, plan.reality_address) = (Some(site), address);
+    }
+    if can_use_cdn(plan.transport) {
         plan.cdn = None;
         let choices = vec![
             "No, the servers connect directly".to_string(),
@@ -1020,13 +1163,27 @@ fn connection(plan: &mut Plan) -> Result<()> {
                 )?;
                 plan.cdn = Some(CdnPlan { domain });
                 ui::note(&format!(
-                    "This server will connect to {} through the CDN.",
-                    plan.cdn.as_ref().map_or("", |c| c.domain.as_str())
+                    "A CDN such as Cloudflare comes to the {other} on the port you connect to. Use its tunnel port here,\nfor example {}. {} works only if the {other} listens there or the CDN has a rule that changes the port.",
+                    if plan.transport.uses_tls() { "8443 or 2053" } else { "8080 or 2052" },
+                    if plan.transport.uses_tls() { 443 } else { 80 },
                 ));
+                plan.tunnel_port = ask_port("Port to connect to on the CDN", plan.tunnel_port)?;
+                ui::note(&format!(
+                    "This server will connect to {}:{} through the CDN.",
+                    plan.cdn.as_ref().map_or("", |c| c.domain.as_str()),
+                    plan.tunnel_port
+                ));
+                if plan.transport.has_certificate() && cfg!(feature = "browser-tls") {
+                    ui::note(ECH_NOTE);
+                    plan.ech = ui::confirm("Hide the domain in TLS (ECH)?", false)?;
+                }
             } else {
                 plan.cdn = Some(CdnPlan {
                     domain: String::new(),
                 });
+                if plan.transport == Transport::Grpc {
+                    ui::note("Switch gRPC on in the CDN (Cloudflare: Network > gRPC); its domain has to be proxied.");
+                }
                 ui::note(
                     "Point the CDN at this server's tunnel port (origin). Use a port the\nCDN supports, for example 8080 or 2052 for HTTP and 8443 or 2053 for HTTPS.",
                 );
@@ -1066,10 +1223,35 @@ fn connection(plan: &mut Plan) -> Result<()> {
         };
         plan.tunnel_port = ask_free_port(&port_prompt, plan.tunnel_port, &[protocol])?;
     }
-    if super::plan::uses_udp(plan.transport) {
+    // A call or a DTLS connection stays on its port.
+    if super::plan::uses_udp(plan.transport) && plan.lookalike.is_none() {
         plan.hopping = ask_hopping(plan.tunnel_port, !plan.dials(), plan.hopping)?;
     }
     Ok(())
+}
+
+/// What ECH does, shown before asking about it.
+pub(super) const ECH_NOTE: &str = "ECH hides your domain in the TLS handshake: a filter sees only the CDN's own name. The CDN must
+have it on (Cloudflare: SSL/TLS > Edge Certificates > ECH). This server asks for the key and the
+address over encrypted DNS (1.1.1.1 or 8.8.8.8), so one of them has to be reachable. Some filters
+block ECH itself; if the tunnel does not connect, turn it off.";
+
+/// Asks what the packets of a FEC-UDP or KCP tunnel look like.
+pub(super) fn ask_lookalike(current: crate::udp_look::Look) -> Result<crate::udp_look::Look> {
+    use crate::udp_look::Look;
+    ui::note(
+        "The tunnel's UDP packets can look like other, common UDP traffic. Try it when a filter blocks\n\
+         UDP it does not know. Both servers need the same choice. It cannot be used together with\n\
+         port hopping, and Game mode's own packets (on their own port) are not changed.",
+    );
+    let looks = [Look::None, Look::Srtp, Look::Dtls];
+    let labels = [
+        "Off",
+        "SRTP   a voice or video call",
+        "DTLS   a DTLS connection (TLS over UDP)",
+    ]
+    .map(str::to_string);
+    Ok(looks[ui::choose_required("Looks like", &labels, looks.iter().position(|l| *l == current).unwrap_or(0))?])
 }
 
 /// What port hopping is for, shown before asking about it.
@@ -1145,7 +1327,8 @@ pub(super) fn ask_parallax_mode(
     )?])
 }
 
-fn raw_details(plan: &Plan) -> Result<Option<RawPlan>> {
+/// `icmp`: the ICMP entry was chosen, so the packet type is not asked.
+fn raw_details(plan: &Plan, icmp: bool) -> Result<Option<RawPlan>> {
     if !is_raw(plan.transport) {
         return Ok(None);
     }
@@ -1180,13 +1363,25 @@ fn raw_details(plan: &Plan) -> Result<Option<RawPlan>> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let profile = ui::choose_required("Packet type (same on both servers)", &labels, 0)?;
+    let profile = if icmp { 2 } else { ui::choose_required("Packet type (same on both servers)", &labels, 0)? };
+    // The packets leave from one address, and the other server only takes them from that one.
+    let own: Vec<std::net::Ipv4Addr> = super::own_addresses()
+        .into_iter()
+        .filter_map(|ip| match ip { std::net::IpAddr::V4(ip) => Some(ip), std::net::IpAddr::V6(_) => None })
+        .collect();
+    let local_ip = if own.len() > 1 {
+        let list: Vec<String> = own.iter().map(ToString::to_string).collect();
+        let usual = super::local_ip().and_then(|ip| list.iter().position(|own| *own == ip)).unwrap_or(0);
+        Some(own[ui::choose_required(&format!("Which address of this server does the {other} know?"), &list, usual)?])
+    } else {
+        None
+    };
     Ok(Some(RawPlan {
         profile: profiles[profile].into(),
         peer_ip: unicast_ipv4(&peer)?,
         ip_mode: IpMode::Normal,
         interface: None,
-        local_ip: None,
+        local_ip,
         mirage: None,
     }))
 }
@@ -1553,6 +1748,11 @@ fn a_taken_port_is_replaced_by_the_next_free_one() {
     assert_eq!(next_free_port(u16::MAX, &|port| port == u16::MAX), 1024);
 }
 
+/// The carrier of `plan` by the name it was chosen under (TCPMUX, ICMP), as the tunnel list shows it.
+fn known_name(plan: &Plan) -> String {
+    plan.to_json().map_or_else(|_| transport_name(plan.transport), |config| super::plan::shown_name(&config))
+}
+
 fn suggest_name(store: &Store, plan: &Plan) -> String {
     let base = format!(
         "{}-{}",
@@ -1560,7 +1760,7 @@ fn suggest_name(store: &Store, plan: &Plan) -> String {
             Side::Iran => "iran",
             Side::Foreign => "foreign",
         },
-        transport_name(plan.transport)
+        known_name(plan)
     );
     if !store.exists(&base) {
         return base;
@@ -1587,7 +1787,7 @@ pub fn summary_lines(plan: &Plan) -> Vec<String> {
         format!(
             "{}  {}{}",
             ui::dim("Transport    "),
-            transport_name(plan.transport),
+            known_name(plan),
             if plan.transport == Transport::Parallax
                 && plan.parallax_mode == crate::parallax_carrier::Mode::Packet
             {
@@ -1597,8 +1797,11 @@ pub fn summary_lines(plan: &Plan) -> Vec<String> {
             }
         ),
     ];
+    if let Some(site) = &plan.reality_site {
+        lines.push(format!("{}  {site}", ui::dim("Stands in for")));
+    }
     let link = if let Some(cdn) = plan.cdn.as_ref().filter(|_| plan.dials()) {
-        format!("connects to {other} through CDN {}", cdn.domain)
+        format!("connects to {other} through CDN {}:{}", cdn.domain, plan.tunnel_port)
     } else if let Some(raw) = &plan.raw {
         format!(
             "raw packets with {} on port {}",
@@ -1684,14 +1887,14 @@ pub fn other_server_instructions(plan: &Plan) {
     if is_raw(plan.transport) {
         lines.push(format!(
             "3. Transport {} · same packet type and port {}",
-            ui::bold(&transport_name(plan.transport)),
+            ui::bold(&known_name(plan)),
             plan.tunnel_port
         ));
     } else {
         lines.push(format!(
             "3. {} tunnel · transport {} · port {}",
             ui::bold(plan.direction.label()),
-            ui::bold(&transport_name(plan.transport)),
+            ui::bold(&known_name(plan)),
             plan.tunnel_port
         ));
     }
@@ -1748,9 +1951,15 @@ fn offer_raw_rules(store: &Store, name: &str) -> Result<()> {
     if rawfw::enabled(name) {
         return Ok(());
     }
+    if raw.endpoints.iter().all(|endpoint| endpoint.icmp) {
+        ui::note(
+            "The Linux kernel answers packets that look like ping, and those answers take the\nplace of the tunnel's own: without the firewall rule below almost nothing gets through.\nIt only concerns ping answers to the other server's address, and it is removed when the tunnel is deleted.",
+        );
+    } else {
     ui::note(
         "This carrier sends TCP-looking packets that no program owns, so the Linux kernel\nanswers them with resets that can break the link through NATs and firewalls.\nTwo firewall rules prevent that. They only touch the other server's address and\nthe two raw ports, and they are removed when the tunnel is deleted.",
     );
+    }
     if !rawfw::iptables_available() {
         ui::warn(
             "iptables was not found, so the rules cannot be added here. See docs/raw-protocol.md.",

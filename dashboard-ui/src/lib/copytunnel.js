@@ -50,15 +50,26 @@ export async function copyForm(x, server) {
     form.spread = Boolean(x.failover?.spread);
     return form;
   }
-  const transport = carrier.transport ?? x.transport;
+  const transport = x.shown || (carrier.transport ?? x.transport);
   if (transport) form.transport = transport;
   if (carrier.parallax_mode) form.parallax_mode = carrier.parallax_mode;
   if (carrier.speed && carrier.speed !== "custom") form.speed = carrier.speed;
   if (dialer.pool != null) form.pool = String(dialer.pool);
   if (dialer.tls_profile) form.tls_profile = dialer.tls_profile;
   if (dialer.tls_fragment != null) form.tls_fragment = dialer.tls_fragment;
+  if (dialer.sni) form.sni = dialer.sni;
+  if (carrier.site) form.site = carrier.site;
+  const siteAddress = screens.map((s) => s.screen.carrier?.site_address).find(Boolean);
+  if (siteAddress) form.site_address = siteAddress;
   // Port hopping: the copy hops too, over the ports after its own tunnel port.
   if (carrier.hopping?.on) form.hopping = true;
+  // SRTP and DTLS are entries of their own; KCP has the lookalike as a setting.
+  if (carrier.lookalike && carrier.lookalike !== "none" && transport !== carrier.lookalike) form.lookalike = carrier.lookalike;
+  if (dialer.cdn) {
+    form.cdn_on = true;
+    form.cdn = dialer.cdn;
+    form.ech = Boolean(dialer.ech);
+  }
   // The live view also says when Game mode is on (an older server's edit screen may not).
   const game = screens.map((s) => s.screen.carrier?.game).find((g) => g?.on) ?? (x.game ? { copies: x.game.copies } : null);
   if (game) {

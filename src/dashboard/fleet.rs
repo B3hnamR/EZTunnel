@@ -334,7 +334,14 @@ impl Fleet {
             .await
             .context("agent sent nothing")??;
         if !known {
-            ensure!(first["type"] == "join", "unknown agent key");
+            if first["type"] != "join" {
+                // A server removed here: said so, so its agent stops asking every few seconds (an
+                // agent from before 0.16.0 does not read it and keeps trying, as before).
+                let _ = writer
+                    .send(&json!({"type": "refused", "code": "removed", "reason": "this server is not on this dashboard (it was removed)"}))
+                    .await;
+                bail!("unknown agent key");
+            }
             let token: [u8; 16] = hex::decode(first["token"].as_str().unwrap_or(""))
                 .ok()
                 .and_then(|t| t.try_into().ok())

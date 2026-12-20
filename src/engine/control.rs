@@ -2,12 +2,13 @@
 //!
 //! The service listens on a Unix socket given in `EZTUNNEL_CONTROL` (the manager sets it to a
 //! private runtime directory). Each request is one JSON line, each answer one JSON line:
-//! `{"cmd":"status"}` and `{"cmd":"speedtest","direction":"down"|"up","bytes":N,"streams":K}`.
+//! `{"cmd":"status"}`, `{"cmd":"speedtest","direction":"down"|"up","bytes":N,"streams":K}` and
+//! `{"cmd":"ports","maps":[...]}`, which changes the forwarded ports without a restart.
 //!
 //! A speed test opens ordinary tunnel streams to a reserved target that the client side
 //! answers itself: it sends N bytes (download) or reads them (upload). Nothing leaves the two
 //! servers, and the client's `allowed_targets` are not involved.
-use super::{Frame, Pool, Session, StreamGuard, Tuning, await_open};
+use super::{Frame, Pool, Session, StreamGuard, Tuning, await_open, live_ports};
 use crate::stats::Stats;
 use crate::wire::{DATA_SIZE, StreamKind};
 use anyhow::{Context, Result, bail, ensure};
@@ -34,6 +35,8 @@ const MAX_TEST_BYTES: u64 = 1 << 30;
 /// They belong to the local control protocol, not to the tunnel, so they are not settings.
 const REQUEST_WAIT: Duration = Duration::from_secs(5);
 const MAX_REQUESTS: usize = 16;
+/// The longest request line: a list of some thousand ports.
+const MAX_REQUEST: u64 = 1 << 20;
 
 /// What `serve` allows a client (tests use smaller values).
 #[derive(Clone, Copy)]
@@ -281,12 +284,13 @@ pub(super) async fn serve(
     stats: Arc<Stats>,
     tuning: Tuning,
     gaming:Option<Arc<crate::gaming::Hub>>,
+    changes: Option<live_ports::Changes>,
 ) -> Result<()> {
     let limits = Limits {
         request_wait: REQUEST_WAIT,
         max_requests: MAX_REQUESTS,
     };
-    serve_with_gaming(path, pool, stats, tuning, limits,gaming).await
+    serve_with_gaming(path, pool, stats, tuning, limits,gaming,changes).await
 }
 
 #[cfg(test)]
@@ -297,12 +301,13 @@ async fn serve_with(
     tuning: Tuning,
     limits: Limits,
 ) -> Result<()> {
-    serve_with_gaming(path,pool,stats,tuning,limits,None).await
+    serve_with_gaming(path,pool,stats,tuning,limits,None,None).await
 }
 
 async fn serve_with_gaming(
     path:&Path,pool:Option<Arc<Pool>>,stats:Arc<Stats>,tuning:Tuning,limits:Limits,
     gaming:Option<Arc<crate::gaming::Hub>>,
+    changes: Option<live_ports::Changes>,
 ) -> Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)
@@ -335,11 +340,11 @@ async fn serve_with_gaming(
             }
             continue;
         }
-        let (pool, stats,gaming) = (pool.clone(), stats.clone(),gaming.clone());
+        let (pool, stats,gaming,changes) = (pool.clone(), stats.clone(),gaming.clone(),changes.clone());
         requests.spawn(async move {
             let (read, mut write) = stream.into_split();
             let mut line = String::new();
-            let mut reader = BufReader::new(read.take(4096));
+            let mut reader = BufReader::new(read.take(MAX_REQUEST));
             // A client that sends nothing is let go; a request that follows is not limited
             // (a speed test takes as long as it takes).
             if !matches!(
@@ -352,6 +357,10 @@ async fn serve_with_gaming(
                 Err(_) => json!({"ok": false, "error": "requests are one JSON object per line"}),
                 Ok(request) => match request["cmd"].as_str() {
                     Some("status") => status(&stats, pool.is_some()),
+                    Some("ports") => match &changes {
+                        Some(changes) => live_ports::ask(changes, &request).await,
+                        None => json!({"ok": false, "error": "this tunnel's ports change with a restart"}),
+                    },
                     Some("gaming-rebind")=>{
                         let parse=||->Result<(std::net::SocketAddr,Option<std::net::SocketAddr>)>{
                             let bind=request["bind"].as_str().context("gaming-rebind needs bind IP:port")?.parse()?;
@@ -400,7 +409,7 @@ mod tests {
         let server = {
             let path = path.clone();
             tokio::spawn(
-                async move { serve(&path, None, Arc::new(Stats::default()), tuning,None).await },
+                async move { serve(&path, None, Arc::new(Stats::default()), tuning,None,None).await },
             )
         };
         for _ in 0..100 {

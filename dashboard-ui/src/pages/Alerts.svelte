@@ -2,6 +2,7 @@
   // Alerts now firing and the history of what fired and cleared, grouped by day.
   import { untrack } from "svelte";
   import Icon from "../lib/Icon.svelte";
+  import AlertMap from "../lib/AlertMap.svelte";
   import { getAlerts } from "../lib/api.js";
   import { t, num, duration, ui } from "../lib/i18n.svelte.js";
 
@@ -90,11 +91,13 @@
   const stillOpen = (row) => row.episodes.some((ep) => ep.end === null);
 </script>
 
+{#if data}<AlertMap {episodes} name={what} />{/if}
+
 <div class="al-grid">
 <section class="panel" aria-labelledby="al-now">
   <div class="row-flex mb16">
-    <h3 id="al-now" class="sec-h grow m0">{t("alNow")}</h3>
-    <a class="btn" href="#/settings"><Icon name="telegram" />{t("alSetup")}</a>
+    <h2 id="al-now" class="sec-h grow m0">{t("alNow")}</h2>
+    <a class="btn" href="#/settings?v=telegram"><Icon name="telegram" />{t("alSetup")}</a>
   </div>
   {#if failed && !data}
     <div class="note bad" role="alert"><Icon name="warn" /><span>{t("alError")}</span></div>
@@ -121,12 +124,12 @@
 
 <section class="panel" aria-labelledby="al-hist">
   <div class="row-flex mb16 al-head">
-    <h3 id="al-hist" class="sec-h grow m0">{t("alHistory")}</h3>
+    <h2 id="al-hist" class="sec-h grow m0">{t("alHistory")}</h2>
   </div>
   <p class="muted small">{t("alAbout")}</p>
   {#if data && !days.length}<p class="muted m0">{t("alNoHistory")}</p>{/if}
   {#each shownDays as group (group.label)}
-    <h4 class="al-day">{group.label}</h4>
+    <h3 class="al-day">{group.label}</h3>
     <ul class="hc-list">
       {#each group.rows as row (row.key)}
         {@const open = stillOpen(row)}

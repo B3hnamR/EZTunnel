@@ -32,6 +32,9 @@ pub struct Setup {
     pub service_port: u16,
     /// Iran only: also map the port for UDP (the UDP measurement).
     pub udp: bool,
+    /// REALITY: the website.
+    pub reality_site: String,
+    pub reality_address: Option<IpAddr>,
 }
 
 impl Setup {
@@ -71,6 +74,10 @@ impl Setup {
         // The wire version the wizard writes, so a case tests what a new tunnel will run.
         plan.wire_version = crate::stealth::new_version();
         plan.tunnel_port = self.port;
+        if self.spec.transport == Transport::Reality {
+            plan.reality_site = Some(self.reality_site.clone());
+            plan.reality_address = self.reality_address;
+        }
         let other = match self.side {
             Side::Iran => self.foreign_ip,
             Side::Foreign => self.iran_ip,
@@ -108,6 +115,8 @@ impl Setup {
                 plan.tcp_congestion = Some(super::CONGESTION_TEST_ALGORITHM.into())
             }
             Variant::Pacer => plan.fec_pacer = true,
+            Variant::Srtp => plan.lookalike = crate::udp_look::Look::Srtp,
+            Variant::Dtls => plan.lookalike = crate::udp_look::Look::Dtls,
             Variant::Packet => plan.parallax_mode = crate::parallax_carrier::Mode::Packet,
             Variant::Game => {
                 // The UDP measurement is what Game mode carries: the Iran map forwards UDP too.
@@ -537,6 +546,8 @@ mod tests {
             map_port: 32000,
             service_port: 33000,
             udp: false,
+            reality_site: "www.example.com".into(),
+            reality_address: None,
         }
     }
 

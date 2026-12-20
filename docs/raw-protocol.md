@@ -98,7 +98,14 @@ separate profile configurations.
 ICMP identifiers use the sender's configured port and receivers check the
 peer's identifier. This direction check discards automatic kernel echo replies
 that merely reflect an outgoing tunnel datagram, while authenticated tunnel
-responses carry the other peer's identifier. 
+responses carry the other peer's identifier. A filter on the route that
+passes one reply per request takes them for the tunnel's answers, though: without a
+rule against them a test tunnel carried 0.1 Mbit/s, with it 7. So the
+manager and the dashboard drop them with one rule per tunnel, `OUTPUT` echo
+replies to the peer's address; the carrier's own replies leave through a packet
+socket and do not pass that rule. The peer gets no answer to a normal ping then. On a server
+with several IPv4 addresses set `raw.local_ip` to the one the peer knows; the
+dashboard does it, and the terminal asks.
 
 `tests/raw_vm.sh` defines a root-only local namespace matrix. It covers all
 seven profiles, proto58 mode, source spoofing, destination spoofing, their combination,

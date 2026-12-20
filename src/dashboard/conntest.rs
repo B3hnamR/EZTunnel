@@ -73,6 +73,7 @@ pub fn make_code(form: &Value) -> Result<CheckCode> {
         "lossy" => Priority::Lossy,
         other => bail!("unknown priority {other}"),
     };
+    options.measure_what_is_ranked();
     if let Some(port) = form["control_port"].as_u64() {
         options.control_port = u16::try_from(port).ok().filter(|p| *p > 0).context("the control port must be 1 to 65535")?;
     }
@@ -111,10 +112,10 @@ pub fn make_code(form: &Value) -> Result<CheckCode> {
 /// The options the Customize panel may change, as the terminal checker offers them: transports,
 /// raw TUN packet types, measurements, extra variants, ports and the slow threshold. Directions,
 /// the ranking and the control port stay with the rest of the form.
-const CUSTOM_KEYS: [&str; 22] = [
+const CUSTOM_KEYS: [&str; 25] = [
     "transports", "tun_profiles", "pings", "download", "upload", "parallel", "speed_sec", "hold_sec", "udp", "mtu",
     "repeat_failed", "browser_tls", "tls_fragment", "also_congestion", "also_pacer", "also_fragment",
-    "parallax_packet", "also_game", "rounds", "tls_port", "port", "slow_mbps",
+    "parallax_packet", "also_game", "lookalikes", "rounds", "reality_site", "reality_address", "tls_port", "port", "slow_mbps",
 ];
 
 /// The preset's options with the Customize panel's choices laid over them.
@@ -389,16 +390,16 @@ mod tests {
         assert!(options.download && options.hold_sec > 0, "the standard depth is kept");
         let cases = options.cases();
         // wss: default, browser TLS, TLS fragment, congestion, Game mode; parallax: default,
-        // congestion, packet, Game mode; fec-udp: default, pacer, Game mode. Two directions, two
+        // congestion, packet, Game mode; fec-udp: default, pacer, SRTP, DTLS, Game mode. Two directions, two
         // rounds.
-        assert_eq!(cases.len(), (5 + 4 + 3) * 2 * 2);
+        assert_eq!(cases.len(), (5 + 4 + 5) * 2 * 2);
         for round in 0..2 {
             assert!(cases.iter().any(|c| c.round == round && c.variant == checker::Variant::BrowserTls));
         }
         // The custom panel can change the rounds; an empty or unknown list is refused.
         let mut one = form.clone();
         one["custom"] = json!({"rounds": 1});
-        assert_eq!(make_code(&one).unwrap().options.cases().len(), (5 + 4 + 3) * 2);
+        assert_eq!(make_code(&one).unwrap().options.cases().len(), (5 + 4 + 5) * 2);
         for bad in [json!([]), json!(["warp"]), json!("wss")] {
             let mut f = form.clone();
             f["tune_transports"] = bad;
@@ -419,6 +420,9 @@ mod tests {
         assert_eq!(made.starter, Side::Iran);
         assert_eq!(made.options.dialers, vec![Side::Foreign]);
         assert_eq!(made.options.priority, Priority::Speed);
+        let quick = json!({"iran_ip": "203.0.113.10", "foreign_ip": "198.51.100.20", "preset": "quick", "priority": "speed"});
+        let quick = make_code(&quick).unwrap().options;
+        assert!(quick.download && quick.upload, "a quick check ranked by speed measures it");
         let text = code::encode(&made).unwrap();
         assert_eq!(code::decode(&text).unwrap(), made);
         for bad in [
@@ -457,6 +461,8 @@ mod tests {
             json!({"control_port": 9}),
             json!({"dialers": ["iran"]}),
             json!({"transports": ["carrier-pigeon"]}),
+            json!({"transports": ["reality"]}),
+            json!({"transports": ["reality"], "reality_site": "localhost"}),
             json!({"transports": []}),
             json!({"speed_sec": 0}),
             json!("everything"),
