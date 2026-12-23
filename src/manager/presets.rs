@@ -196,8 +196,7 @@ fn values(preset: Preset, family: Family, capacity: Capacity, auto: u64) -> (u64
         }
         Preset::Gaming => (auto.min(4), vec![("stream_window", 64), ("heartbeat_sec", 5), ("dead_timeout_sec", 20), ("timeouts.probe_sec", 2)]),
         Preset::Streaming => {
-            // 256, not more: a window of 512 lost most UDP traffic once the line was full.
-            let mut list = vec![("stream_window", 256)];
+            let mut list = vec![("stream_window", 1024)];
             match family {
                 Family::Kcp => {}
                 Family::Fec => list.extend([("fec.sndwnd", 2048), ("fec.rcvwnd", 2048)]),
@@ -214,7 +213,7 @@ fn values(preset: Preset, family: Family, capacity: Capacity, auto: u64) -> (u64
             let streams = (capacity.memory_mb * 16).clamp(1024, 65_536);
             let sessions = (cores * 16).clamp(16, 1024);
             let mut list = vec![
-                ("stream_window", 256),
+                ("stream_window", 1024),
                 ("memory_budget_mb", budget),
                 ("max_streams", streams),
                 ("max_streams_per_ip", streams),
@@ -441,7 +440,7 @@ mod tests {
         let max = apply(&config, Preset::MaxCapacity, BIG).unwrap();
         assert!(max["paths"][0].get("kcp").and_then(|k| k.get("send_window")).is_none(), "KCP keeps its windows");
         let streaming = apply(&max, Preset::Streaming, BIG).unwrap();
-        assert_eq!(streaming["stream_window"], 256);
+        assert_eq!(streaming["stream_window"], 1024);
         assert!(streaming.get("max_streams").is_none(), "Max capacity's limits are gone");
         let balanced = apply(&streaming, Preset::Balanced, BIG).unwrap();
         assert!(balanced.get("stream_window").is_none(), "back to the default");

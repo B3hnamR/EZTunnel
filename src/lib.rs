@@ -36,6 +36,7 @@ pub mod quota;
 pub mod raw_packet;
 #[cfg(target_os = "linux")]
 pub mod raw_socket;
+pub mod raw_tls;
 #[cfg(target_os = "linux")]
 pub mod raw_tun;
 pub mod settings;

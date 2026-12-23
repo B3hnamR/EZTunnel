@@ -65,6 +65,10 @@
   const usesReality = $derived(f.mode === "tune" ? tuneTransports.includes("reality") : f.preset === "custom" ? activeTransports.includes("reality") : findIpv6Picker && findIpv6.includes("reality"));
   const realityNameBad = $derived(!isSite(realitySite.trim().replace(/:\d{1,5}$/, "")));
   const realityIpBad = $derived(realityIp.trim() !== "" && !isIpText(realityIp.trim()));
+  // RAW-TLS, checked next to FEC-RAW, shows a site name; blank takes the server's own choice.
+  let helloSite = $state("");
+  const usesHello = $derived(family !== "ipv6" && (f.mode === "tune" ? tuneTransports : f.preset === "custom" ? activeTransports : []).includes("fec-raw"));
+  const helloBad = $derived(usesHello && helloSite.trim() !== "" && !isSite(helloSite.trim()));
   const realityBad = $derived(usesReality && (realityNameBad || realityIpBad));
   const customBad = $derived(f.preset === "custom" && (!activeTransports.length || (activeTransports.includes("tun") && !custom.tun_profiles.length) || (custom.pings === 0 && !custom.download && !custom.upload && !custom.parallel && custom.hold_sec === 0 && !custom.udp)));
   // Ranking by speed needs a speed: the server adds both transfers when the choice has none.
@@ -161,6 +165,7 @@
         extra = { transports: findIpv6 };
       }
       if (usesReality && !extra?.reality_site) extra = { ...(extra ?? {}), reality_site: realitySite.trim().toLowerCase(), ...(realityIp.trim() ? { reality_address: realityIp.trim() } : {}) };
+      if (usesHello && helloSite.trim() && !extra?.hello_site) extra = { ...(extra ?? {}), hello_site: helloSite.trim().toLowerCase() };
       const { status, data } = await startCheck({
         iran: f.iran, foreign: f.foreign,
         iran_ip: checkFamily === "ipv6" ? undefined : iranIp,
@@ -218,6 +223,7 @@
     if (o) {
       f.directions = o.dialers.length > 1 ? "both" : o.dialers[0];
       f.priority = o.priority;
+      if (o.hello_site) helloSite = o.hello_site;
       if (o.reality_site) [realitySite, realityIp] = [o.reality_site, o.reality_address ?? ""];
     }
     const measure = o ? Object.fromEntries(MEASURES.map((k) => [k, o[k]])) : undefined;
@@ -333,7 +339,11 @@
       parallax_mode: variant === "packet" ? "packet" : undefined,
       fromCheck: variant !== "plain" ? true : undefined,
     };
-    if (["srtp", "dtls"].includes(variant)) prefill.transport = variant;
+    if (["srtp", "dtls", "raw-tls"].includes(variant)) prefill.transport = variant;
+    if (variant === "raw-tls") {
+      prefill.hello = state?.report?.options?.hello_site || helloSite.trim() || "www.microsoft.com";
+      delete prefill.address; // it runs between both servers' own addresses, which the form fills in
+    }
     if (variant === "game") {
       // FEC-UDP with Game mode is the GAME entry; other carriers get Game mode switched on. Game
       // UDP must reach the tunnel, and a direct tunnel needs the Iran address it was tested with.
@@ -355,7 +365,7 @@
     const picked = [];
     for (const r of candidates) {
       if (picked.length === 3) break;
-      if (!canCreate(r) || r.spec.transport === "reality" || r.spec.ipv6 || r.spec.dialer !== first.spec.dialer || ["game", "srtp", "dtls"].includes(r.spec.variant ?? "plain")) continue;
+      if (!canCreate(r) || r.spec.transport === "reality" || r.spec.ipv6 || r.spec.dialer !== first.spec.dialer || ["game", "srtp", "dtls", "raw-tls"].includes(r.spec.variant ?? "plain")) continue;
       if (picked.some((p) => p.spec.transport === r.spec.transport || (r.port && p.port === r.port))) continue;
       picked.push(r);
     }
@@ -372,7 +382,7 @@
   }
   const usable = (r) => ["works", "reachable", "slow", "unstable"].includes(r.verdict);
   // Every option a case tests can be set from the dashboard, except the raw TUN fragmentation.
-  const canCreate = (r) => creatable.includes(r.spec.transport) && r.spec.variant !== "fragment" && usable(r);
+  const canCreate = (r) => creatable.includes(r.spec.variant === "raw-tls" ? "raw-tls" : r.spec.transport) && r.spec.variant !== "fragment" && usable(r);
   // Raw-socket, TUN and Mirage tunnels need choices on the machine itself.
   const terminalOnly = (r) => usable(r) && !canCreate(r);
 </script>
@@ -463,12 +473,19 @@
         <p id="ct-site-ip-h" class="small m0 mt8 {realityIpBad ? 'bad-t' : 'muted'}">{t(realityIpBad ? "realityAddressErr" : "realityAddressHelp")}</p>
       </div>
     {/if}
+    {#if usesHello}
+      <div class="ct-form-group mt16">
+        <label class="ct-form-label" for="ct-hello">{t("helloSite")} (RAW-TLS)</label>
+        <input id="ct-hello" class="input ltr" bind:value={helloSite} placeholder="www.microsoft.com" autocomplete="off" spellcheck="false" aria-invalid={helloBad} aria-describedby="ct-hello-h" />
+        <p id="ct-hello-h" class="small m0 mt8 {helloBad ? 'bad-t' : 'muted'}">{t(helloBad ? "realitySiteErr" : "ctHelloHelp")}</p>
+      </div>
+    {/if}
     {#if speedAdded}<p class="small mt12 m0">{t("ctSpeedAdded")}</p>{/if}
     <p class="muted small mt12 m0">{t("ctPortsNote")}</p>
     {#if places.length < 2}<div class="note warn mt12" role="note"><Icon name="warn" /><span>{t("needAgent")}</span></div>{/if}
     {#if problem}<div class="note bad mt12" role="alert"><Icon name="warn" /><span>{t("ctFailed")} <span class="ltr">{problem}</span></span></div>{/if}
     <div class="row-flex mt16">
-      <button class="btn primary ct-go" onclick={() => start()} disabled={starting || routeBad || customBad || tuneBad || realityBad || (findIpv6Picker && !findIpv6.length)} aria-busy={starting}>
+      <button class="btn primary ct-go" onclick={() => start()} disabled={starting || routeBad || customBad || tuneBad || realityBad || helloBad || (findIpv6Picker && !findIpv6.length)} aria-busy={starting}>
         <Icon name="conntest" />{starting ? t("ctStarting") : t(f.mode === "tune" ? "ctStartTune" : "ctStart")}
       </button>
       {#if planned.tests}<span class="muted" role="status">{t("ctPlan", num(planned.tests), about(planned.seconds))}</span>{/if}

@@ -128,7 +128,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// A one-to-one mixing of 64-bit numbers: counted nonces that do not look counted.
-fn scatter(mut value: u64) -> u64 {
+pub(crate) fn scatter(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)

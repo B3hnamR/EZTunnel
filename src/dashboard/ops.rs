@@ -534,6 +534,10 @@ impl Ops for LocalOps {
         })()
         .map_err(|error| anyhow::anyhow!("{UNCHANGED}: {error:#}"))?;
         Self::try_website(config).map_err(|error| anyhow::anyhow!("{UNCHANGED}: {error:#}"))?;
+        if let Some(port) = super::wizard::raw_tls_port(config) {
+            // A program there would get the raw packets too, and the system would answer them for it.
+            anyhow::ensure!(!service::port_busy(port, "tcp"), "{UNCHANGED}: a program on this server already listens on TCP port {port}; RAW-TLS needs a port nothing uses");
+        }
         let config = &super::wizard::with_own_address(config, &crate::manager::own_addresses());
         // As context, so a busy lock keeps its code under the same words.
         let _lock = store.lock(name, false).context(UNCHANGED)?;
@@ -546,11 +550,11 @@ impl Ops for LocalOps {
         }
         let install = || {
             service::install_with(&store, name, &installed_program())?;
-            // ICMP: without the rule that keeps the kernel from answering the tunnel's packets,
-            // those answers take the place of the tunnel's and almost nothing gets through.
+            // Raw packets: without the rules that keep the kernel from answering them, its pings
+            // take the place of the tunnel's own packets, or its resets close the connection.
             let parsed = crate::manager::plan::check(config)?;
             if crate::manager::rawfw::endpoints(&parsed).is_some() {
-                crate::manager::rawfw::enable(name, &parsed).context("ICMP needs one firewall rule, and it could not be added")?;
+                crate::manager::rawfw::enable(name, &parsed).context("this tunnel needs firewall rules, and they could not be added")?;
             }
             Ok(())
         };

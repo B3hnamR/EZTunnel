@@ -147,6 +147,17 @@ Let's Encrypt checks the server over port 80 for about a minute, so port 80 must
 while it runs. The dashboard renews the certificate by itself. `--self-signed` goes back to the
 self-signed certificate.
 
+If a web server holds port 80, it can stay: let it pass the check on to the dashboard, which then
+answers on `127.0.0.1:8402`. With nginx, for example, in the port 80 `server` block that serves this
+address:
+
+```nginx
+location /.well-known/acme-challenge/ { proxy_pass http://127.0.0.1:8402; }
+```
+
+That block must not redirect this path to HTTPS. If the web server gets certificates for its own
+sites in the same way, use a `server` block with only the dashboard's address as its `server_name`.
+
 ## Managing the dashboard
 
 **Tools → Web dashboard** shows whether the dashboard runs, its address and its certificate, and

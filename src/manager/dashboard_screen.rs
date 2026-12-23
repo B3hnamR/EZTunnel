@@ -278,7 +278,8 @@ Add your other servers on the dashboard's Servers page.",
                 ui::note(
                     "Point your domain (an A record, or AAAA for IPv6) to this server first. Then type it here:
 the dashboard gets a trusted Let's Encrypt certificate for it and opens at https://your-domain:port.
-Let's Encrypt checks this server over port 80 for about a minute, so port 80 must be free and open.
+Let's Encrypt checks this server over port 80 for about a minute, so port 80 must be free and open
+(a web server there can pass the check on: see docs/dashboard.md).
 The certificate renews by itself.",
                 );
                 let current = s.url.trim_start_matches("https://").rsplit_once(':').map(|(host, _)| host.trim_matches(['[', ']']).to_string())
@@ -301,7 +302,8 @@ The certificate renews by itself.",
                 ui::note(&format!(
                     "The dashboard gets a trusted Let's Encrypt certificate for {ip}, so browsers open
 https://{ip} without a warning. Certificates for an IP last about six days and renew by themselves.
-Let's Encrypt checks this server over port 80 for about a minute, so port 80 must be free and open."
+Let's Encrypt checks this server over port 80 for about a minute, so port 80 must be free and open
+(a web server there can pass the check on: see docs/dashboard.md)."
                 ));
                 if !ui::confirm(&format!("Get a certificate for {ip}?"), true)? {
                     return Ok(());

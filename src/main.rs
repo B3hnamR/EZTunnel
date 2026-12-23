@@ -374,9 +374,13 @@ enum CheckCommand {
         /// Check Parallax in stream mode only (by default packet mode is checked too).
         #[arg(long)]
         no_parallax_packet: bool,
-        /// Check fec-udp as it is only (by default also looking like a call and like DTLS).
+        /// Check fec-udp and fec-raw as they are only (by default fec-udp also looking like a call
+        /// and like DTLS, and fec-raw like a TLS connection: RAW-TLS).
         #[arg(long)]
         no_lookalikes: bool,
+        /// The site name RAW-TLS packets show (default: www.microsoft.com). It is never contacted.
+        #[arg(long)]
+        hello_site: Option<String>,
         /// Also check each non-raw transport with Game mode on.
         #[arg(long)]
         also_game: bool,
@@ -646,6 +650,7 @@ async fn run(cli: Cli) -> Result<()> {
                         also_tls_fragment,
                         no_parallax_packet,
                         no_lookalikes,
+                        hello_site,
                         also_game,
                         also_congestion,
                         also_pacer,
@@ -694,6 +699,7 @@ async fn run(cli: Cli) -> Result<()> {
                         options.tls_fragment = also_tls_fragment;
                         options.parallax_packet = !no_parallax_packet;
                         options.lookalikes = !no_lookalikes;
+                        options.hello_site = hello_site.unwrap_or_default().trim().to_ascii_lowercase();
                         options.also_game = also_game;
                         options.dialers = match directions {
                             DirectionsArg::Both => vec![Side::Foreign, Side::Iran],

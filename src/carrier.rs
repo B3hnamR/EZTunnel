@@ -356,12 +356,32 @@ pub fn set_tcp_congestion(algorithm: &str) {
         (algorithm != "system").then(|| algorithm.to_string());
 }
 
+/// Bytes the system may hold unsent for one tunnel connection. More would only wait there, in
+/// front of everything sent later, also of a game packet that was given precedence.
+#[cfg(target_os = "linux")]
+const UNSENT: libc::c_int = 64 * 1024;
+
 /// Applies the chosen congestion control to one tunnel connection. It only affects this
 /// socket. If the kernel does not offer the algorithm to this program, the system default
 /// stays in use. `path_override` is the path's or listener's own `tcp_congestion`, if set
 /// (`Some("system")` explicitly keeps the kernel default for this connection, even when the
 /// program-wide setting picks one); `None` falls back to the program-wide setting.
 pub(crate) fn tune_tcp(socket: &TcpStream, path_override: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the pointer and length describe a live integer for this call. A failure only
+        // leaves the system's own value.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                std::ptr::from_ref(&UNSENT).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
     let algorithm = match path_override {
         Some("system") => None,
         Some(algorithm) => Some(algorithm.to_string()),

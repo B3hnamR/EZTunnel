@@ -40,6 +40,9 @@ export async function copyForm(x, server) {
     direction: x.direction === "direct" ? "direct" : "reverse",
     carry: x.carry?.socks ? "socks" : "ports",
   };
+  // The preset in use; one whose values were changed by hand starts from the usual one.
+  const preset = screens.map((s) => s.screen.presets?.presets?.find((p) => p.active)?.id).find(Boolean);
+  if (preset) form.preset = preset;
   if (iran?.ports) {
     form.ports = iran.ports.text;
     form.protocol = iran.ports.protocol;
@@ -59,6 +62,7 @@ export async function copyForm(x, server) {
   if (dialer.tls_fragment != null) form.tls_fragment = dialer.tls_fragment;
   if (dialer.sni) form.sni = dialer.sni;
   if (carrier.site) form.site = carrier.site;
+  if (carrier.hello) form.hello = carrier.hello;
   const siteAddress = screens.map((s) => s.screen.carrier?.site_address).find(Boolean);
   if (siteAddress) form.site_address = siteAddress;
   // Port hopping: the copy hops too, over the ports after its own tunnel port.

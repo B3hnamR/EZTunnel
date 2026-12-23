@@ -669,6 +669,7 @@ async fn run_case(
         udp: options.udp,
         reality_site: options.reality_site.clone(),
         reality_address: options.reality_address,
+        hello_site: options.shown_site().to_string(),
     };
     // Start the listening half first, then the dialing half.
     let iran_listens = setup.listens();
@@ -1220,6 +1221,7 @@ async fn start_half(
         udp: false,
         reality_site: code.options.reality_site.clone(),
         reality_address: code.options.reality_address,
+        hello_site: code.options.shown_site().to_string(),
     };
     setup.port = match port {
         // The Iran server chose the port; Game mode also needs the port after it here.

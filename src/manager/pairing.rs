@@ -64,6 +64,9 @@ pub struct Pairing {
     /// Raw carriers: packet profile and proto58 mode.
     #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<(String, bool)>,
+    /// Raw TCP packets that look like a TLS connection: the site name they show.
+    #[serde(rename = "rt", default, skip_serializing_if = "Option::is_none")]
+    pub raw_tls: Option<String>,
     /// "ports", "socks", "tun" or "tunports".
     #[serde(rename = "w", default = "ports_word")]
     pub carry: String,
@@ -412,6 +415,7 @@ pub fn from_config(
         http_path: entry["http_path"].as_str().map(str::to_string),
         sni: entry["server_name"].as_str().map(str::to_string),
         reality_site: entry["reality"]["site"].as_str().map(str::to_string),
+        raw_tls: entry["raw"]["tls_hello"].as_str().map(str::to_string),
         xhttp_mode: entry["xhttp"]
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok()),
@@ -515,6 +519,7 @@ pub fn to_plan(pairing: &Pairing) -> Result<(Plan, Missing)> {
             },
             interface: None,
             local_ip: None,
+            tls_hello: pairing.raw_tls.clone(),
             mirage: None,
         });
     } else if plan.dials() {
@@ -942,11 +947,11 @@ mod tests {
             .into_iter()
             .find(|s| s.name == "stream_window")
             .unwrap();
-        creator.tuned.push((window, 512));
+        creator.tuned.push((window, 256));
         let foreign = round_trip(creator, Some("198.51.100.1"));
         let names: Vec<(&str, u64)> = foreign.tuned.iter().map(|(s, v)| (s.name, *v)).collect();
         assert!(names.contains(&("kcp.mtu", 1200)), "{names:?}");
-        assert!(names.contains(&("stream_window", 512)), "{names:?}");
+        assert!(names.contains(&("stream_window", 256)), "{names:?}");
     }
 
     #[test]
@@ -1160,6 +1165,7 @@ mod tests {
             ip_mode: IpMode::Normal,
             interface: None,
             local_ip: None,
+            tls_hello: None,
             mirage: None,
         });
         creator.apply_profile(super::super::plan::Profile::Gaming);
@@ -1182,6 +1188,36 @@ mod tests {
     }
 
     #[test]
+    fn the_code_of_a_raw_tls_tunnel_carries_the_site_name() {
+        for side in [Side::Iran, Side::Foreign] {
+            let mut creator = plan(side, Direction::Reverse, Transport::FecRaw);
+            creator.tunnel_port = 443;
+            creator.ports = parse_ports("8080").unwrap();
+            creator.raw = Some(RawPlan {
+                profile: "tcp".into(),
+                peer_ip: "203.0.113.7".parse().unwrap(),
+                ip_mode: IpMode::Normal,
+                interface: None,
+                local_ip: None,
+                tls_hello: Some("www.example.com".into()),
+                mirage: None,
+            });
+            let config = creator.to_json().unwrap();
+            check(&config).unwrap();
+            let code = encode(&from_config(&config, Some("198.51.100.1".into()), None).unwrap()).unwrap();
+            let (mut other, missing) = to_plan(&decode(&code).unwrap()).unwrap();
+            if missing.ports {
+                other.ports = parse_ports("8080").unwrap();
+            }
+            let config = other.to_json().unwrap();
+            check(&config).unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(super::super::plan::shown_name(&config), "raw-tls");
+            let key = if config["listeners"].is_array() { "listeners" } else { "paths" };
+            assert_eq!((&config[key][0]["raw"]["tls_hello"], &config[key][0]["raw"]["l4_port"]), (&serde_json::json!("www.example.com"), &serde_json::json!(443)));
+        }
+    }
+
+    #[test]
     fn raw_and_tun_tunnels_swap_addresses() {
         let mut creator = plan(Side::Iran, Direction::Reverse, Transport::FecRaw);
         creator.raw = Some(RawPlan {
@@ -1190,6 +1226,7 @@ mod tests {
             ip_mode: IpMode::Proto58,
             interface: None,
             local_ip: None,
+            tls_hello: None,
             mirage: None,
         });
         creator.carry = Carry::TunPorts;
@@ -1229,6 +1266,7 @@ mod tests {
             ip_mode: IpMode::Normal,
             interface: Some("eth9".into()),
             local_ip: Some("192.0.2.1".parse().unwrap()),
+            tls_hello: None,
             mirage: Some(super::super::plan::MiragePlan {
                 spoof_src_ip: "198.51.100.99".parse().unwrap(),
                 advanced:None,

@@ -1065,6 +1065,9 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
             let value = edited[entry_key][0]["reality"]["site"].as_str().unwrap_or("?").to_string();
             row(&mut labels, "Website it stands in for (same on both servers)", value)
         });
+        let hello_row = edited[entry_key][0]["raw"]["tls_hello"].as_str().map(str::to_string).map(|site| {
+            row(&mut labels, "Site name its packets show (same on both servers)", site)
+        });
         let single = is_raw(transport) || edited["tun"].is_object();
         let pool_row = (dials && !single).then(|| {
             let pool = super::plan::pool_now(&edited[entry_key][0], transport);
@@ -1304,6 +1307,12 @@ pub fn tune_config(config: &Value) -> Result<Option<Value>> {
             if Some(choice) == site_row {
                 let (site, address) = super::wizard::ask_reality_site(edited[entry_key][0]["reality"]["site"].as_str(), !dials)?;
                 edited[entry_key][0]["reality"] = serde_json::to_value(crate::reality_carrier::Options { site, address })?;
+                return Ok(());
+            }
+            if hello_row.is_some() && Some(choice) == hello_row {
+                let site = super::wizard::ask_raw_tls_site(edited[entry_key][0]["raw"]["tls_hello"].as_str())?;
+                edited[entry_key][0]["raw"]["tls_hello"] = serde_json::json!(site);
+                ui::note("Set the same on the other server; the tunnel is down until both match.");
                 return Ok(());
             }
             if Some(choice) == sni_row {

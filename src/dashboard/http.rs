@@ -2268,6 +2268,9 @@ async fn new_tunnel_options(State(state): State<Arc<AppState>>, headers: HeaderM
     let raw = crate::config::Transport::FecRaw;
     transports.push(json!({"name": "icmp", "icmp": true, "port": crate::manager::plan::default_tunnel_port(raw), "udp": false,
         "options": super::wizard::options_of(raw)}));
+    // Raw as well, between the two servers' own addresses, and it shows a site name.
+    transports.push(json!({"name": crate::manager::plan::RAW_TLS, "icmp": true, "hello": true, "port": 443, "udp": false,
+        "options": super::wizard::options_of(raw)}));
     // The UDP lookalikes: FEC-UDP, listed right after it.
     for name in ["dtls", "srtp"] {
         let at = transports.iter().position(|t| t["name"] == "fec-udp").map_or(transports.len() - 1, |i| i);
@@ -2289,6 +2292,19 @@ async fn new_tunnel_options(State(state): State<Arc<AppState>>, headers: HeaderM
     transports.push(json!({"name": "game", "port": crate::manager::plan::default_tunnel_port(crate::config::Transport::FecUdp),
         "udp": true, "game": true, "options": super::wizard::options_of(crate::config::Transport::FecUdp)}));
     Json(json!({"transports": transports, "failover_most": super::wizard::FAILOVER_MOST})).into_response()
+}
+
+/// The memory and processors of a server, which the presets are sized to: a joined server's are in
+/// its last report.
+fn capacity_of(state: &AppState, at: &str) -> Result<crate::manager::presets::Capacity> {
+    use crate::manager::presets::Capacity;
+    let Some(fleet) = state.fleet.as_ref().filter(|_| at != "local") else {
+        return Ok(Capacity::here());
+    };
+    let servers = fleet.servers();
+    let host = servers.iter().find(|s| s["id"] == at).map(|s| &s["snapshot"]["host"]);
+    host.and_then(|host| Some(Capacity { memory_mb: host["mem_total"].as_u64()? / (1024 * 1024), cores: host["cores"].as_u64()? }))
+        .ok_or_else(|| anyhow::anyhow!("server {at} has not reported its memory yet; try again in a few seconds"))
 }
 
 /// Builds both ends of a new tunnel and starts them: the listening end first, then the dialing
@@ -2323,6 +2339,11 @@ async fn new_tunnel_owned(State(state): State<Arc<AppState>>, request: Request) 
     // A failover tunnel lists its carriers; any other names one transport.
     let failover = form["carriers"].is_array();
     let built = match if failover { super::wizard::build_failover(&form) } else { super::wizard::build(&form) } {
+        Ok(built) => built,
+        Err(problem) => return failed(StatusCode::BAD_REQUEST, format!("{problem:#}")),
+    };
+    let sized = capacity_of(&state, &iran_at).and_then(|iran| Ok((iran, capacity_of(&state, &foreign_at)?)));
+    let built = match sized.and_then(|(iran, foreign)| super::wizard::with_preset(built, &form, iran, foreign)) {
         Ok(built) => built,
         Err(problem) => return failed(StatusCode::BAD_REQUEST, format!("{problem:#}")),
     };

@@ -204,6 +204,8 @@ pub struct RawPlan {
     pub ip_mode: IpMode,
     pub interface: Option<String>,
     pub local_ip: Option<Ipv4Addr>,
+    /// TCP packets that look like a TLS connection to this site; the same on both servers.
+    pub tls_hello: Option<String>,
     pub mirage: Option<MiragePlan>,
 }
 
@@ -398,14 +400,20 @@ pub fn as_mux(config: &Value, pool: Option<usize>) -> Result<Value> {
     Ok(edited)
 }
 
+/// The list entry for FEC-RAW whose packets look like a TLS connection.
+pub const RAW_TLS: &str = "raw-tls";
+
 /// The name people know a saved tunnel's carrier by: its MUX name while it is set up as one,
-/// "icmp" for raw packets that look like ping, "srtp" or "dtls" for FEC-UDP that looks like a call
+/// "icmp" for raw packets that look like ping, "raw-tls" for ones that look like TLS, "srtp" or "dtls" for FEC-UDP that looks like a call
 /// or a DTLS connection, otherwise the transport.
 pub fn shown_name(config: &Value) -> String {
     let entry = config["listeners"].get(0).or(config["paths"].get(0)).unwrap_or(&Value::Null);
     let transport = entry["transport"].as_str().unwrap_or("tcp");
     if transport == "fec-raw" && entry["raw"]["profile"] == "icmp" {
         return "icmp".into();
+    }
+    if transport == "fec-raw" && entry["raw"]["tls_hello"].is_string() {
+        return RAW_TLS.into();
     }
     if transport == "fec-udp" && config["failover"]["enabled"] != true
         && let Some(look) = entry["fec"]["lookalike"].as_str().filter(|look| *look != "none")
@@ -961,6 +969,9 @@ impl Plan {
             if let Some(ip) = raw.local_ip {
                 options.insert("local_ip".into(), json!(ip.to_string()));
             }
+            if let Some(site) = &raw.tls_hello {
+                options.insert("tls_hello".into(), json!(site));
+            }
             if let Some(mirage) = &raw.mirage {
                 if let Some(advanced)=&mirage.advanced {
                     options.insert("mirage".into(),advanced.clone());options.insert("mirage_acknowledgement".into(),json!("experimental-v2"));
@@ -1077,14 +1088,16 @@ pub enum Profile {
     ManyUsers,
     Gaming,
     Streaming,
+    MaxCapacity,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 4] = [
+    pub const ALL: [Profile; 5] = [
         Profile::General,
         Profile::ManyUsers,
         Profile::Gaming,
         Profile::Streaming,
+        Profile::MaxCapacity,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1093,6 +1106,7 @@ impl Profile {
             Profile::ManyUsers => "Many users",
             Profile::Gaming => "Gaming / low delay",
             Profile::Streaming => "Streaming / big downloads",
+            Profile::MaxCapacity => "Max capacity",
         }
     }
 
@@ -1102,6 +1116,7 @@ impl Profile {
             Profile::ManyUsers => "more connections and room for many users at once",
             Profile::Gaming => "Game mode: game UDP on its own fast path, in 3 copies; small queues (FEC-RAW: low-delay tuning)",
             Profile::Streaming => "bigger windows for fast single downloads",
+            Profile::MaxCapacity => "limits sized to this server's memory and CPU; apply it on the other server too",
         }
     }
 
@@ -1113,6 +1128,7 @@ impl Profile {
             Profile::ManyUsers => Preset::ManyUsers,
             Profile::Gaming => Preset::Gaming,
             Profile::Streaming => Preset::Streaming,
+            Profile::MaxCapacity => Preset::MaxCapacity,
         }
     }
 }
@@ -1416,6 +1432,7 @@ mod tests {
                 ip_mode: IpMode::Normal,
                 interface: None,
                 local_ip: None,
+                tls_hello: None,
                 mirage: None,
             });
             if transport == Transport::Mirage {
@@ -1685,7 +1702,7 @@ mod tests {
         tcp.apply_profile(Profile::Streaming);
         assert_eq!(value(&tcp, "fec.sndwnd"), None);
         assert_eq!(value(&tcp, "kcp.send_window"), None);
-        assert_eq!(value(&tcp, "stream_window"), Some(256));
+        assert_eq!(value(&tcp, "stream_window"), Some(1024));
     }
 
     #[test]

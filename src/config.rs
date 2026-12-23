@@ -1060,12 +1060,11 @@ pub struct Config {
     /// Log a one-line status summary this often (seconds). 0 turns it off.
     #[serde(default = "stats_interval")]
     pub stats_interval_sec: u64,
-    /// Threads that run the tunnel's work. One is the most efficient: the work is many small
-    /// network operations, and moving them between threads costs more CPU than it saves (measured
-    /// on loopback: one thread carried KCP at 1.3 Gbit/s using 11 CPU-seconds per GB, six threads
-    /// 0.7 Gbit/s using 28). Raise it only for a very fast FEC carrier, which is limited by what
-    /// one core can encode and decode.
-    #[serde(default = "one_thread")]
+    /// Threads that run the tunnel's work. More threads cost more CPU for the same traffic
+    /// (measured on loopback: one thread carried KCP at 1.3 Gbit/s using 11 CPU-seconds per GB,
+    /// six threads 0.7 Gbit/s using 28), but one is limited to one core, which a slow server
+    /// reaches at a few hundred Mbit/s.
+    #[serde(default = "two_threads")]
     pub worker_threads: usize,
     /// TCP congestion control for this program's tunnel connections, for example `bbr` or
     /// `cubic`; `system` keeps the machine's default. Only the tunnel's own sockets change.
@@ -1308,7 +1307,7 @@ fn default_true() -> bool {
 }
 
 fn stream_window() -> usize {
-    128
+    512
 }
 fn connections() -> usize {
     16
@@ -1316,8 +1315,8 @@ fn connections() -> usize {
 fn stats_interval() -> u64 {
     60
 }
-fn one_thread() -> usize {
-    1
+fn two_threads() -> usize {
+    2
 }
 fn pending_handshakes() -> usize {
     64
@@ -1809,7 +1808,7 @@ impl Config {
             listener.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             listener.fec.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
             listener.kcp.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
-            if let Some(raw)=&mut listener.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
+            if let Some(raw)=&mut listener.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}raw.tls_hello_key=Some(crate::raw_tls::Key::new(key.raw_tls_key()));}
         }
         for path in &mut self.paths {
             if path.tls_auto {
@@ -1825,7 +1824,7 @@ impl Config {
             path.kcp.hopping.key = Some(crate::udp_hop::Key::new(key.udp_hop_key()));
             path.fec.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
             path.kcp.lookalike_key = Some(crate::udp_look::Key::new(key.udp_look_key()));
-            if let Some(raw)=&mut path.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}}
+            if let Some(raw)=&mut path.raw {raw.hopping.key=Some(crate::port_hop::Key::new(key.port_hop_key()));if let Some(spec)=&mut raw.mirage{spec.admission_key=Some(crate::spoof::AdmissionKey::new(key.mirage_key()));}raw.tls_hello_key=Some(crate::raw_tls::Key::new(key.raw_tls_key()));}
         }
         Ok(())
     }
@@ -1897,6 +1896,8 @@ impl Config {
             if let Some(raw)=raw {
                 ensure!(!raw.hopping.enabled||raw_fec,"adaptive hopping currently requires a raw FEC carrier");
                 ensure!(!raw.hopping.enabled||shared_key,"adaptive hopping requires tunnel_key or tunnel_key_file");
+                ensure!(raw.tls_hello.is_none()||shared_key,"raw.tls_hello requires tunnel_key or tunnel_key_file");
+                ensure!(raw.tls_hello.is_none()||matches!(transport,Transport::FecRaw|Transport::FecRawGaming),"raw.tls_hello is for fec-raw tunnels");
             }
             ensure!(!fec.hopping.enabled||transport==Transport::FecUdp,"fec.hopping is for fec-udp tunnels (raw carriers have raw.hopping)");
             ensure!(!fec.hopping.enabled||shared_key,"port hopping requires tunnel_key or tunnel_key_file");
@@ -2314,6 +2315,14 @@ impl Config {
                             !binds_socket || addr.port() == 0 || listener_binds.insert(addr),
                             "duplicate listener bind address"
                         );
+                        if let Some(raw) = listener.raw.as_ref().filter(|raw| raw.tls_hello.is_some()) {
+                            // Nothing listens there, and nothing may: the system would answer the opening itself.
+                            ensure!(
+                                tcp_binds.insert(SocketAddr::from(([0, 0, 0, 0], raw.l4_port))),
+                                "TCP port {} is the port of a raw.tls_hello tunnel; nothing else may listen on it",
+                                raw.l4_port
+                            );
+                        }
                         if listener.transport == Transport::FecUdp
                             && listener.fec.knock
                             && listener.fec.lookalike.is_none()
@@ -3073,6 +3082,33 @@ mod tests {
             "maps": [{"type": "tcp", "bind": "127.0.0.1:4000", "target": "127.0.0.1:9"}]
         }]));
         assert!(validates(map).is_err());
+    }
+
+    #[test]
+    fn nothing_may_listen_on_the_port_of_a_raw_tls_tunnel() {
+        let with = |hello: bool, kind: &str, bind: &str| {
+            let mut raw = serde_json::json!({"profile": "tcp", "peer_ip": "203.0.113.7", "l4_port": 443});
+            if hello {
+                raw["tls_hello"] = serde_json::json!("www.example.com");
+            }
+            let mut config = server_with(serde_json::json!([{
+                "addr": "0.0.0.0:443", "transport": "fec-raw", "raw": raw,
+                "maps": [{"type": kind, "bind": bind, "target": "127.0.0.1:9"}]
+            }]));
+            config["wire_version"] = serde_json::json!(3);
+            let settings = config.as_object_mut().unwrap();
+            settings.remove("private_key_file");
+            settings.remove("peer_public_keys");
+            settings.insert("tunnel_key".into(), crate::tunnel_key::TunnelKey::generate().unwrap().display().to_string().into());
+            let mut config: Config = serde_json::from_value(config).unwrap();
+            config.prepare().unwrap();
+            config.validate()
+        };
+        assert!(with(true, "tcp", "0.0.0.0:443").is_err());
+        assert!(with(true, "tcp", "127.0.0.1:443").is_err());
+        with(true, "tcp", "0.0.0.0:8080").unwrap();
+        with(true, "udp", "0.0.0.0:443").unwrap();
+        with(false, "tcp", "0.0.0.0:443").unwrap();
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! running server, so nobody has to restart anything.
 //!
 //! Validation is HTTP-01: for the minute an order takes, a small server answers on port 80 with
-//! the challenge text and nothing else.
+//! the challenge text and nothing else. Where a web server holds port 80, it answers on
+//! `LOCAL_PORT` of the loopback address, to which that web server passes the challenge path.
 use super::tls::{self, Swap};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
@@ -28,6 +29,8 @@ use tokio::net::TcpStream;
 const CHAIN_FILE: &str = "acme-chain.pem";
 const KEY_FILE: &str = "acme-key.der";
 const CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+/// Where the challenge is answered (on 127.0.0.1) when another program holds port 80.
+pub const LOCAL_PORT: u16 = 8402;
 /// How often the renewal task looks at the certificate.
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Waits after a failed order: 5 minutes, doubling to at most 6 hours.
@@ -201,6 +204,8 @@ type Answers = Arc<Mutex<HashMap<String, String>>>;
 /// Answers HTTP-01 requests on port 80 until dropped. Every other request gets 404.
 struct ChallengeServer {
     task: tokio::task::JoinHandle<()>,
+    /// Another program holds the port, so this one answers on `LOCAL_PORT`.
+    behind: bool,
 }
 
 impl Drop for ChallengeServer {
@@ -210,16 +215,24 @@ impl Drop for ChallengeServer {
 }
 
 impl ChallengeServer {
-    async fn start(answers: Answers, port: u16, require_ipv6: bool) -> Result<Self> {
-        let listeners = super::relay::listeners(port)
-            .await
-            .with_context(|| {
-                format!("listen on port {port}: Let's Encrypt checks the address over port {port}, so it must be free and open")
-            })?;
-        let mut listeners = listeners;
+    async fn start(answers: Answers, port: u16, local: u16, require_ipv6: bool) -> Result<Self> {
+        let (mut listeners, behind) = match super::relay::listeners(port).await {
+            Ok(listeners) => (listeners, false),
+            Err(error) if in_use(&error) => {
+                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, local))
+                    .await
+                    .with_context(|| format!("another program uses port {port}, and 127.0.0.1:{local}, where the dashboard answers then, is not free either"))?;
+                (vec![listener], true)
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("listen on port {port}: Let's Encrypt checks the address over port {port}, so it must be free and open")
+                });
+            }
+        };
         let ipv4 = listeners.remove(0);
         let ipv6 = listeners.pop();
-        ensure!(!require_ipv6 || ipv6.is_some(), "IPv6 HTTP-01 listening is unavailable; use an IPv4 address or enable IPv6");
+        ensure!(behind || !require_ipv6 || ipv6.is_some(), "IPv6 HTTP-01 listening is unavailable; use an IPv4 address or enable IPv6");
         let task = tokio::spawn(async move {
             loop {
                 let accepted = if let Some(ipv6) = &ipv6 {
@@ -258,8 +271,38 @@ impl ChallengeServer {
                 });
             }
         });
-        Ok(Self { task })
+        Ok(Self { task, behind })
     }
+}
+
+fn in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse))
+}
+
+/// Whether the web server on `port` passes the challenge path of `host` on to this program. Asked
+/// before Let's Encrypt is, which allows only a few failed checks an hour.
+async fn passed_on(host: &str, port: u16, token: &str, answer: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let name = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let own = host.parse::<IpAddr>().ok();
+    for address in [Some(IpAddr::from([127, 0, 0, 1])), own].into_iter().flatten() {
+        let asked = async {
+            let mut stream = TcpStream::connect((address, port)).await?;
+            stream
+                .write_all(format!("GET {CHALLENGE_PREFIX}{token} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await?;
+            let mut response = Vec::new();
+            stream.take(16 * 1024).read_to_end(&mut response).await?;
+            std::io::Result::Ok(String::from_utf8_lossy(&response).into_owned())
+        };
+        if let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(5), asked).await
+            && response.split(' ').nth(1) == Some("200")
+            && response.contains(answer)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The answer for a challenge path, or `None` for anything else.
@@ -286,7 +329,7 @@ pub async fn issue(state_dir: &Path, settings: &AcmeSettings, port: u16) -> Resu
     let mut order = account.new_order(&new_order).await.context("order the certificate")?;
 
     let answers: Answers = Arc::default();
-    let _server = ChallengeServer::start(answers.clone(), port, matches!(ip, Some(IpAddr::V6(_)))).await?;
+    let server = ChallengeServer::start(answers.clone(), port, LOCAL_PORT, matches!(ip, Some(IpAddr::V6(_)))).await?;
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
         let mut authorization = authorization.context("read the authorization")?;
@@ -298,10 +341,13 @@ pub async fn issue(state_dir: &Path, settings: &AcmeSettings, port: u16) -> Resu
         let mut challenge = authorization
             .challenge(ChallengeType::Http01)
             .context("Let's Encrypt offered no HTTP-01 check for this address")?;
-        answers
-            .lock()
-            .unwrap()
-            .insert(challenge.token.clone(), challenge.key_authorization().as_str().to_string());
+        let answer = challenge.key_authorization().as_str().to_string();
+        answers.lock().unwrap().insert(challenge.token.clone(), answer.clone());
+        ensure!(
+            !server.behind || passed_on(&settings.address, port, &challenge.token, &answer).await,
+            "another program uses port {port}, over which Let's Encrypt checks the address. Free the port, or let that web server pass {CHALLENGE_PREFIX} of {} on to 127.0.0.1:{LOCAL_PORT}",
+            settings.address
+        );
         challenge.set_ready().await.context("start the check")?;
     }
     let status = order
@@ -467,7 +513,7 @@ mod tests {
         drop(listeners);
         let answers: Answers = Arc::default();
         answers.lock().unwrap().insert("ipv6-token".into(), "ipv6-answer".into());
-        let _server = ChallengeServer::start(answers, port, true).await.unwrap();
+        let _server = ChallengeServer::start(answers, port, 0, true).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await.unwrap();
         stream.write_all(b"GET /.well-known/acme-challenge/ipv6-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -475,6 +521,39 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), stream.read_to_string(&mut response)).await.unwrap().unwrap();
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.ends_with("ipv6-answer"));
+    }
+
+    /// A web server holds the port: it passes the challenge on, or the check is not even asked for.
+    #[tokio::test]
+    async fn the_challenge_is_answered_behind_a_web_server() {
+        use tokio::io::AsyncWriteExt;
+        let web = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = web.local_addr().unwrap().port();
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = free.local_addr().unwrap().port();
+        let answers: Answers = Arc::default();
+        answers.lock().unwrap().insert("token".into(), "token.answer".into());
+        let refused = ChallengeServer::start(answers.clone(), port, local, true).await.err().unwrap();
+        assert!(format!("{refused:#}").contains("not free either"), "{refused:#}");
+        drop(free);
+        let server = ChallengeServer::start(answers, port, local, true).await.unwrap();
+        assert!(server.behind);
+        let forward = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passes = forward.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = web.accept().await {
+                if passes.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut to = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut to).await;
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 308 Permanent Redirect\r\nContent-Length: 0\r\n\r\n").await;
+                }
+            }
+        });
+        assert!(!passed_on("203.0.113.10", port, "token", "token.answer").await);
+        forward.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(passed_on("203.0.113.10", port, "token", "token.answer").await);
+        assert!(!passed_on("203.0.113.10", port, "another", "token.answer").await);
     }
 
     fn certificate(not_before: (i32, u8, u8), not_after: (i32, u8, u8)) -> (Vec<u8>, rcgen::KeyPair) {
@@ -586,7 +665,7 @@ mod tests {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
-        let _server = ChallengeServer::start(answers, port, false).await.unwrap();
+        let _server = ChallengeServer::start(answers, port, 0, false).await.unwrap();
         let get = |path: &'static str| async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

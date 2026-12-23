@@ -117,6 +117,7 @@
     if (!RAW.includes(x) && !["kcp", "fec-udp"].includes(x)) out.push("congestion");
     if (["fec-udp", "fec-raw", "fec-raw-gaming"].includes(x)) out.push("pacer");
     if (x === "fec-udp") out.push("srtp", "dtls");
+    if (x === "fec-raw") out.push("raw-tls");
     if (x === "tun") out.push("fragment");
     if (x === "parallax") out.push("packet");
     if (!RAW.includes(x)) out.push("game");
@@ -134,10 +135,10 @@
   }
 
   /** Cases of a find check: every chosen transport once in each direction, Parallax in both its modes and FEC-UDP
-   *  also looking like a call and like DTLS. */
+   *  also looking like a call and like DTLS, FEC-RAW also looking like TLS. */
   export function findCount(transports, v, dirs = 2, family = "ipv4") {
     let total = 0;
-    for (const x of transports) total += (x === "parallax" ? 2 : x === "fec-udp" ? 3 : x === "tun" ? v.tun_profiles.length : 1) * (RAW.includes(x) ? 1 : dirs * (family === "both" ? 2 : 1));
+    for (const x of transports) total += (x === "parallax" ? 2 : x === "fec-udp" ? 3 : x === "fec-raw" ? 2 : x === "tun" ? v.tun_profiles.length : 1) * (RAW.includes(x) ? 1 : dirs * (family === "both" ? 2 : 1));
     return total;
   }
 

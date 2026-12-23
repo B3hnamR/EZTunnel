@@ -35,8 +35,8 @@ use tokio::{
 /// What a peer may send before the tunnel has read it: little until the handshake is through, then
 /// enough for a fast long link.
 const FIRST_WINDOW: u32 = 256 * 1024;
-const FULL_WINDOW: u32 = 8 * 1024 * 1024;
-const SEND_BUFFER: usize = 256 * 1024;
+const FULL_WINDOW: u32 = 32 * 1024 * 1024;
+const SEND_BUFFER: usize = 64 * 1024;
 /// Tunnel bytes per DATA frame or gRPC message.
 const CHUNK: usize = 16 * 1024;
 /// A gRPC message larger than this is not one of ours (a proxy may join messages, not merge them).

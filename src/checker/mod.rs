@@ -184,8 +184,12 @@ pub struct Options {
     pub parallax_packet: bool,
     /// Also check each non-raw transport with Game mode on (game UDP as datagram copies).
     pub also_game: bool,
-    /// Also check FEC-UDP looking like a call (SRTP) and like DTLS.
+    /// Also check FEC-UDP looking like a call (SRTP) and like DTLS, and FEC-RAW looking like a TLS
+    /// connection (RAW-TLS).
     pub lookalikes: bool,
+    /// The site name RAW-TLS cases show; empty = `HELLO_SITE`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hello_site: String,
     /// Also run every case (raw ones aside) between the servers' IPv6 addresses, when the code
     /// has both: a route that drops IPv4 may carry IPv6, and the other way round.
     pub ipv6: bool,
@@ -250,6 +254,9 @@ pub const RECOMMENDED: [Transport; 12] = [
 
 pub const DEFAULT_CONTROL_PORT: u16 = 47100;
 
+/// The site name RAW-TLS cases show when none was given. It is never contacted.
+pub const HELLO_SITE: &str = "www.microsoft.com";
+
 /// Every packet type of the raw TUN transport.
 pub const TUN_PROFILES: [RawProfile; 7] = [
     RawProfile::Tcp,
@@ -311,6 +318,7 @@ impl Options {
             parallax_packet: true,
             also_game: false,
             lookalikes: true,
+            hello_site: String::new(),
             ipv6: false,
             ipv6_only: false,
             reality_site: String::new(),
@@ -361,6 +369,10 @@ impl Options {
             "checking REALITY needs the website it stands in for, such as www.example.com"
         );
         ensure!(
+            self.hello_site.is_empty() || crate::manager::plan::check_sni(&self.hello_site).is_ok(),
+            "the site name RAW-TLS shows must be a name such as www.example.com"
+        );
+        ensure!(
             !self.ipv6_only || (self.ipv6 && !self.transports.iter().any(|&t| crate::manager::plan::is_raw(t))),
             "IPv6-only checks need IPv6-capable transports"
         );
@@ -382,6 +394,11 @@ impl Options {
             "choose at least one measurement (ping, speed, hold or UDP)"
         );
         Ok(())
+    }
+
+    /// The site name RAW-TLS cases show.
+    pub fn shown_site(&self) -> &str {
+        if self.hello_site.is_empty() { HELLO_SITE } else { &self.hello_site }
     }
 
     /// The cases these options produce, in run order.
@@ -424,6 +441,9 @@ impl Options {
         // Both lookalikes by default: whether a filter lets unknown UDP through is what they show.
         if transport == Transport::FecUdp && (tune || self.lookalikes) {
             variants.extend([Variant::Srtp, Variant::Dtls]);
+        }
+        if transport == Transport::FecRaw && (tune || self.lookalikes) {
+            variants.push(Variant::RawTls);
         }
         // Game mode works with every carrier that is not raw (those keep their own packet path).
         if (tune || self.also_game) && !crate::manager::plan::is_raw(transport) {
@@ -530,6 +550,8 @@ pub enum Variant {
     Srtp,
     /// FEC-UDP that looks like a DTLS connection.
     Dtls,
+    /// FEC-RAW whose packets look like a TLS connection to `Options::shown_site`.
+    RawTls,
 }
 
 impl Variant {
@@ -545,6 +567,7 @@ impl Variant {
             Self::Game => "Game mode",
             Self::Srtp => "SRTP",
             Self::Dtls => "DTLS",
+            Self::RawTls => "RAW-TLS",
         }
     }
 }
@@ -1028,7 +1051,7 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
 fn variant_hiding(variant: Variant) -> u8 {
     // Game mode adds plain-looking UDP beside the carrier; it does not hide anything better.
     match variant {
-        Variant::BrowserTls | Variant::Srtp | Variant::Dtls => 2,
+        Variant::BrowserTls | Variant::Srtp | Variant::Dtls | Variant::RawTls => 2,
         Variant::TlsFragment => 1,
         _ => 0,
     }
@@ -1474,6 +1497,7 @@ mod tests {
         assert_eq!(count(Transport::Tcp, Variant::BrowserTls), 0, "no TLS on tcp");
         // Raw: once per round (no direction); raw TUN once per packet type and per variant.
         assert_eq!(count(Transport::FecRaw, Variant::Pacer), 2);
+        assert_eq!(count(Transport::FecRaw, Variant::RawTls), 2);
         assert_eq!(count(Transport::Tun, Variant::Fragment), 2 * TUN_PROFILES.len());
         // Rounds run one after the other: every round-0 case comes before any round-1 case.
         let first_second = cases.iter().position(|c| c.round == 1).unwrap();
@@ -1811,9 +1835,18 @@ mod tests {
         raw.transports = vec![Transport::FecRaw, Transport::Wss];
         raw.browser_tls = true;
         let cases = raw.cases();
-        // fec-raw once (both ways), wss plain and browser TLS in two directions
-        assert_eq!(cases.len(), 5);
-        assert_eq!(cases[0].dialer, None);
+        // fec-raw and RAW-TLS once (both ways), wss plain and browser TLS in two directions
+        assert_eq!(cases.len(), 6);
+        assert_eq!((cases[0].dialer, cases[1].dialer, cases[1].variant), (None, None, Variant::RawTls));
+        assert_eq!(cases[1].transport_name(), "fec-raw (RAW-TLS)");
+        assert_eq!(Options { lookalikes: false, ..raw.clone() }.cases().len(), 5);
+        // The site name is optional, travels in the code, and has to be a name.
+        assert_eq!(raw.shown_site(), HELLO_SITE);
+        assert!(serde_json::to_value(&raw).unwrap().get("hello_site").is_none());
+        let named = Options { hello_site: "www.example.com".into(), ..raw.clone() };
+        named.validate().unwrap();
+        assert_eq!(serde_json::from_value::<Options>(serde_json::to_value(&named).unwrap()).unwrap().shown_site(), "www.example.com");
+        assert!(Options { hello_site: "not a site".into(), ..raw.clone() }.validate().is_err());
         assert!(cases.iter().enumerate().all(|(i, c)| c.id == i as u32));
         assert!(raw.estimate_seconds() > 5 * 30);
         let mut none = quick.clone();

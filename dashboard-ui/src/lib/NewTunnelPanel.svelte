@@ -26,7 +26,7 @@
   const blank = () => ({
     name: "", iran: LOCAL, foreign: "", direction: "reverse", transport: "tcp", port: "", portTouched: false,
     address: "", addressTouched: false, carry: "ports", ports: "", protocol: "tcp", reach: "local", socks: "127.0.0.1:1080",
-    parallax_mode: "stream", speed: "default", tls_profile: "classic", tls_fragment: false, sni: "", site: "", site_address: "", icmp: { iran: "", foreign: "" }, tcp_congestion: "", fec_pacer: false, hopping: false, lookalike: "", cdn_on: false, cdn: "", ech: false, pool: "4",
+    parallax_mode: "stream", speed: "default", tls_profile: "classic", tls_fragment: false, sni: "", site: "", site_address: "", hello: "", icmp: { iran: "", foreign: "" }, tcp_congestion: "", fec_pacer: false, hopping: false, lookalike: "", cdn_on: false, cdn: "", ech: false, pool: "", preset: "balanced",
     game: false, game_port: "", game_copies: "3", iran_address: "", ipv6_transport: "tcp",
     fromCheck: false,
     // The tunnel these answers were copied from, when copying one.
@@ -122,16 +122,23 @@
   const foreignOwn = $derived(placeOf(f.foreign)?.address ?? "");
   $effect(() => { const a = foreignOwn, form = f.icmp; untrack(() => (form.foreign = isV4(a) ? a : "")); });
   const isIcmp = $derived(Boolean(transportInfo?.icmp));
-  // A MUX entry brings its own number of connections; the box shows it and a typed number wins.
-  const POOL = "4", MUX_POOL = "9";
+  // Presets: applied to both ends, each sized to its own server. A MUX entry is a set-up of its
+  // own; GAME starts from the gaming one, taken back with another transport.
+  const PRESETS = ["balanced", "many-users", "gaming", "streaming", "max-capacity"];
+  const isMux = $derived(f.mode === "one" && Boolean(transportInfo?.mux));
+  let gamePreset = false; // set here, not by the user
   $effect(() => {
-    const mux = Boolean(transportInfo?.mux);
+    const on = kind === "game" && f.mode === "one";
     untrack(() => {
-      if (f.copiedFrom) return; // a copy keeps the number of the tunnel it comes from
-      if (mux && f.pool === POOL) f.pool = MUX_POOL;
-      else if (!mux && f.pool === MUX_POOL) f.pool = POOL;
+      if (on && f.preset === "balanced" && !f.copiedFrom) { f.preset = "gaming"; gamePreset = true; }
+      else if (!on && gamePreset) { f.preset = "balanced"; gamePreset = false; }
     });
   });
+  /** "Frankfurt (3936 MiB, 4 cores)" for the two servers Max capacity is sized to. */
+  const sizes = $derived([f.iran, f.foreign].map((id) => {
+    const host = id === LOCAL ? live.snapshot?.host : fleet.list.find((s) => s.id === id)?.snapshot?.host;
+    return host?.mem_total ? t("presetSize", placeOf(id)?.name ?? id, num(Math.floor(host.mem_total / 1048576)), num(host.cores)) : null;
+  }).filter(Boolean));
   /** The carrier's own choices; speed mode also applies to Parallax in packet mode. */
   const opts = $derived(transportInfo?.options ?? {});
   // REALITY visits a website, so it looks like a browser unless another look is chosen.
@@ -151,7 +158,10 @@
   const gameUdp = $derived(f.carry === "socks" || f.protocol !== "tcp");
   /** Only the choices the chosen carrier has go to the server, so a changed carrier sends none of the old ones. */
   function carrierOptions() {
-    const out = { pool: Math.min(16, Math.max(1, +plain(String(f.pool)) || 4)) };
+    const out = {};
+    // Empty: the preset decides.
+    const pool = +plain(String(f.pool ?? ""));
+    if (pool) out.pool = Math.min(16, Math.max(1, pool));
     if (opts.parallax) out.parallax_mode = f.parallax_mode;
     if (speedOn && f.speed !== "default") out.speed = f.speed;
     if (opts.tls) {
@@ -165,6 +175,7 @@
     if (opts.pacer) out.fec_pacer = f.fec_pacer;
     if (opts.lookalike && f.lookalike) out.lookalike = f.lookalike;
     else if (opts.hopping && f.hopping) out.hopping = true;
+    if (transportInfo?.hello) out.hello = f.hello.trim().toLowerCase();
     if (viaCdn) {
       out.cdn = f.cdn.trim().toLowerCase();
       if (opts.ech && f.ech) out.ech = true;
@@ -245,7 +256,11 @@
     return port;
   };
   $effect(() => {
-    if (!f.portTouched && transportInfo) f.port = String(freeFrom(transportInfo.port, untrack(tunnelPorts)));
+    if (f.portTouched || !transportInfo) return;
+    const taken = untrack(tunnelPorts);
+    // A site name belongs on a port TLS uses.
+    const port = transportInfo.hello ? [443, 8443, 2053].find((p) => !taken.has(p)) : undefined;
+    f.port = String(port ?? freeFrom(transportInfo.port, taken));
   });
   // IPv4 or IPv6: which address of the listening server the other end connects to.
   // IPv6 entry: the listening server's IPv6 address (it must have one).
@@ -278,6 +293,7 @@
     if (isIcmp ? !isV4(f.icmp.iran.trim()) || !isV4(f.icmp.foreign.trim()) : !viaCdn && !f.address.trim()) e.address = t(isIcmp ? "icmpNoAddress" : "addressMissing");
     if (opts.site && !isSite(f.site.trim().replace(/:\d{1,5}$/, ""))) e.site = t("realitySiteErr");
     if (opts.site && f.site_address.trim() && !isIpText(f.site_address.trim())) e.site_address = t("realityAddressErr");
+    if (transportInfo?.hello && !isSite(f.hello.trim())) e.hello = t("realitySiteErr");
     if (viaCdn && !isSite(f.cdn.trim())) e.cdn = t("cdnErr");
     if (opts.tls && opts.sni !== false && !viaCdn && f.sni.trim() && !isSite(f.sni.trim())) e.sni = t("ntSniErr");
     if (f.carry === "ports" && !plain(f.ports)) e.ports = t("portsErr");
@@ -294,6 +310,7 @@
     const shared = {
       name: f.name.trim(), iran: f.iran, foreign: f.foreign, direction: f.direction, address: f.address.trim(), carry: f.carry,
       ports: plain(f.ports), protocol: f.protocol, reach: f.reach, socks_bind: f.socks.trim(),
+      preset: isMux ? undefined : f.preset,
     };
     const body = isFailover
       ? { ...shared, carriers: f.carriers.map((c) => ({ transport: c.transport, tunnel_port: +plain(c.port) })), tunnel_port: +plain(f.carriers[0].port), spread: f.spread }
@@ -496,6 +513,13 @@
               <p id="nt-site-ip-h" class="small m0 ehelp {show('site_address') ? 'bad-t' : 'muted'}">{show("site_address") || t("realityAddressHelp")}</p>
             </div>
           {/if}
+          {#if transportInfo?.hello}
+            <div>
+              <label class="flabel" for="nt-hello">{t("helloSite")}</label>
+              <input id="nt-hello" class="input ltr" bind:value={f.hello} placeholder="www.example.com" autocomplete="off" spellcheck="false" aria-invalid={Boolean(show("hello"))} aria-describedby="nt-hello-h" />
+              <p id="nt-hello-h" class="small m0 ehelp {show('hello') ? 'bad-t' : 'muted'}">{show("hello") || t("helloHelp")}</p>
+            </div>
+          {/if}
           {#if isIcmp}
             <!-- Packets go both ways between the two addresses; nobody dials. -->
             <div class="ed-grid">
@@ -601,7 +625,7 @@
                 {/if}
                 <div>
                   <label class="flabel" for="nt-pool">{t("ntPool")}</label>
-                  <input id="nt-pool" class="input ltr" type="number" min="1" max="16" bind:value={f.pool} />
+                  <input id="nt-pool" class="input ltr" type="number" min="1" max="16" bind:value={f.pool} placeholder={t("ntPoolAuto")} />
                 </div>
               </div>
               {#if opts.tls}
@@ -629,8 +653,26 @@
           {/if}
         </section>
 
+        <section class="ed-sec" aria-labelledby="nt-preset-h">
+          <header><span class="step-n">4</span><h3 id="nt-preset-h">{t("ntPresetH")}</h3></header>
+          {#if isMux}
+            <p class="muted small m0">{t("ntPresetMux", transportLabel(kind))}</p>
+          {:else}
+            <p class="muted small m0">{t("ntPresetHelp")}</p>
+            <div class="preset-grid mt12" role="group" aria-labelledby="nt-preset-h">
+              {#each PRESETS as id (id)}
+                <button type="button" class="preset" aria-pressed={f.preset === id} onclick={() => { f.preset = id; gamePreset = false; }}>
+                  <span class="preset-h"><b>{t("presetNames")[id]}</b></span>
+                  <span class="muted small">{id === "max-capacity" ? t("ntPresetMax") : t("presetTexts")[id]}</span>
+                </button>
+              {/each}
+            </div>
+            {#if f.preset === "max-capacity" && sizes.length}<p class="small muted m0 mt8">{t("ntPresetSized", sizes)}</p>{/if}
+          {/if}
+        </section>
+
         <section class="ed-sec" aria-labelledby="nt-carry-h">
-          <header><span class="step-n">4</span><h3 id="nt-carry-h">{t("carryH")}</h3></header>
+          <header><span class="step-n">5</span><h3 id="nt-carry-h">{t("carryH")}</h3></header>
           <div class="ed-grid">
             <div>
               <span class="flabel" id="nt-carry-l">{t("carryWhat")}</span>

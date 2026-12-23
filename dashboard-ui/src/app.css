@@ -1425,6 +1425,7 @@ dialog[open]{animation:rise .18s var(--ease)}@keyframes rise{from{transform:scal
 
 /* ---------- A finger's width on a phone ---------- */
 @media(max-width:860px){
+  .dlg-f:has(.ed-sum){flex-wrap:wrap}.dlg-f .ed-sum{flex:1 1 100%;flex-wrap:wrap}
   .btn,.btn.sm,.seg button,.tabs button,.lv-levels button,.tchip,.picker select,.lv-live,.foot-link,.sc-addr button,.sc-tun a,.sc-f .btn{min-height:44px}
   .btn.icon,.btn.icon.sm,.motion-btn{width:44px;min-height:44px}.seg button,.tabs button,.lv-levels button{min-width:44px}
   .lk-accents button{width:40px;height:40px}.lk-range input{height:44px}

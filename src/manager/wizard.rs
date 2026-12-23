@@ -47,6 +47,14 @@ fn is_icmp_row(label: &str) -> bool {
     label == ICMP_LABEL
 }
 
+/// The transport list's RAW-TLS entry: FEC-RAW whose packets look like a TLS connection.
+const RAW_TLS_LABEL: &str =
+    "RAW-TLS    packets look like a TLS connection to a site you choose, with error correction (needs root)";
+
+fn is_raw_tls_row(label: &str) -> bool {
+    label == RAW_TLS_LABEL
+}
+
 /// The transport list's UDP lookalikes: FEC-UDP whose packets look like other traffic.
 const LOOK_LABELS: [(&str, crate::udp_look::Look); 2] = [
     ("SRTP       FEC-UDP that looks like a voice or video call", crate::udp_look::Look::Srtp),
@@ -66,6 +74,8 @@ struct Entry {
     mux: bool,
     /// FEC-RAW with ping-shaped packets.
     icmp: bool,
+    /// FEC-RAW whose packets look like a TLS connection.
+    raw_tls: bool,
     /// FEC-UDP that looks like other traffic.
     look: crate::udp_look::Look,
     /// The servers talk over IPv6.
@@ -76,7 +86,7 @@ struct Entry {
 
 impl Entry {
     fn of(label: &str) -> Self {
-        Self { game: is_game_row(label), mux: is_mux_row(label), icmp: is_icmp_row(label), look: look_of_row(label), ..Self::default() }
+        Self { game: is_game_row(label), mux: is_mux_row(label), icmp: is_icmp_row(label), raw_tls: is_raw_tls_row(label), look: look_of_row(label), ..Self::default() }
     }
 }
 
@@ -178,6 +188,7 @@ fn transports() -> Vec<(Transport, &'static str)> {
             "FEC-RAW    raw IP packets with error correction (advanced)",
         ),
         (Transport::FecRaw, ICMP_LABEL),
+        (Transport::FecRaw, RAW_TLS_LABEL),
         (
             Transport::Tun,
             "RAW-TUN    raw IP packets for a TUN tunnel (advanced)",
@@ -247,6 +258,9 @@ fn the_ready_made_entries_follow_their_carriers() {
         assert!(ipv6_transports().iter().any(|(_, row)| *row == label) && !failover_transports().iter().any(|(_, row)| *row == label));
     }
     assert!(!ipv6_transports().iter().any(|(_, label)| is_icmp_row(label)), "IPv4 only");
+    assert_eq!(list.iter().find(|(_, label)| is_raw_tls_row(label)).unwrap().0, Transport::FecRaw);
+    assert_eq!(Entry::of(RAW_TLS_LABEL), Entry { raw_tls: true, ..Entry::default() });
+    assert!(!ipv6_transports().iter().chain(&failover_transports()).any(|(_, label)| is_raw_tls_row(label)));
     // The Many users profile is what makes a tunnel of the wizard a MUX one.
     let mut plan = Plan::new("k7m2q-9xa4b-c3d5e-f6g7h-j8k9m".into(), Side::Iran, Direction::Reverse, Transport::Wss);
     plan.ports = super::plan::parse_ports("443").unwrap();
@@ -312,6 +326,8 @@ pub struct Prefill {
     /// The website a REALITY case stood in for, and its IP address when one was given.
     pub reality_site: Option<String>,
     pub reality_address: Option<std::net::IpAddr>,
+    /// The site name a RAW-TLS case showed.
+    pub hello_site: Option<String>,
 }
 
 /// Runs the wizard. Returns the name of the created tunnel, or `None` if it was cancelled.
@@ -533,7 +549,9 @@ fn finish_wizard(
     prefill: Option<Prefill>,
     entry: Entry,
 ) -> Result<Option<String>> {
-    let Entry { game, mux, icmp, look, ipv6, failover } = entry;
+    let Entry { game, mux, icmp, raw_tls, look, ipv6, failover } = entry;
+    let raw_tls = raw_tls || prefill.as_ref().and_then(|p| p.tested).is_some_and(|spec| spec.variant == crate::checker::Variant::RawTls);
+    let tested_raw = prefill.as_ref().filter(|_| raw_tls).map(|p| (p.port, p.peer_host.clone(), p.hello_site.clone())).unwrap_or_default();
     // 4. Shared tunnel key, with pairing-code import available from the first page.
     let (key, created_key) = {
         step(4, "tunnel key");
@@ -606,7 +624,7 @@ fn finish_wizard(
             let base = plan.clone();
             match ui::form(|| {
                 let mut draft = base.clone();
-                connection(&mut draft, icmp)?;
+                connection(&mut draft, icmp, raw_tls, &tested_raw)?;
                 Ok(draft)
             }) {
                 Ok(draft) => plan = draft,
@@ -735,7 +753,8 @@ fn apply_tested(plan:&mut Plan,spec:crate::checker::CaseSpec){
         crate::checker::Variant::Game=>plan.set_game(true),
         crate::checker::Variant::Srtp=>plan.lookalike=crate::udp_look::Look::Srtp,
         crate::checker::Variant::Dtls=>plan.lookalike=crate::udp_look::Look::Dtls,
-        crate::checker::Variant::Plain|crate::checker::Variant::Fragment=>{},
+        // RAW-TLS comes with the raw details, which ask for the site name.
+        crate::checker::Variant::Plain|crate::checker::Variant::Fragment|crate::checker::Variant::RawTls=>{},
     }
     if let(Some(profile),Some(raw))=(spec.profile,&mut plan.raw){raw.profile=crate::checker::profile_name(profile).into();}
     if spec.variant==crate::checker::Variant::Fragment&&let Some(tun)=&mut plan.tun{tun.fragment=true;tun.mtu=crate::checker::FRAGMENT_TEST_MTU;}
@@ -888,7 +907,7 @@ pub(super) fn from_mirage_result(store:&Store,report:&crate::spoof_session::Repo
     plan.peer_host=Some(if side==Side::Iran{report.foreign}else{report.iran}.to_string());
     plan.tunnel_port=report.raw_port;
     plan.raw=Some(super::plan::RawPlan{profile:serde_json::to_value(row.profile)?.as_str().unwrap().into(),peer_ip:if side==Side::Iran{report.foreign}else{report.iran},
-        ip_mode:super::plan::IpMode::Normal,interface:None,local_ip:Some(local),mirage:Some(super::plan::MiragePlan{spoof_src_ip:outgoing,spoof_dst_ip:None,gateway_ip:None,peer_mac:None,advanced:Some(advanced)})});
+        ip_mode:super::plan::IpMode::Normal,interface:None,local_ip:Some(local),tls_hello:None, mirage:Some(super::plan::MiragePlan{spoof_src_ip:outgoing,spoof_dst_ip:None,gateway_ip:None,peer_mac:None,advanced:Some(advanced)})});
     ui::note("Source/profile answers are filled from measured samples. The test key is NOT reused: a fresh tunnel key is generated. Configure the other endpoint from the final setup bundle; nothing starts before your confirmation.");
     if !carry(&mut plan)?{return Ok(());}
     if let Some(tun)=&mut plan.tun{tun.name=free_tun_name(store);if tun.forwarding_port.is_some(){tun.forwarding_port=Some(free_forwarding_port(store));}}
@@ -928,7 +947,7 @@ fn mirage_peer_plan(plan:&Plan,report:&crate::spoof_session::Report,up:RawProfil
     let peer_local=if peer.side==Side::Iran{report.iran}else{report.foreign};
     let peer_out=if peer.side==Side::Iran{iran_source}else{foreign_source};let peer_in=if peer.side==Side::Iran{foreign_source}else{iran_source};
     peer.raw=Some(super::plan::RawPlan{profile:serde_json::to_value(up)?.as_str().unwrap().into(),peer_ip:local,
-        ip_mode:super::plan::IpMode::Normal,interface:None,local_ip:Some(peer_local),mirage:Some(super::plan::MiragePlan{spoof_src_ip:peer_out,spoof_dst_ip:None,gateway_ip:None,peer_mac:None,
+        ip_mode:super::plan::IpMode::Normal,interface:None,local_ip:Some(peer_local),tls_hello:None, mirage:Some(super::plan::MiragePlan{spoof_src_ip:peer_out,spoof_dst_ip:None,gateway_ip:None,peer_mac:None,
         advanced:Some(serde_json::json!({"uplink":up,"downlink":down,"allow_real_source":peer_out==peer_local,"source_pool":if peer_out==peer_local{vec![]}else{vec![peer_out]},"expected_sources":[peer_in],"echo_mode":"replies"}))})});
     if peer.side==Side::Foreign {
         peer.allowed=if peer.carry==Carry::Socks{vec!["*".into()]}else{peer.ports.iter().map(|rule|rule.target.clone()).collect()};
@@ -1124,14 +1143,18 @@ pub(super) fn ask_reality_site(current: Option<&str>, listens: bool) -> Result<(
     }
 }
 
-fn connection(plan: &mut Plan, icmp: bool) -> Result<()> {
+fn connection(plan: &mut Plan, icmp: bool, raw_tls: bool, tested: &TestedRaw) -> Result<()> {
     let other = plan.side.other().label();
-    if let Some(raw) = raw_details(plan, icmp)? {
+    if let Some(raw) = raw_details(plan, icmp, raw_tls, tested)? {
         if raw.profile == "dns" {
             // Port 53 is where a real resolver listens; anything else would be an odd-looking
             // "DNS" destination. The default raw tunnel port (4443) is never asked for a raw
             // profile, so it is overridden here instead.
             plan.tunnel_port = 53;
+        }
+        if raw.tls_hello.is_some() {
+            // Where TLS is usual. Nothing may listen there: the system would answer the packets.
+            plan.tunnel_port = ask_raw_tls_port(tested.0)?;
         }
         plan.raw = Some(raw);
         return Ok(());
@@ -1327,15 +1350,37 @@ pub(super) fn ask_parallax_mode(
     )?])
 }
 
-/// `icmp`: the ICMP entry was chosen, so the packet type is not asked.
-fn raw_details(plan: &Plan, icmp: bool) -> Result<Option<RawPlan>> {
+/// The site name raw packets show in their TLS opening.
+pub(super) fn ask_raw_tls_site(current: Option<&str>) -> Result<String> {
+    ui::note(
+        "Each session starts like a browser opening this website, and its packets look like that\n\
+         connection's. A filter reads the name in the first packets, so choose a busy site that is\n\
+         allowed. The site itself is never contacted. Both servers need the same name.",
+    );
+    let site = ui::ask("Site name to show", current, |t: &String| super::plan::check_sni(t).map_err(|error| error.to_string()))?;
+    Ok(site.to_ascii_lowercase())
+}
+
+/// What a RAW-TLS case of the checker used, offered as the answers: the port, the other server's
+/// address and the site name.
+type TestedRaw = (Option<u16>, Option<String>, Option<String>);
+
+/// The port of a RAW-TLS tunnel: one nothing on this server listens on.
+fn ask_raw_tls_port(tested: Option<u16>) -> Result<u16> {
+    let usual = tested.into_iter().chain([443, 8443, 2053]).find(|port| !super::service::port_busy(*port, "tcp")).unwrap_or(4443);
+    ui::note("Both servers use this port, and no program may listen on it on either of them.");
+    ask_free_port("Port of the connection", usual, &["tcp"])
+}
+
+/// `icmp`, `raw_tls`: that entry was chosen, so the packet type is not asked.
+fn raw_details(plan: &Plan, icmp: bool, raw_tls: bool, tested: &TestedRaw) -> Result<Option<RawPlan>> {
     if !is_raw(plan.transport) {
         return Ok(None);
     }
     let other = plan.side.other().label();
     let peer = ui::ask(
         &format!("Real IPv4 address of the {other}"),
-        None,
+        tested.1.as_deref(),
         |text: &String| unicast_ipv4(text).map(|_| ()).map_err(|e| e.to_string()),
     )?;
     if plan.transport == Transport::Mirage {
@@ -1347,6 +1392,7 @@ fn raw_details(plan: &Plan, icmp: bool) -> Result<Option<RawPlan>> {
             ip_mode: IpMode::Normal,
             interface,
             local_ip,
+            tls_hello: None,
             mirage: Some(mirage),
         }));
     }
@@ -1363,7 +1409,7 @@ fn raw_details(plan: &Plan, icmp: bool) -> Result<Option<RawPlan>> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let profile = if icmp { 2 } else { ui::choose_required("Packet type (same on both servers)", &labels, 0)? };
+    let profile = if raw_tls { 0 } else if icmp { 2 } else { ui::choose_required("Packet type (same on both servers)", &labels, 0)? };
     // The packets leave from one address, and the other server only takes them from that one.
     let own: Vec<std::net::Ipv4Addr> = super::own_addresses()
         .into_iter()
@@ -1382,6 +1428,7 @@ fn raw_details(plan: &Plan, icmp: bool) -> Result<Option<RawPlan>> {
         ip_mode: IpMode::Normal,
         interface: None,
         local_ip,
+        tls_hello: if raw_tls { Some(ask_raw_tls_site(tested.2.as_deref())?) } else { None },
         mirage: None,
     }))
 }
@@ -1459,7 +1506,7 @@ fn carry(plan: &mut Plan) -> Result<bool> {
                 // The tunnel's own port cannot also be a forwarded port on a listening server.
                 let reserved = (!plan.dials() && !super::plan::uses_udp(plan.transport))
                     .then_some(plan.tunnel_port);
-                let mut suggested = "443".to_string();
+                let mut suggested = if reserved == Some(443) { "8443" } else { "443" }.to_string();
                 loop {
                     let text = ui::ask("Ports to forward", Some(&suggested), |text: &String| {
                         let rules = parse_ports(text).map_err(|e| e.to_string())?;
@@ -1800,6 +1847,9 @@ pub fn summary_lines(plan: &Plan) -> Vec<String> {
     if let Some(site) = &plan.reality_site {
         lines.push(format!("{}  {site}", ui::dim("Stands in for")));
     }
+    if let Some(site) = plan.raw.as_ref().and_then(|raw| raw.tls_hello.as_ref()) {
+        lines.push(format!("{}  a TLS connection to {site}", ui::dim("Looks like   ")));
+    }
     let link = if let Some(cdn) = plan.cdn.as_ref().filter(|_| plan.dials()) {
         format!("connects to {other} through CDN {}:{}", cdn.domain, plan.tunnel_port)
     } else if let Some(raw) = &plan.raw {
@@ -2049,7 +2099,7 @@ mod tests {
         }}Ok(())
     }
 
-    /// The "Settings" list has the four profiles and then "Customize", which starts from General.
+    /// The "Settings" list has the profiles and then "Customize", which starts from General.
     #[test]
     fn customize_starts_from_general_and_each_profile_is_itself() {
         for (index, profile) in Profile::ALL.iter().enumerate() {
@@ -2094,7 +2144,7 @@ mod tests {
 
         // Raw TUN: packet type and fragmented MTU come from the measured case.
         let mut plan=Plan::new(key()?,Side::Iran,Direction::Reverse,Transport::Tun);
-        plan.raw=Some(RawPlan{profile:"tcp".into(),peer_ip:"192.0.2.2".parse()?,ip_mode:IpMode::Normal,interface:None,local_ip:None,mirage:None});
+        plan.raw=Some(RawPlan{profile:"tcp".into(),peer_ip:"192.0.2.2".parse()?,ip_mode:IpMode::Normal,interface:None,local_ip:None,tls_hello:None, mirage:None});
         plan.tun=Some(TunPlan{name:"ez0".into(),local_ip:"10.77.0.1".into(),peer_ip:"10.77.0.2".into(),mtu:1400,forwarding_port:None,fragment:false});
         select_settings(&mut plan,&mut None,0,Some(spec(Transport::Tun,Variant::Fragment,Some(RawProfile::Udp))));
         assert_eq!(plan.raw.as_ref().map(|r|r.profile.as_str()),Some(crate::checker::profile_name(RawProfile::Udp)));

@@ -37,6 +37,7 @@ Strict JSON rejects unknown settings. Bind addresses are literal IP:port, with b
 | `listeners[].tls_fragment`, `paths[].tls_fragment` | Both | Off by default. `{"enabled": true}` makes the dialing side of a TLS carrier (`wss`, `https`, `xhttps`, `grpc`, `http2`, `reality`) split its ClientHello into small TLS records, each in its own TCP packet, with a cut inside the server name. `min_bytes` (10), `max_bytes` (60) and `delay_ms` (5, random pause up to this) tune it. Any TLS server accepts the result, but some filters drop split packets: then the tunnel never connects. Test it before relying on it, and turn it off if the link does not come up. |
 | `listeners[].tls_profile`, `paths[].tls_profile` | Both | Default `classic`. `chrome` makes the dialing side of a TLS carrier (`wss`, `https`, `xhttps`, `grpc`, `http2`, `reality`) send the TLS ClientHello of Chrome 152 (cipher suites, extensions, groups, signature algorithms, GREASE, ECH GREASE, a different extension order each time) instead of this program's own. Only the dialing side uses it; the other side must run 0.7.3 or later. Not allowed on carriers without TLS or on the listening side of a tunnel, and refused by a build made without the `browser-tls` feature. Compare with a browser using `eztunnel tlscheck`. It changes how the handshake looks, nothing else; whether a particular filter treats it differently has to be tested on the link. Can be combined with `tls_fragment`. |
 | `listeners[].maps[].proxy_protocol` | Server | TCP maps only. `1` (text) or `2` (binary) makes the far end write a PROXY protocol header with the user's real address and the address the user connected to before any user data, so the service behind the tunnel (for example nginx with `proxy_protocol`) can see who is connecting. The destination MUST be set to expect it, otherwise it reads the header as garbage and every connection fails. Absent = off. Needs EZTunnel 0.7.1 or later on both servers. Manage tunnels → *PROXY protocol to the destination*. |
+| `listeners[].raw.tls_hello`, `paths[].raw.tls_hello` | Both | Absent. `fec-raw` and `fec-raw-gaming` with the `tcp` profile and `tunnel_key`: a site name such as `www.example.com`. The packets then look like a browser's TLS connection to that site (the RAW-TLS entry of the manager and the dashboard). The same on both servers. See [Raw packets that look like a TLS connection](raw-protocol.md#raw-packets-that-look-like-a-tls-connection). |
 | `listeners[].raw.kernel_filter`, `paths[].raw.kernel_filter` | Both | Default `true`. Raw carriers only: let the kernel drop frames that are not from the peer before they reach the program. See [raw-protocol.md](raw-protocol.md). |
 | `listeners[].local_address`, `paths[].local_address` | Both | Optional. The local IP address the side that **dials** connects from, for a server with more than one address (by default the system picks one). It applies to `tcp`, `tcp6`, `ws`, `wss`, `http`, `https`, `xhttp`, `xhttps`, `kcp` and `fec-udp`; the raw carriers have `raw.local_ip`. Set it on the dialing side only (a `paths[]` entry without `server_dials`, a `listeners[]` entry with it); anywhere else the configuration is refused. It must be an address the server owns and of the same IP version as the peer, otherwise the connection fails with a clear error. Manage tunnels → Change settings → *Connect from address*. |
 | `schedule` | Both | Planned restarts, see below. |
@@ -220,9 +221,9 @@ Generated from `eztunnel settings`, which prints this list as JSON (name, defaul
 | `dead_timeout_sec` | top level | both | 40 seconds | 2..86400 | A silent peer is declared dead after this long. Must be larger than heartbeat_sec. |
 | `max_streams` | top level | both | 1024 streams | 1..65536 | Most simultaneous user connections carried by one tunnel session. |
 | `stream_early_data` | top level | both | true | true/false | A new user connection sends its first data right behind the request to open it instead of waiting for the other server's confirmation: one round trip less per new connection (about 90 ms instead of 180 ms on a 90 ms path). The other server queues the data until the destination is connected; every version does, so mixed versions work. With it, SOCKS5 clients are told "connected" at once, and a destination that fails closes the connection. `false` = wait for the confirmation first. |
-| `stream_window` | top level | both | 128 frames | 16..1024 | Data one user connection may have in flight, in 16 KiB frames. One connection's speed is at most window x 16 KiB per round trip (128 = 2 MiB, about 22 MB/s at 90 ms). Larger is faster on long links and uses more memory for slow users. A UDP conversation counts in datagrams instead: it gets a window of 1024 datagrams (or `stream_window`, if larger) for the same memory, so small datagrams are not held to a few hundred per second. A datagram larger than 16 KiB cannot cross the tunnel; it is dropped and counted in `udp_dropped`. |
-| `memory_budget_mb` | top level | both | 0 MiB | 0..1048576 | Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB (an eighth, between 32 and 128 MiB, on a server with 1 GiB or less). When it is used up, new connections keep a small window (a lower speed on long links) instead of the server running out of memory. |
-| `worker_threads` | top level | both | 1 thread | 1..64 | Threads that run the tunnel. One is the most efficient: the work is many small network operations, and moving them between threads costs more CPU than it saves (see "CPU use" below). Raise it only for a very fast FEC carrier, which one core cannot encode and decode fast enough. Needs a restart. |
+| `stream_window` | top level | both | 512 frames | 16..1024 | Most data one user connection may have in flight, in 16 KiB frames. A connection starts with up to 64 frames and gets more only while it keeps using them. Its speed is at most window x 16 KiB per round trip (512 = 8 MiB, about 90 MB/s at 90 ms), and about half of that on a link with packet loss. A UDP conversation counts in datagrams instead: it gets a window of 1024 datagrams (or `stream_window`, if larger) for the same memory, so small datagrams are not held to a few hundred per second. A datagram larger than 16 KiB cannot cross the tunnel; it is dropped and counted in `udp_dropped`. |
+| `memory_budget_mb` | top level | both | 0 MiB | 0..1048576 | Total memory the flow-control windows of all user connections may use beyond the first 256 KiB each. Connections that carry nothing for 5 seconds do not count. 0 = automatic: a quarter of the server's memory, between 64 MiB and 1 GiB (an eighth, between 32 and 128 MiB, on a server with 1 GiB or less). When it is used up, connections keep the window they have (a lower speed on long links) instead of the server running out of memory. |
+| `worker_threads` | top level | both | 2 threads | 1..64 | Threads that run the tunnel. Two let a slower processor carry more users at full speed; one uses a little less CPU for the same traffic (see "CPU use" below). More help only a very fast tunnel. Needs a restart. |
 | `stats_interval_sec` | top level | both | 60 seconds | 0..86400 | Log a one-line status summary this often. 0 turns it off. |
 | `schedule.restart_every_hours` | top level | both | 0 hours | 0..8760 | Restart the tunnel after it has run this long: it exits cleanly and the service starts it again. 0 = never. |
 | `quota.limit_gb` | top level | both | 0 GB | 0..1000000 | Most data (both directions together, 1 GB = 10^9 bytes) this tunnel carries per period. When it is reached the tunnel stops carrying traffic until the period ends. 0 = no limit. |
@@ -313,35 +314,44 @@ One user connection can only have a limited amount of data in flight before the 
 
 | Carrier | What limits one connection | Default | About |
 | --- | --- | --- | --- |
-| all | `stream_window` (frames of 16 KiB) | 128 = 2 MiB | 22 MB/s; 256 gives about 45 MB/s |
+| all | `stream_window` (frames of 16 KiB) | up to 512 = 8 MiB | 90 MB/s; 1024 gives about 180 MB/s. About half of that with packet loss |
 | `kcp` | `kcp.send_window`/`recv_window` × MTU, and `kcp.socket_buf_bytes` | 1024 packets, 4 MiB | 15 MB/s |
 | `fec-udp`, `fec-raw` | `fec.sndwnd`/`rcvwnd` × MTU, and `fec.socket_buf_bytes` | 1024 packets, 4 MiB | 15 MB/s |
 | `xhttp`, `xhttps` | `xhttp.socket_buf_bytes` when set (unset = the kernel sizes it) | unset | link speed |
 
-The *Balanced*, *Streaming / big downloads* and *Max capacity* presets raise the FEC windows to 2048 packets (about twice the speed ceiling at 90 ms); on the real test link one connection went from about 100 to 165-185 Mbit/s with no extra loss on a full line. KCP keeps 1024 packets in every preset: larger KCP windows built up several seconds of delay and heavy UDP loss once the line was full. *Streaming* uses a `stream_window` of 256; 512 lost most UDP traffic under load.
+The *Balanced*, *Streaming / big downloads* and *Max capacity* presets raise the FEC windows to 2048 packets (about twice the speed ceiling at 90 ms); on the real test link one connection went from about 100 to 165-185 Mbit/s with no extra loss on a full line. KCP keeps 1024 packets in every preset: larger KCP windows built up several seconds of delay and heavy UDP loss once the line was full. *Streaming* and *Max capacity* let `stream_window` grow to 1024. Set the same preset on both servers: each one decides the window for the data it receives, so a preset on one server only speeds up one direction.
 
 Linux caps UDP socket buffers at `net.core.rmem_max`/`wmem_max` (208 KB on many systems). When a KCP or FEC tunnel asks for more, the manager raises that ceiling in `/etc/sysctl.d/60-eztunnel.conf`. Larger windows use more memory only for users that read slower than the tunnel delivers.
 
 ### Memory budget for the windows
 
-A user connection starts with a small window (16 frames, 256 KiB). The receiving side then opens
-it to `stream_window` frames so that one connection can fill a long link. A slow user can leave
-that whole window queued in memory: with `stream_window` 256 that is up to 4 MiB per connection, so
-hundreds of slow users on a small server could use gigabytes.
+Everything in a connection's window can end up queued in memory when its user reads slowly, so
+windows are not given away:
 
-`memory_budget_mb` caps the total of those extra frames over all connections of a tunnel. `0` (the
-default) means automatic: a quarter of the machine's memory, between 64 MiB and 1 GiB; on a server
-with 1 GiB or less an eighth, between 32 and 128 MiB, because every tunnel has its own budget. When the
-budget is used up, a new connection simply keeps the small window, so it is slower on a long link
-(256 KiB per round trip is about 23 Mbit/s at 90 ms) instead of the server running out of memory,
-and it gets frames back as other connections end. Nothing changes on the wire: only the receiving
-side decides how many credits to hand out, so the two servers need not agree. The log shows the
-chosen budget at start (`memory budget for flow-control windows`) and Live status shows how much is
-in use.
+- A connection starts with up to 64 frames (1 MiB; 16 frames when more than half of the budget is in
+  use).
+- While it keeps using what it has (half a window within about one round trip), the window doubles, up to
+  `stream_window`. A user who reads slowly never gets there.
+- A window larger than the connection's speed needs is taken back: one busy connection keeps up to four
+  times what it moves in a round trip (room for resent packets), many busy ones about twice. The rest
+  would only wait in a queue, and games and calls would wait behind it.
+- A connection that receives nothing for 5 seconds no longer counts, however many are open. When it
+  becomes active again it is paid for again; what the budget cannot pay is taken back from it.
 
-Measured on the real test link with `stream_window` 256 (one connection, upload and four
-connections, Mbit/s): automatic (1 GiB there) 175-212 / 201-228 / 357-384; a 16 MiB budget 213 /
-235 / 404; a 1 MiB budget 95 / 96 / 150, the speed of a window of about 80 frames.
+`memory_budget_mb` caps the total beyond the first 16 frames of each connection. `0` (the default)
+means automatic: a quarter of the machine's memory, between 64 MiB and 1 GiB; on a server with 1 GiB
+or less an eighth, between 32 and 128 MiB, because every tunnel has its own budget. If many idle
+connections become active at once, up to the same amount can be in use once more until they have
+given it back. Nothing changes on the wire: only the receiving side decides how many credits to
+hand out, so the two servers need not agree. The log shows the chosen budget at start (`memory
+budget for flow-control windows`) and Live status shows how much is in use.
+
+### Downloads and light traffic share a tunnel connection
+
+Each user connection has its own line in front of the tunnel. Downloads take turns, and connections
+that send little (a game, a call, a page) go first, so a download does not hold them up. Light
+traffic can never stop the downloads: after eight light frames a waiting download gets its turn.
+`queues.session_frames` limits how much all lines together may hold.
 
 ### Speed modes (KCP and FEC carriers)
 
@@ -376,12 +386,10 @@ slower with it off.
 The tunnel does a great many small network operations, so most of its CPU goes to the system calls and thread
 wake-ups around them, not to encryption. Three things keep that low:
 
-- **One worker thread by default** (`worker_threads`). Earlier versions used one thread per core. Measured on a
-  loopback pair on a 6-core machine: with one thread the `kcp` carrier carried 1.46 Gbit/s using 10 CPU-seconds
-  per gigabyte (both ends together); with six threads it carried 0.73 Gbit/s using 28. The `tcp` and `wss`
-  carriers showed the same pattern (about 5 CPU-seconds per GB against 11). A single thread is limited to one
-  core, which is about 400-470 Mbit/s for the FEC carriers on that machine; raise `worker_threads` if a very fast
-  FEC tunnel needs more.
+- **Few worker threads** (`worker_threads`, 2 by default). One thread needs the least CPU for the same
+  traffic: on a loopback pair on a 6-core machine the `kcp` carrier carried 1.46 Gbit/s using 10
+  CPU-seconds per gigabyte with one thread, and 0.73 Gbit/s using 28 with six. But one thread is limited
+  to one core, which a slower server reaches at a few hundred Mbit/s, so the default is two.
 - **Datagrams in batches.** KCP and FEC send and receive up to 64 UDP datagrams per system call on Linux
   (`sendmmsg`/`recvmmsg`) instead of one.
 - **Faster FEC parity.** The parity shard is computed with a multiplication table instead of bit by bit; the bytes on

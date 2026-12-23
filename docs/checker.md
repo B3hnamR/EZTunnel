@@ -43,7 +43,7 @@ What tuning tries per transport, besides its default settings:
 | parallax | packet mode, `tcp_congestion` cubic, Game mode |
 | fec-udp | the adaptive pacer, looking like a call (SRTP) and like DTLS, Game mode |
 | kcp | Game mode |
-| fec-raw | the adaptive pacer |
+| fec-raw | the adaptive pacer, looking like a TLS connection (RAW-TLS) |
 | raw TUN | each chosen packet type, and packet splitting with an MTU of 4000 |
 
 A Game mode case sends its UDP measurement over Game mode's datagram copies. It needs the port
@@ -89,6 +89,10 @@ starts. Custom lets you choose:
   or both. Raw transports send packets both ways and are checked once.
 - **Parallax** is checked in both of its modes, stream and packet, so the report shows which one
   suits the route ([Parallax](parallax.md)); Custom can leave packet mode out.
+- **RAW-TLS** is checked next to fec-raw, once, on the port of the TLS transports. Its packets show a site
+  name: enter a busy one that is allowed on the route, or keep www.microsoft.com. The site is never
+  contacted. Custom can leave it out
+  together with the two fec-udp lookalikes.
 - **Measurements**: pings (count), download and upload speed (seconds each), four downloads at once,
   stability hold (a ping every 2 s for the chosen time), a baseline of plain TCP/UDP with the largest
   packet that crosses the path (the link test's MTU sweep), repeating a failed case once, the
@@ -244,7 +248,7 @@ Options: `--mode find|tune` (tune needs `--transports`), `--rounds 1..3`, `--no-
 quick|standard|thorough`, `--transports` (comma separated), `--tun-types` (comma separated raw TUN
 packet types), `--directions both|iran|foreign`, `--tls-port`, `--port`, `--control-port`,
 `--priority stability|speed|hiding|lossy`, `--also-browser-tls`, `--also-tls-fragment`,
-`--also-congestion`, `--also-pacer`, `--also-fragment`, `--also-game` (the re-checks described above),
+`--hello-site` (the site name RAW-TLS shows), `--no-lookalikes`, `--also-congestion`, `--also-pacer`, `--also-fragment`, `--also-game` (the re-checks described above),
 `--no-parallax-packet`, `--json FILE`, `--control-via ADDRESS:PORT` (reach the other server's
 control port through a forward, as described in "When the servers cannot reach each other"; also on
 `check join`). Progress goes to standard error one line per step, the

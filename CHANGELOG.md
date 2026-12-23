@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.17.0 (2026-12-23)
+
+### New transport: RAW-TLS
+
+- **RAW-TLS** (`raw-tls`): FEC-RAW whose TCP packets look like a browser's TLS connection to a site you
+  choose: the TCP opening, the browser's hello with that name, a server's answer, and then every packet
+  as one encrypted record. For routes where a filter reads the site name in the first packets and lets
+  known sites through. The site itself is never contacted. A filter that compares the traffic with a
+  real visit to that site can still tell; then use REALITY.
+- Every connection starts from another port, so a connection the route has given up on does not hold up
+  the next one. After a restart of either end the tunnel is back within a second or two.
+- It runs between the two servers' IPv4 addresses and needs root and two firewall rules. The terminal
+  asks before adding them, the dashboard adds them. Both servers need 0.17.0.
+
+### Faster
+
+- **One connection is much faster on long routes.** What a user connection may have on its way now grows
+  while it uses it and shrinks when it does not, up to 8 MiB (2 MiB before), or 16 MiB with the Streaming
+  and Max capacity presets. On a test route of about 90 ms, TCP-based transports became 2 to 3 times
+  faster for each connection. KCP and FEC-UDP keep their speed: their own windows set it.
+- **Idle users no longer slow down the others.** Open connections that carry nothing took the whole
+  memory budget, and whoever came next was slow. With 600 idle connections one download went from
+  about 20 to more than 350 Mbit/s.
+- **Games, calls and pages do not wait behind downloads.** Downloads take turns in the tunnel, and
+  connections that send little go first.
+- Tunnels use 2 worker threads by default instead of 1.
+
+### Dashboard and terminal
+
+- The New tunnel form has a preset, set on both servers and sized to each one's memory and CPU.
+- Changing a preset of a tunnel now offers to set it on the other server too, and the edit screen says
+  when the two ends have different ones. Before, only one end got it, which speeds up one direction only.
+- The dashboard can get and renew its Let's Encrypt certificate on a server where a web server holds
+  port 80: that web server passes one path on to it (see "Certificate" in `docs/dashboard.md`).
+- The terminal's setup offers the Max capacity preset as well.
+
+### Transport check
+
+- FEC-RAW is also tested as RAW-TLS, with a site name you can choose (`--hello-site`), and a tunnel can be
+  made from the result. Use 0.17.0 on both servers for a check.
+
+### Fixed
+
+- After a phone slept or changed networks, the dashboard could go on showing its last numbers. It now
+  notices and connects again.
+- The health check kept showing an old certificate error after a certificate was issued by hand.
+- Choosing one preset and then another before saving could mix the values of both.
+- On a phone, the buttons at the bottom of the edit screen overlapped.
+
+### Updating
+
+- Tunnels from 0.16.0 keep working, also with 0.17.0 on one end only. Each server decides the speed of
+  the data it receives, so update both to get both directions faster.
+- A tunnel that already has the Streaming or Max capacity preset keeps its old values until you apply the
+  preset again.
+
 ## 0.16.0 (2026-12-20)
 
 ### New transports

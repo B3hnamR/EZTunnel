@@ -42,6 +42,7 @@ With `transport: "tun"`, each IP packet is an independent encrypted datagram on 
 | `wire.rs` | Multiplexing frame encoding and validation. |
 | `stealth.rs` | Wire version 2: the masked start of plain streams, decoy replies and names derived from the key. |
 | `engine.rs` | Sessions, forwarding, flow control, reconnects, liveness, and replacing sessions that stop answering. |
+| `engine/receive_window.rs`, `engine/send_queue.rs` | How much a user connection may have on its way (grows and shrinks with its real speed, paid from the memory budget), and the order in which connections share a carrier (light traffic first, downloads in turns). |
 | `engine/control.rs`, `engine/socks_udp.rs` | The local control socket (status, speed test) and SOCKS5 UDP ASSOCIATE. |
 | `farewell.rs` | The goodbye a tunnel sends to its peers before a planned stop. |
 | `limits.rs`, `stats.rs` | Admission and retry limits; counters, the memory budget and the status line. |

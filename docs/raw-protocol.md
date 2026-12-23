@@ -95,6 +95,35 @@ port is 65535). Both ends must specify the same `source_port` override. The pack
 socket pins transmission to one configured peer; independent peer pairs use
 separate profile configurations.
 
+### Raw packets that look like a TLS connection
+
+`raw.tls_hello` (a site name, `fec-raw` and `fec-raw-gaming` with the `tcp` profile, both servers the
+same, with `tunnel_key`) puts the packets into one plausible connection:
+
+1. The dialing side sends SYN with the usual options, and gets SYN + ACK. A step nobody answers is
+   sent again after half a second; after 5 seconds the dial fails and says so.
+2. It sends a browser's ClientHello with the chosen name (this program's own look in a build without
+   `browser-tls`), with the name in the first packet. 16 of its 32 random bytes are a tag over the
+   other 16 under a key derived from the tunnel key. Only a hello with that tag is answered: a
+   ServerHello, the cipher switch and 2.3 to 4.2 KB of random bytes where a certificate would be.
+3. Every packet is then one record: `17 03 03`, the length, an 8-byte number, the packet sealed with
+   AES-256-GCM (one key for each direction) and its tag. It adds 29 bytes after a 32-byte TCP header.
+
+The dialing side takes a random source port from 32768 to 60999 for each connection, as Linux does: a
+filter on the way can hold an earlier connection, or a verdict about it, against the next one between
+the same two ports. After three unanswered tries of a step it begins again from another port, with
+another hello. `source_port` pins the port. The listening side moves to a new connection when the first
+sealed packet arrives in it, and does not answer a copied hello. When a session ends, a reset closes
+its connection.
+
+Each end announces the segment size its interface takes (MTU less 40), and no packet is longer than
+the smaller of the two allows.
+
+Sequence numbers count the bytes sent, acknowledgements the last ones received, and timestamps echo
+the other side's, so a firewall that follows connections accepts the flow. A lost packet is not sent
+again with the same numbers, as TCP would; the layer above repairs it. The kernel rules below are
+needed on both servers, and nothing may listen on `l4_port` on either of them.
+
 ICMP identifiers use the sender's configured port and receivers check the
 peer's identifier. This direction check discards automatic kernel echo replies
 that merely reflect an outgoing tunnel datagram, while authenticated tunnel
@@ -124,7 +153,8 @@ and stateful firewalls on the path, and connection tracking may mark the packets
 
 Two rules keep the kernel out of it, for each of the two raw ports (the service port `l4_port` and
 the client's source port, `source_port` or `l4_port + 1`), limited to the other server's address
-(when addresses are spoofed, to the ports only):
+(when addresses are spoofed, to the ports only). With `raw.tls_hello` they name only `l4_port`: as below
+on the listening server, with `--sport` and `--dport` exchanged on the dialing one:
 
 ```
 iptables -t raw    -I PREROUTING -p tcp -s PEER -m comment --comment eztunnel:NAME --dport PORT -j CT --notrack

@@ -8,6 +8,7 @@
 //! A speed test opens ordinary tunnel streams to a reserved target that the client side
 //! answers itself: it sends N bytes (download) or reads them (upload). Nothing leaves the two
 //! servers, and the client's `allowed_targets` are not involved.
+use super::receive_window::ReceiveWindow;
 use super::{Frame, Pool, Session, StreamGuard, Tuning, await_open, live_ports};
 use crate::stats::Stats;
 use crate::wire::{DATA_SIZE, StreamKind};
@@ -77,7 +78,8 @@ pub(super) async fn answer_speedtest(
     bytes: u64,
 ) -> Result<()> {
     session.send(Frame::Opened { id }).await?;
-    session.open_window(id).await?;
+    let mut window = ReceiveWindow::new(&session, id);
+    window.open().await?;
     if download {
         let chunk = vec![0u8; DATA_SIZE];
         let mut left = bytes;
@@ -105,10 +107,10 @@ pub(super) async fn answer_speedtest(
     } else {
         let mut received: u64 = 0;
         loop {
-            match rx.recv().await {
+            match window.next(&mut rx).await {
                 Some(Frame::Data { data, .. }) => {
                     received += data.len() as u64;
-                    session.send(Frame::Credit { id, frames: 1 }).await?;
+                    window.consumed().await?;
                 }
                 Some(Frame::Eof { .. }) => break,
                 Some(Frame::Close { .. } | Frame::Error { .. }) | None => {
@@ -148,14 +150,15 @@ async fn one_stream(pool: &Pool, download: bool, bytes: u64, tuning: Tuning) -> 
     await_open(&mut rx, tuning.open).await.context(
         "the other server did not answer the speed test (it needs EZTunnel 0.6 or newer)",
     )?;
-    session.open_window(id).await?;
+    let mut window = ReceiveWindow::new(&session, id);
+    window.open().await?;
     let mut moved: u64 = 0;
     if download {
         loop {
-            match rx.recv().await {
+            match window.next(&mut rx).await {
                 Some(Frame::Data { data, .. }) => {
                     moved += data.len() as u64;
-                    session.send(Frame::Credit { id, frames: 1 }).await?;
+                    window.consumed().await?;
                 }
                 Some(Frame::Eof { .. }) => break,
                 Some(Frame::Close { .. } | Frame::Error { .. }) | None => {
@@ -179,7 +182,7 @@ async fn one_stream(pool: &Pool, download: bool, bytes: u64, tuning: Tuning) -> 
                     if data.len() == 8 {
                         moved = u64::from_be_bytes(data[..8].try_into()?);
                     }
-                    session.send(Frame::Credit { id, frames: 1 }).await?;
+                    window.consumed().await?;
                 }
                 Some(Frame::Eof { .. }) => break,
                 Some(Frame::Close { .. } | Frame::Error { .. }) | None => {

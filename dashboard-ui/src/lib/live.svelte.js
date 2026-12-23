@@ -18,9 +18,22 @@ let source = null;
 let onSignedOut = () => {};
 let connectionGeneration = 0;
 
+/** Snapshots come every 2 seconds. A phone that slept or changed networks can be left with a
+ *  stream that is dead but never says so, and the page would go on showing its last numbers. */
+const SILENT_AFTER = 15_000;
+let heardAt = 0;
+let watch = null;
+
+function checkSilence() {
+  if (document.hidden || Date.now() - heardAt < SILENT_AFTER) return;
+  live.link = "lost";
+  connect(onSignedOut);
+}
+
 function take(snapshot) {
   live.snapshot = snapshot;
   live.lastAt = snapshot.at;
+  heardAt = Date.now();
   const t = {};
   let down = 0;
   let up = 0;
@@ -39,7 +52,10 @@ export async function connect(signedOut) {
   onSignedOut = signedOut;
   disconnect();
   const generation = ++connectionGeneration;
-  live.link = "loading";
+  if (live.link !== "lost") live.link = "loading";
+  heardAt = Date.now();
+  watch = setInterval(checkSilence, 3000);
+  document.addEventListener("visibilitychange", checkSilence);
   let snapshot = { status: 0, data: null };
   try {
     snapshot = await getSnapshot();
@@ -91,6 +107,8 @@ export function disconnect() {
   connectionGeneration++;
   if (source) source.close();
   source = null;
+  clearInterval(watch);
+  document.removeEventListener("visibilitychange", checkSilence);
 }
 
 export function reset() {

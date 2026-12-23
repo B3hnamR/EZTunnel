@@ -8,6 +8,7 @@ use crate::{
     manager::plan::{self, Carry, Direction, Plan, Protocol, Side, check_name, parse_ports},
     tunnel_key::TunnelKey,
 };
+use crate::manager::presets::{self, Capacity, Preset};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
@@ -71,9 +72,9 @@ pub const FAILOVER_MOST: usize = 4;
 
 /// The form keys that belong to one carrier. A failover form sets none of them for the whole
 /// tunnel: every carrier gets its defaults.
-const CARRIER_KEYS: [&str; 20] = [
+const CARRIER_KEYS: [&str; 21] = [
     "transport", "ipv6_transport", "tunnel_port", "parallax_mode", "tls_profile", "tls_fragment", "sni", "site", "site_address", "tcp_congestion",
-    "fec_pacer", "speed", "pool", "game", "game_port", "game_copies", "hopping", "lookalike", "cdn", "ech",
+    "fec_pacer", "speed", "pool", "game", "game_port", "game_copies", "hopping", "lookalike", "cdn", "ech", "hello",
 ];
 
 /// The failover form's own keys besides `carriers`.
@@ -169,10 +170,12 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
     let game_entry = chosen == "game";
     // TCPMUX, WSSMUX, WSMUX: a carrier set up for many users. ICMP: raw packets that look like ping.
     let mux = plan::mux_transport(&chosen);
-    let icmp = chosen == "icmp";
+    // RAW-TLS: raw packets that look like a TLS connection to the site in `hello`.
+    let raw_tls = chosen == plan::RAW_TLS;
+    let icmp = chosen == "icmp" || raw_tls;
     // SRTP, DTLS: FEC-UDP that looks like other traffic.
     let look_entry = plan::look_named(&chosen);
-    ensure!(!(icmp && ipv6_entry), "ICMP runs between IPv4 addresses");
+    ensure!(!(icmp && ipv6_entry), "{} runs between IPv4 addresses", chosen.to_uppercase());
     let transport = match mux {
         Some(carrier) => carrier,
         None if game_entry || look_entry.is_some() => Transport::FecUdp,
@@ -181,7 +184,14 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
     };
     let real_ip = |key: &str, whose: &str| -> Result<std::net::Ipv4Addr> {
         text(key).parse().ok().filter(|ip: &std::net::Ipv4Addr| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast())
-            .with_context(|| format!("ICMP needs the {whose} server's IPv4 address"))
+            .with_context(|| format!("{} needs the {whose} server's IPv4 address", chosen.to_uppercase()))
+    };
+    let hello = if raw_tls {
+        let site = text("hello").to_ascii_lowercase();
+        plan::check_sni(&site).context("RAW-TLS needs the site name its packets show")?;
+        Some(site)
+    } else {
+        None
     };
     let raw_ends = if icmp { Some((real_ip("iran_address", "Iran")?, real_ip("foreign_address", "foreign")?)) } else { None };
     let direction = match text("direction").as_str() {
@@ -403,7 +413,7 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
             // Each end sends from the address the other one was given. Where that is not an address of
             // the server itself (behind NAT), the server drops it when it saves the tunnel.
             let (own, peer_ip) = if side == Side::Iran { (iran, foreign) } else { (foreign, iran) };
-            plan.raw = Some(plan::RawPlan { profile: "icmp".into(), peer_ip, ip_mode: plan::IpMode::Normal, interface: None, local_ip: Some(own), mirage: None });
+            plan.raw = Some(plan::RawPlan { profile: if raw_tls { "tcp" } else { "icmp" }.into(), peer_ip, ip_mode: plan::IpMode::Normal, interface: None, local_ip: Some(own), tls_hello: hello.clone(), mirage: None });
         }
         if let Some(domain) = &cdn {
             // The listening end is the CDN's origin: the CDN comes to its tunnel port.
@@ -454,9 +464,33 @@ fn build_with_key(form: &Value, key: String) -> Result<Built> {
     Ok(Built { iran, foreign, listening })
 }
 
+/// Both ends with the preset the form names (`preset`), each sized to its own server. No name
+/// leaves them as they are, and so do the MUX entries, which are a set-up of their own. A number
+/// of connections the user typed (`pool`) wins over the preset's.
+pub fn with_preset(mut built: Built, form: &Value, iran: Capacity, foreign: Capacity) -> Result<Built> {
+    let word = form["preset"].as_str().unwrap_or("").trim();
+    let carrier = |key: &str| form[key].as_str().is_some_and(|name| plan::mux_transport(name.trim()).is_some());
+    if word.is_empty() || carrier("transport") || (form["transport"] == "ipv6" && carrier("ipv6_transport")) {
+        return Ok(built);
+    }
+    let preset = Preset::from_id(word).with_context(|| format!("unknown preset {word}"))?;
+    let pool = form["pool"].as_u64().filter(|_| !form["carriers"].is_array());
+    for (end, capacity) in [(&mut built.iran, iran), (&mut built.foreign, foreign)] {
+        // Only the end that connects has a number of connections, and not on every transport.
+        let pooled = presets::outcome(end, preset, capacity)?.pool.is_some();
+        *end = presets::apply(end, preset, capacity)?;
+        if let Some(pool) = pool.filter(|_| pooled) {
+            let key = if end["paths"][0].is_object() { "paths" } else { "listeners" };
+            end[key][0]["connection_pool"] = json!(pool);
+        }
+        plan::check(end)?;
+    }
+    Ok(built)
+}
+
 /// Whether a configuration is one the dashboard may create (what `build` makes): an agent refuses
 /// anything else, so a hub can never install a TUN tunnel on it, nor a raw one other than ICMP
-/// between the two servers' own addresses.
+/// or RAW-TLS between the two servers' own addresses.
 pub fn creatable(config: &Value) -> Result<()> {
     ensure!(config.get("tun").is_none_or(Value::is_null), "TUN tunnels are set up in the terminal manager");
     let entries = config["listeners"]
@@ -472,7 +506,7 @@ pub fn creatable(config: &Value) -> Result<()> {
     for entry in entries {
         let transport = entry["transport"].as_str().unwrap_or("tcp");
         let raw = entry.get("raw").filter(|raw| !raw.is_null());
-        if transport == "fec-raw" && raw.is_some_and(plain_icmp) {
+        if transport == "fec-raw" && raw.is_some_and(plain_raw) {
             continue;
         }
         ensure!(TRANSPORTS.contains(&transport), "{transport} tunnels are set up in the terminal manager");
@@ -503,10 +537,21 @@ pub fn with_own_address(config: &Value, own: &[std::net::IpAddr]) -> Value {
     config
 }
 
-/// The raw options of the ICMP entry and nothing more: no other packet type, interface or address.
-fn plain_icmp(raw: &Value) -> bool {
-    raw["profile"] == "icmp"
-        && raw.as_object().is_some_and(|raw| raw.keys().all(|key| ["profile", "peer_ip", "local_ip", "l4_port", "source_port"].contains(&key.as_str())))
+/// The port of a RAW-TLS tunnel.
+pub fn raw_tls_port(config: &Value) -> Option<u16> {
+    let raw = ["listeners", "paths"].iter().map(|key| &config[*key][0]["raw"]).find(|raw| raw["tls_hello"].is_string())?;
+    raw["l4_port"].as_u64().and_then(|port| u16::try_from(port).ok())
+}
+
+/// The raw options of the ICMP and RAW-TLS entries and nothing more: no other packet type,
+/// interface or address.
+fn plain_raw(raw: &Value) -> bool {
+    let known: &[&str] = match (raw["profile"].as_str(), raw["tls_hello"].is_string()) {
+        (Some("icmp"), false) => &["profile", "peer_ip", "local_ip", "l4_port", "source_port"],
+        (Some("tcp"), true) => &["profile", "peer_ip", "local_ip", "l4_port", "source_port", "tls_hello"],
+        _ => return false,
+    };
+    raw.as_object().is_some_and(|raw| raw.keys().all(|key| known.contains(&key.as_str())))
 }
 
 #[cfg(test)]
@@ -561,6 +606,55 @@ mod tests {
         let mut backup = form("tcp", "reverse");
         backup["carriers"] = json!([{"transport": "tcp"}, {"transport": "reality", "tunnel_port": 8443}]);
         assert!(build_failover(&backup).is_err());
+    }
+
+    #[test]
+    fn a_new_tunnel_gets_the_preset_on_both_ends_sized_for_each_server() {
+        let (small, big) = (Capacity { memory_mb: 2048, cores: 2 }, Capacity { memory_mb: 8192, cores: 8 });
+        let mut names: Vec<&str> = TRANSPORTS.to_vec();
+        names.extend(["srtp", "dtls"]);
+        for name in names {
+            for direction in ["reverse", "direct"] {
+                for preset in Preset::ALL {
+                    let mut f = form(name, direction);
+                    if name == "reality" { f["site"] = json!("www.example.com"); }
+                    f["preset"] = json!(preset.id());
+                    let built = with_preset(build(&f).unwrap(), &f, small, big).unwrap_or_else(|e| panic!("{name} {direction} {preset:?}: {e:#}"));
+                    for (end, capacity) in [(&built.iran, small), (&built.foreign, big)] {
+                        assert!(presets::outcome(end, preset, capacity).unwrap().active(), "{name} {direction} {preset:?}");
+                        creatable(end).unwrap();
+                    }
+                }
+            }
+        }
+        let mut f = form("tcp", "reverse");
+        f["preset"] = json!("max-capacity");
+        let built = with_preset(build(&f).unwrap(), &f, small, big).unwrap();
+        assert_eq!((&built.iran["memory_budget_mb"], &built.foreign["memory_budget_mb"]), (&json!(1024), &json!(4096)));
+        // The number of connections the user typed wins, on the end that connects only.
+        f["pool"] = json!(3);
+        let built = with_preset(build(&f).unwrap(), &f, small, big).unwrap();
+        assert_eq!(built.foreign["paths"][0]["connection_pool"], 3);
+        assert!(built.iran["listeners"][0]["connection_pool"].is_null());
+        f["preset"] = json!("fastest");
+        assert!(with_preset(build(&f).unwrap(), &f, small, big).is_err());
+        // Without a preset, and for a MUX entry, both ends stay as they were built.
+        for (name, preset) in [("tcp", Value::Null), ("tcpmux", json!("gaming"))] {
+            let mut f = form(name, "reverse");
+            f["preset"] = preset;
+            let before = build(&f).unwrap();
+            let (iran, foreign) = (before.iran.clone(), before.foreign.clone());
+            let after = with_preset(before, &f, small, big).unwrap();
+            assert_eq!((after.iran, after.foreign), (iran, foreign));
+        }
+        // Failover: the tunnel's limits on both ends.
+        let mut f = form("tcp", "reverse");
+        f.as_object_mut().unwrap().remove("transport");
+        f["carriers"] = json!([{"transport": "tcp", "tunnel_port": 7001}, {"transport": "wss", "tunnel_port": 7002}]);
+        f["preset"] = json!("max-capacity");
+        let built = with_preset(build_failover(&f).unwrap(), &f, small, big).unwrap();
+        assert_eq!((&built.iran["memory_budget_mb"], &built.foreign["memory_budget_mb"]), (&json!(1024), &json!(4096)));
+        creatable(&built.iran).unwrap();
     }
 
     #[test]
@@ -637,6 +731,32 @@ mod tests {
         let mut odd = form("fec-udp", "reverse");
         odd["lookalike"] = json!("quic");
         assert!(build(&odd).is_err());
+    }
+
+    #[test]
+    fn raw_tls_shows_the_same_site_on_both_ends() {
+        let mut f = form("raw-tls", "reverse");
+        f["iran_address"] = json!("203.0.113.7");
+        f["foreign_address"] = json!("198.51.100.9");
+        f["tunnel_port"] = json!(443);
+        assert!(build(&f).unwrap_err().to_string().contains("site name"));
+        f["hello"] = json!("WWW.Example.com");
+        let built = build(&f).unwrap();
+        for (end, key) in [(&built.iran, "listeners"), (&built.foreign, "paths")] {
+            let raw = &end[key][0]["raw"];
+            assert_eq!((&raw["profile"], &raw["tls_hello"], &raw["l4_port"]), (&json!("tcp"), &json!("www.example.com"), &json!(443)));
+            assert_eq!((plan::shown_name(end).as_str(), raw_tls_port(end)), ("raw-tls", Some(443)));
+            creatable(end).unwrap();
+            // Without the look it is a plain raw TCP tunnel, which the dashboard does not create.
+            let mut plain = (*end).clone();
+            plain[key][0]["raw"].as_object_mut().unwrap().remove("tls_hello");
+            assert!(creatable(&plain).is_err());
+            // The system must not answer the packets: the same rules as any raw TCP tunnel.
+            let config = plan::check(end).unwrap();
+            assert_eq!(crate::manager::rawfw::rules(&crate::manager::rawfw::endpoints(&config).unwrap(), "t").len(), 2);
+        }
+        f["hello"] = json!("not a name");
+        assert!(build(&f).is_err());
     }
 
     #[test]

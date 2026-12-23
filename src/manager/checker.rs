@@ -394,7 +394,11 @@ fn choose_tune(iran_ip: IpAddr, foreign_ip: IpAddr, suggested: Vec<Transport>) -
 }
 
 /// REALITY cases need the website they stand in for. Both servers listen in turn, so both must reach it.
+/// RAW-TLS cases show a site name.
 fn ask_site(options: &mut Options) -> Result<()> {
+    if options.cases().iter().any(|case| case.variant == checker::Variant::RawTls) {
+        options.hello_site = wizard::ask_raw_tls_site(Some(options.shown_site()))?;
+    }
     if options.transports.contains(&Transport::Reality) {
         let current = Some(options.reality_site.clone()).filter(|site| !site.is_empty());
         (options.reality_site, options.reality_address) = wizard::ask_reality_site(current.as_deref(), true)?;
@@ -761,9 +765,9 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
     if find && any_parallax {
         rows.push((Pick::ParallaxPacket, format!("Parallax packet mode {}", ui::dim("also check Parallax with lanes and error correction")), options.parallax_packet));
     }
-    let any_fec_udp = chosen_has(|t| t == Transport::FecUdp);
-    if find && any_fec_udp {
-        rows.push((Pick::Lookalikes, format!("UDP lookalikes     {}", ui::dim("also check fec-udp looking like a call (SRTP) and like DTLS")), options.lookalikes));
+    let any_look = chosen_has(|t| matches!(t, Transport::FecUdp | Transport::FecRaw));
+    if find && any_look {
+        rows.push((Pick::Lookalikes, format!("Lookalikes         {}", ui::dim("also check fec-udp looking like a call (SRTP) and DTLS, and fec-raw like TLS (RAW-TLS)")), options.lookalikes));
     }
     let items: Vec<String> = rows.iter().map(|(_, label, _)| label.clone()).collect();
     let defaults: Vec<bool> = rows.iter().map(|(_, _, on)| *on).collect();
@@ -815,7 +819,7 @@ fn custom_into(options: &mut Options, iran_ip: IpAddr, foreign_ip: IpAddr) -> Re
         options.also_fragment = has(Pick::TunFragment);
         options.parallax_packet = !any_parallax || has(Pick::ParallaxPacket);
         options.also_game = has(Pick::Game);
-        options.lookalikes = !any_fec_udp || has(Pick::Lookalikes);
+        options.lookalikes = !any_look || has(Pick::Lookalikes);
     } else {
         ui::note("A tune check runs every option each transport has; rounds repeat every case so one noisy run does not decide.");
         options.rounds = ask_number("Rounds of every case", u64::from(options.rounds), 1..=3)? as u8;
@@ -1617,6 +1621,7 @@ fn create_from(store: &Store, report: &Report, me: Side, case: &CaseResult) -> R
             tested:Some(case.spec),
             reality_site: Some(report.options.reality_site.clone()).filter(|site| !site.is_empty()),
             reality_address: report.options.reality_address,
+            hello_site: (case.spec.variant == checker::Variant::RawTls).then(|| report.options.shown_site().to_string()),
         }),
     )?;
     Ok(())

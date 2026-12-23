@@ -120,6 +120,8 @@ fn carrier_of(config: &Value, scope: &Scope) -> Value {
         "tls_fragment": tls.then(|| entry["tls_fragment"]["enabled"].as_bool().unwrap_or(false)),
         // REALITY: the website it stands in for. The dashboard changes it on both ends.
         "site": entry["reality"]["site"].as_str(),
+        // RAW-TLS: the site name its packets show. The dashboard changes it on both ends.
+        "hello": entry["raw"]["tls_hello"].as_str(),
         // Only the listening end looks the website up.
         "site_address": (scope.transport == Transport::Reality && !scope.dials()).then(|| entry["reality"]["address"].as_str().unwrap_or("")),
         "sni": (tls && plan::sni_is_free(entry, scope.transport)).then(|| entry["server_name"].as_str().unwrap_or("")),
@@ -199,7 +201,7 @@ fn iran_address(config: &Value) -> Option<String> {
 }
 
 /// Applies `{"parallax_mode", "pool", "speed", "tls_profile", "tls_fragment", "sni", "site",
-/// "site_address"}` (each optional).
+/// "site_address", "hello"}` (each optional).
 /// A choice this tunnel does not have is refused. Values of the old Parallax mode or of TLS
 /// fragmentation that no longer apply are removed, as the terminal manager does when it saves.
 fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
@@ -286,6 +288,12 @@ fn apply_carrier(config: &mut Value, carrier: &Value) -> Result<()> {
         crate::reality_carrier::Options { site: site.clone(), address: None }.site()?;
         // An address belongs to the website it was set for.
         config[key][0]["reality"] = json!({"site": site});
+    }
+    if let Some(site) = carrier.get("hello").filter(|v| !v.is_null()) {
+        ensure!(has("hello"), "a shown site name belongs to RAW-TLS tunnels only");
+        let site = site.as_str().context("hello must be a site name")?.trim().to_ascii_lowercase();
+        plan::check_sni(&site)?;
+        config[key][0]["raw"]["tls_hello"] = json!(site);
     }
     if let Some(address) = carrier.get("site_address").filter(|v| !v.is_null()) {
         ensure!(has("site_address"), "the website's address belongs to the listening end of a REALITY tunnel");

@@ -35,6 +35,29 @@ pub struct RawSocket {
     /// The receive buffer, kept between calls (it is 64 KiB, and a call is made per datagram).
     frame: std::sync::Mutex<Option<Vec<u8>>>,
     hopping: Option<std::sync::Mutex<crate::port_hop::State>>,
+    /// The TLS connection these packets look like (`raw.tls_hello`).
+    tls: Option<std::sync::Mutex<crate::raw_tls::Stream>>,
+}
+
+impl Drop for RawSocket {
+    /// Ends the connection RAW-TLS packets belong to, as a program that stops does.
+    fn drop(&mut self) {
+        let Some(tls) = &self.tls else { return };
+        let Some(frame) = tls.lock().unwrap_or_else(|e| e.into_inner()).close(&self.packet) else { return };
+        let address = link_address(self.interface_index, self.packet.destination_mac);
+        // SAFETY: the frame and the address are valid for the call; the descriptor is still open.
+        // It does not block, and nothing can be done about a failure here.
+        unsafe {
+            libc::sendto(
+                self.fd.get_ref().as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+                0,
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            );
+        }
+    }
 }
 
 /// A receive buffer on loan; it goes back to the socket when dropped, also when the receiving
@@ -252,7 +275,15 @@ impl RawSocket {
                 _=>{}
             }
         }
-        Ok(Self {
+        let tls = match &options.tls_hello {
+            Some(site) => {
+                let key = options.tls_hello_key.as_ref().context("raw.tls_hello requires tunnel_key")?;
+                let hello = if server { Vec::new() } else { crate::raw_tls::browser_hello(site).await? };
+                Some(std::sync::Mutex::new(crate::raw_tls::Stream::new(key, server, hello, mtu, options.source_port)?))
+            }
+            None => None,
+        };
+        let socket = Self {
             fd,
             interface_index,
             packet,
@@ -269,7 +300,41 @@ impl RawSocket {
             expected_source,
             frame: std::sync::Mutex::new(None),
             hopping,
-        })
+            tls,
+        };
+        if socket.tls.is_some() && !server {
+            socket.open_tls().await?;
+        }
+        Ok(socket)
+    }
+
+    /// The dialing side opens the connection its packets then belong to.
+    async fn open_tls(&self) -> Result<()> {
+        let Some(tls) = &self.tls else { return Ok(()) };
+        let stream = || tls.lock().unwrap_or_else(|e| e.into_inner());
+        let opening = async {
+            let mut buffer = [0; 1];
+            while !stream().is_open() {
+                let frames = stream().opening(&self.packet);
+                self.send_frames(frames).await?;
+                // Answers are handled where every packet is received; none of them is the tunnel's yet.
+                let _ = time::timeout(crate::raw_tls::STEP, async { while !stream().is_open() { self.recv_step(&mut buffer).await?; } io::Result::Ok(()) }).await;
+            }
+            anyhow::Ok(())
+        };
+        time::timeout(crate::raw_tls::OPENING, opening).await.ok().context(
+            "the other server did not answer the TLS opening: both servers need the same raw.tls_hello and tunnel key, and the raw firewall rules must be on",
+        )?
+    }
+
+    async fn send_frames(&self, frames: Vec<Vec<u8>>) -> io::Result<()> {
+        for frame in frames {
+            match send_frame(&self.fd, self.interface_index, self.packet.destination_mac, &frame).await {
+                Err(error) if !is_transient_send_error(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -282,6 +347,9 @@ impl RawSocket {
         self.peer
     }
     pub fn max_payload(&self) -> usize {
+        if self.tls.is_some() {
+            return self.mtu.saturating_sub(raw_packet::IPV4_HEADER + crate::raw_tls::TCP_HEADER + crate::raw_tls::OVERHEAD);
+        }
         let shaping=self.mirage_options.as_ref().map_or(0,|spec|usize::from(spec.padding_max)+if spec.padding_max>0{2}else{0}+if spec.fake_tls{5}else{0});
         self.mtu.saturating_sub(20 + self.packet.header_len().max(self.receive_packet.header_len()) + if self.hopping.is_some(){crate::port_hop::OVERHEAD}else{0}+if self.envelope.is_some(){crate::spoof::ENVELOPE_OVERHEAD}else{0}+shaping+if self.repair_tx.is_some(){crate::spoof_fec::OVERHEAD}else{0})
     }
@@ -303,6 +371,11 @@ impl RawSocket {
         Ok(payload.len())
     }
     async fn send_packet(&self,payload:&[u8])->io::Result<usize>{
+        if let Some(tls) = &self.tls {
+            let frame = tls.lock().unwrap_or_else(|e| e.into_inner()).seal(&self.packet, payload);
+            self.send_frames(vec![frame]).await?;
+            return Ok(payload.len());
+        }
         let mut packet=self.packet.clone();
         let sequence=self.sequence.fetch_add(1,Ordering::Relaxed);
         if !self.source_pool.is_empty(){packet.source_ip=self.source_pool[sequence as usize%self.source_pool.len()];}
@@ -348,6 +421,13 @@ impl RawSocket {
     }
 
     pub async fn recv(&self, payload: &mut [u8]) -> io::Result<usize> {
+        self.receive(payload, false).await
+    }
+    /// As `recv`, and also returns when a step of the TLS opening was answered.
+    async fn recv_step(&self, payload: &mut [u8]) -> io::Result<usize> {
+        self.receive(payload, true).await
+    }
+    async fn receive(&self, payload: &mut [u8], one: bool) -> io::Result<usize> {
         if let Some(packet)=self.repaired.lock().unwrap_or_else(|e|e.into_inner()).pop_front(){if packet.len()<=payload.len(){payload[..packet.len()].copy_from_slice(&packet);return Ok(packet.len());}}
         let mut lent = LentFrame {
             home: &self.frame,
@@ -366,6 +446,32 @@ impl RawSocket {
                 continue;
             }
             if !raw_packet::source_matches(&frame[..length], self.expected_source) {
+                continue;
+            }
+            if let Some(tls) = &self.tls {
+                let Ok(body) = raw_packet::tcp_body(&self.receive_packet, &frame[..length]) else { continue };
+                let received = tls.lock().unwrap_or_else(|e| e.into_inner()).receive(&self.packet, body);
+                match received {
+                    crate::raw_tls::Received::Packets(mut packets) => {
+                        packets.retain(|packet| packet.len() <= payload.len());
+                        let mut packets = packets.into_iter();
+                        if let Some(first) = packets.next() {
+                            self.repaired.lock().unwrap_or_else(|e| e.into_inner()).extend(packets);
+                            payload[..first.len()].copy_from_slice(&first);
+                            return Ok(first.len());
+                        }
+                    }
+                    crate::raw_tls::Received::Answer(frames) => {
+                        if let Err(error) = self.send_frames(frames).await {
+                            tracing::warn!(%error, "could not send the answer of the TLS opening");
+                            return Err(error);
+                        }
+                        if one {
+                            return Ok(0);
+                        }
+                    }
+                    crate::raw_tls::Received::Nothing => {}
+                }
                 continue;
             }
             if !self.receive_sources.is_empty() {
@@ -485,7 +591,7 @@ fn kernel_filter_program(
         code: RET,
         jt: 0,
         jf: 0,
-        k: 65_535,
+        k: 0x4_0000, // joined segments with their Ethernet header can pass 65,535 bytes
     });
     program
 }

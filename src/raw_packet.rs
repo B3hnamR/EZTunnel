@@ -1,6 +1,6 @@
 //! IPv4 outer packet layouts for the raw carriers. Payload protection belongs
 //! to the caller; these routines never contact a remote service or use a shared secret.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
@@ -134,6 +134,12 @@ pub struct RawOptions {
     /// the tested servers passes echo replies from Iran only when their id matches a recent request.
     #[serde(skip)]
     pub icmp_id_mirror: bool,
+    /// FEC-RAW with the `tcp` profile: the site name of the TLS connection the packets look like
+    /// (see `raw_tls`). The same on both servers; needs tunnel_key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_hello: Option<String>,
+    #[serde(skip)]
+    pub tls_hello_key: Option<crate::raw_tls::Key>,
 }
 
 impl Default for RawOptions {
@@ -157,6 +163,8 @@ impl Default for RawOptions {
             tcp_flags: "pa".into(),
             kernel_filter: true,
             icmp_id_mirror: false,
+            tls_hello: None,
+            tls_hello_key: None,
         }
     }
 }
@@ -222,6 +230,15 @@ impl RawOptions {
             !self.proto58_enabled() || (self.spoof_src_ip.is_none() && self.spoof_dst_ip.is_none()),
             "proto58 mode and IP spoofing cannot be combined"
         );
+        if let Some(site) = &self.tls_hello {
+            ensure!(
+                self.profile == RawProfile::Tcp && !self.proto58_mode && self.mirage.is_none() && !self.hopping.enabled,
+                "raw.tls_hello needs the tcp profile, without proto58, Mirage or raw hopping"
+            );
+            ensure!(self.tcp_flags == "pa", "raw.tls_hello sets the TCP flags itself; leave tcp_flags out");
+            crate::reality_carrier::Options { site: site.clone(), address: None }.site().context("raw.tls_hello must be a site name such as www.example.com")?;
+            ensure!(!site.contains(':'), "raw.tls_hello is a name without a port");
+        }
         Ok(())
     }
 }
@@ -431,9 +448,64 @@ pub fn encode(options: &PacketOptions, payload: &[u8], sequence: u32) -> Result<
     Ok(frame)
 }
 
+/// One segment of a TCP connection with timestamps, as Linux sends them: the opening ones (SYN) with
+/// the options that belong there, among them `mss`. `(seq, ack)`: the numbers; `times`: this side's
+/// clock and the other side's last one.
+pub fn tcp_segment(options: &PacketOptions, ip_id: u16, (seq, ack): (u32, u32), flags: u8, times: (u32, u32), mss: u16, payload: &[u8]) -> Vec<u8> {
+    let opening = flags & 2 != 0;
+    let header = if opening { 40 } else { 32 };
+    let ip_length = IPV4_HEADER + header + payload.len();
+    let mut frame = vec![0; ETHERNET_HEADER + ip_length];
+    frame[..6].copy_from_slice(&options.destination_mac);
+    frame[6..12].copy_from_slice(&options.source_mac);
+    frame[12..14].copy_from_slice(&[8, 0]);
+    let ip = &mut frame[14..34];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    ip[6] = 0x40; // TCP finds the packet size itself, so it forbids fragments
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&options.source_ip.octets());
+    ip[16..20].copy_from_slice(&options.destination_ip.octets());
+    let sum = checksum(ip);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    let body = &mut frame[34..];
+    body[..2].copy_from_slice(&options.source_port.to_be_bytes());
+    body[2..4].copy_from_slice(&options.destination_port.to_be_bytes());
+    body[4..8].copy_from_slice(&seq.to_be_bytes());
+    body[8..12].copy_from_slice(&ack.to_be_bytes());
+    body[12] = (header as u8 / 4) << 4;
+    body[13] = flags;
+    // Scaled by 128 after the opening: 3 MB, as a busy connection grows to. A firewall that
+    // follows connections drops what is outside it.
+    let window: u16 = if opening { 64_240 } else { 24_576 };
+    body[14..16].copy_from_slice(&window.to_be_bytes());
+    let at = if opening {
+        body[20..28].copy_from_slice(&[2, 4, 0, 0, 4, 2, 8, 10]);
+        body[22..24].copy_from_slice(&mss.to_be_bytes());
+        body[36..40].copy_from_slice(&[1, 3, 3, 7]);
+        28
+    } else {
+        body[20..24].copy_from_slice(&[1, 1, 8, 10]);
+        24
+    };
+    body[at..at + 4].copy_from_slice(&times.0.to_be_bytes());
+    body[at + 4..at + 8].copy_from_slice(&times.1.to_be_bytes());
+    body[header..].copy_from_slice(payload);
+    let sum = transport_checksum(options.source_ip, options.destination_ip, 6, body);
+    body[16..18].copy_from_slice(&sum.to_be_bytes());
+    frame
+}
+
 /// Validates lengths and checksums before returning a borrowed datagram payload.
 /// Ethernet padding is excluded using IPv4's total length.
 pub fn decode<'a>(options: &PacketOptions, frame: &'a [u8]) -> Result<&'a [u8]> {
+    decode_with(options, frame, true)
+}
+
+/// `sums`: whether a TCP segment needs a right checksum.
+fn decode_with<'a>(options: &PacketOptions, frame: &'a [u8], sums: bool) -> Result<&'a [u8]> {
     ensure!(
         frame.len() >= 34 && frame[12..14] == [8, 0],
         "not Ethernet IPv4"
@@ -485,7 +557,7 @@ pub fn decode<'a>(options: &PacketOptions, frame: &'a [u8]) -> Result<&'a [u8]> 
             let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
             let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
             ensure!(
-                transport_checksum(src, dst, 6, body) == 0,
+                !sums || transport_checksum(src, dst, 6, body) == 0,
                 "TCP checksum mismatch"
             );
             offset
@@ -602,6 +674,28 @@ pub fn decode<'a>(options: &PacketOptions, frame: &'a [u8]) -> Result<&'a [u8]> 
         }
     };
     Ok(&body[header..])
+}
+
+/// The TCP segment of `frame`, from its header on, when it is a whole one from or to the listening
+/// side's port. The dialing side's port is for the caller to check: it is another one each time.
+/// Its checksum is not looked at: a network card or the kernel joins the segments of a connection
+/// that arrive together (GRO) and leaves the checksum of the joined one unfinished. The caller has
+/// a check of its own for what is inside.
+pub fn tcp_body<'a>(options: &PacketOptions, frame: &'a [u8]) -> Result<&'a [u8]> {
+    ensure!(frame.len() >= ETHERNET_HEADER + IPV4_HEADER, "truncated IPv4 packet");
+    let ip = &frame[ETHERNET_HEADER..];
+    let start = usize::from(ip[0] & 15) * 4;
+    let ports = ip.get(start..start + 4).context("truncated TCP header")?;
+    let mut options = options.clone();
+    if options.server {
+        options.destination_port = u16::from_be_bytes([ports[0], ports[1]]);
+    } else {
+        options.source_port = u16::from_be_bytes([ports[2], ports[3]]);
+    }
+    let payload = decode_with(&options, frame, false)?;
+    let end = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    debug_assert!(payload.len() <= end - start);
+    Ok(&ip[start..end])
 }
 
 /// True when the frame's IPv4 source address is the expected one. `None` accepts any source;

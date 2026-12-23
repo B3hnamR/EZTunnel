@@ -18,16 +18,20 @@ pub const FRAMES_PER_MIB: usize = 64;
 
 /// A cap on the memory the flow-control windows of all user connections may use.
 ///
-/// Every connection starts with a small window. The receiving side then opens it wider so that
-/// one connection can fill a long link, and a slow user can leave that whole window queued in
-/// memory. Without a cap, hundreds of slow users on a small server would use gigabytes. The
-/// budget counts only the extra frames beyond the initial window: a connection that finds the
-/// budget used up simply keeps its small window and so a lower speed on long links, and gets the
-/// frames back for the next connection when it ends. Nothing changes on the wire, because the
+/// Every connection starts with a small window. The receiving side opens it wider while the
+/// connection keeps using it (`engine::receive_window`), so that one connection can fill a long
+/// link, and a slow user can leave that whole window queued in memory. Without a cap, hundreds of
+/// slow users on a small server would use gigabytes. The budget counts only the extra frames
+/// beyond the initial window: a connection that finds the budget used up keeps the window it has
+/// and so a lower speed on long links. Frames come back when a connection ends or goes idle. Nothing changes on the wire, because the
 /// receiver alone decides how many credits it hands out.
 pub struct WindowBudget {
     limit: AtomicUsize,
     used: AtomicUsize,
+    /// Frames connections still hold credit for but could not pay when they became active again.
+    owed: AtomicUsize,
+    /// Connections moving enough data to need more than their first window.
+    busy: AtomicUsize,
 }
 
 impl Default for WindowBudget {
@@ -37,6 +41,8 @@ impl Default for WindowBudget {
         Self {
             limit: AtomicUsize::new(usize::MAX),
             used: AtomicUsize::new(0),
+            owed: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
         }
     }
 }
@@ -77,6 +83,38 @@ impl WindowBudget {
                 Ok(_) => return,
                 Err(now) => used = now,
             }
+        }
+    }
+
+    /// Notes `frames` that are in use without being paid for. They may add up to the limit once
+    /// more; `false` (and nothing noted) beyond that.
+    pub fn owe(&self, frames: usize) -> bool {
+        if frames == 0 {
+            return true;
+        }
+        let limit = self.limit.load(Relaxed);
+        self.owed
+            .fetch_update(Relaxed, Relaxed, |owed| owed.checked_add(frames).filter(|sum| *sum <= limit))
+            .is_ok()
+    }
+
+    /// One connection more (or fewer) that needs more than its first window.
+    pub fn count_busy(&self, busy: bool) {
+        if busy {
+            self.busy.fetch_add(1, Relaxed);
+        } else {
+            self.busy.fetch_sub(1, Relaxed);
+        }
+    }
+
+    pub fn busy(&self) -> usize {
+        self.busy.load(Relaxed)
+    }
+
+    /// `frames` that were owed are no longer in use.
+    pub fn repaid(&self, frames: usize) {
+        if frames > 0 {
+            self.owed.fetch_sub(frames, Relaxed);
         }
     }
 

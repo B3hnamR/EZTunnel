@@ -166,6 +166,9 @@ impl TunnelKey {
     pub(crate) fn udp_look_key(&self) -> Zeroizing<[u8; 32]> {
         self.derive("udp lookalike v1 packets")
     }
+    pub(crate) fn raw_tls_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive("raw tls v1 records")
+    }
     pub(crate) fn mirage_key(&self)->Zeroizing<[u8;32]>{self.derive("Mirage v2 packet admission")}
 
     /// The certificate and key that a TLS listener presents and a TLS dialer pins.

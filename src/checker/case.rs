@@ -35,6 +35,8 @@ pub struct Setup {
     /// REALITY: the website.
     pub reality_site: String,
     pub reality_address: Option<IpAddr>,
+    /// RAW-TLS: the site name the packets show.
+    pub hello_site: String,
 }
 
 impl Setup {
@@ -108,7 +110,8 @@ impl Setup {
         }];
         plan.allowed = vec![target];
         match self.spec.variant {
-            Variant::Plain | Variant::Fragment => {}
+            // RAW-TLS is set with the raw options below.
+            Variant::Plain | Variant::Fragment | Variant::RawTls => {}
             Variant::BrowserTls => plan.tls_profile = crate::config::TlsProfile::Chrome,
             Variant::TlsFragment => plan.tls_fragment = true,
             Variant::Congestion => {
@@ -140,6 +143,7 @@ impl Setup {
                 ip_mode: IpMode::Normal,
                 interface: None,
                 local_ip: None,
+                tls_hello: (self.spec.variant == Variant::RawTls).then(|| self.hello_site.clone()),
                 mirage: None,
             };
             if self.spec.transport == Transport::Tun {
@@ -284,7 +288,7 @@ pub fn choose_port(spec: &CaseSpec, options: &Options, side: Side) -> Result<u16
     let chosen = |port: u16| -> Result<u16> {
         if free(port) { Ok(port) } else { bail!("port {port} (or the Game mode port after it) is in use on this server") }
     };
-    let web: &[u16] = if transport.uses_tls() {
+    let web: &[u16] = if transport.uses_tls() || spec.variant == Variant::RawTls {
         if options.tls_port != 0 {
             return chosen(options.tls_port);
         }
@@ -548,7 +552,29 @@ mod tests {
             udp: false,
             reality_site: "www.example.com".into(),
             reality_address: None,
+            hello_site: "www.example.com".into(),
         }
+    }
+
+    #[test]
+    fn a_raw_tls_case_shows_the_site_on_both_ends_and_takes_a_web_port() {
+        for side in [Side::Iran, Side::Foreign] {
+            let mut setup = setup(Transport::FecRaw, None, side);
+            let plain = setup.config().unwrap();
+            setup.spec.variant = Variant::RawTls;
+            let value = setup.config().unwrap();
+            plan::check(&value).unwrap();
+            let key = if side == Side::Iran { "listeners" } else { "paths" };
+            assert_eq!(value[key][0]["raw"]["tls_hello"], "www.example.com");
+            assert_eq!(value[key][0]["raw"]["profile"], "tcp");
+            assert_eq!(plan::shown_name(&value), "raw-tls");
+            assert!(plain[key][0]["raw"]["tls_hello"].is_null());
+        }
+        let options = Options { tls_port: 30_443, port: 30_500, ..Options::default() };
+        let mut spec = setup(Transport::FecRaw, None, Side::Iran).spec;
+        assert_eq!(choose_port(&spec, &options, Side::Iran).unwrap(), 30_500);
+        spec.variant = Variant::RawTls;
+        assert_eq!(choose_port(&spec, &options, Side::Iran).unwrap(), 30_443);
     }
 
     #[test]

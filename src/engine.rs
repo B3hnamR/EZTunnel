@@ -7,7 +7,7 @@ use crate::{
     transport::{self, SecureConnection},
     wire::{DATA_SIZE, Frame, StreamKind},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -29,6 +29,8 @@ mod control;
 mod failover;
 mod live_ports;
 mod quality;
+mod receive_window;
+mod send_queue;
 mod socks_udp;
 
 /// Frames a sender may have in flight on a new stream before the receiver says more. Part of
@@ -47,6 +49,9 @@ const UDP_WINDOW: usize = 1024;
 /// round trip (about 2,800 datagrams per second at 90 ms) or they were dropped. Each queued
 /// datagram is paid for from the memory budget, so the longer queue cannot outgrow it.
 const UDP_QUEUE: usize = 256;
+/// Most of a UDP conversation's window that is paid from the memory budget (frames): datagrams
+/// are small, and a large `stream_window` for downloads must not make them expensive.
+const UDP_PAID: usize = 128;
 
 /// The queue of one UDP conversation waiting to go into the tunnel.
 fn udp_queue(tuning: &Tuning) -> usize {
@@ -183,7 +188,7 @@ impl Drop for Reservation {
 }
 
 struct Session {
-    tx: mpsc::Sender<Frame>,
+    tx: send_queue::SendQueue,
     control: mpsc::Sender<Frame>,
     closed: watch::Sender<bool>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
@@ -214,6 +219,7 @@ struct Session {
     slow_mark: AtomicU64,
     slow_strikes: AtomicU32,
     quality: Mutex<quality::Quality>,
+    best_rtt: receive_window::BestRtt,
     /// Counters failover judges a carrier by (see `failover`).
     counts: SessionCounts,
 }
@@ -448,18 +454,16 @@ impl Session {
     async fn send(&self, frame: Frame) -> Result<()> {
         // EOF/Close/Open stay ordered behind stream data. Only out-of-band
         // credit and heartbeat frames may overtake queued data.
-        let sender = if matches!(
+        let sent = if matches!(
             frame,
             Frame::Credit { .. } | Frame::Ping { .. } | Frame::Pong { .. }
         ) {
-            &self.control
+            self.control.send(frame).await.is_ok()
         } else {
-            &self.tx
+            self.tx.send(frame).await.is_ok()
         };
-        sender
-            .send(frame)
-            .await
-            .map_err(|_| anyhow!("tunnel disconnected"))
+        ensure!(sent, "tunnel disconnected");
+        Ok(())
     }
 
     async fn send_data(&self, id: u32, data: Vec<u8>) -> Result<()> {
@@ -492,26 +496,16 @@ impl Session {
         Ok(())
     }
 
-    /// Lets the sender of a stream have `window` frames in flight instead of the initial
-    /// `CREDITS`. Called once a stream is known at both ends. One stream's speed is at most
-    /// window × 16 KiB per round trip, so a larger window is faster on long links.
-    async fn open_window(&self, id: u32) -> Result<()> {
-        self.open_window_for(id, false).await
-    }
-
-    /// `open_window` for a UDP conversation. A datagram uses a whole frame of credit however
-    /// small it is, so a window sized for bytes (`stream_window`) would cap small datagrams at a
-    /// few hundred per second. The conversation gets `UDP_WINDOW` instead, at the memory cost of
-    /// an ordinary stream: its queue keeps the ordinary size and a datagram that does not fit is
-    /// dropped (see `deliver`), so the wider window never holds more memory.
+    /// Opens the window of a UDP conversation (TCP connections: `ReceiveWindow`). A datagram uses
+    /// a whole frame of credit however small it is, so a window sized for bytes (`stream_window`)
+    /// would cap small datagrams at a few hundred per second. The conversation gets `UDP_WINDOW`
+    /// instead, at the memory cost of a fixed 128-frame window at most: its queue keeps the
+    /// ordinary size and a datagram that does not fit is dropped (see `deliver`), so the wider
+    /// window never holds more memory.
     async fn open_datagram_window(&self, id: u32) -> Result<()> {
-        self.open_window_for(id, true).await
-    }
-
-    async fn open_window_for(&self, id: u32, datagram: bool) -> Result<()> {
         // The wider window is what a slow user can leave queued in memory, so it is paid for
         // from the shared budget. When the budget is used up the stream keeps its initial window.
-        let wanted = self.window.saturating_sub(CREDITS);
+        let wanted = self.window.min(UDP_PAID).saturating_sub(CREDITS);
         let reserved = self.stats.window_budget.reserve(wanted);
         {
             let mut streams = self
@@ -520,7 +514,7 @@ impl Session {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match streams.get_mut(&id) {
                 Some(entry) => {
-                    entry.datagram = datagram;
+                    entry.datagram = true;
                     if reserved > 0 {
                         entry.reservation = Some(Reservation {
                             stats: self.stats.clone(),
@@ -535,7 +529,7 @@ impl Session {
                 }
             }
         }
-        let mut extra = if datagram && reserved == wanted {
+        let mut extra = if reserved == wanted {
             UDP_WINDOW.max(self.window) - CREDITS
         } else {
             reserved
@@ -560,6 +554,7 @@ impl Session {
             .remove(&id)
         {
             entry.credits.close();
+            self.tx.forget(id);
             self.stats.streams.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -1640,7 +1635,7 @@ async fn session_body(
     let waiting_since = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (mut reader, mut writer) = connection.split();
     let session_queue = config.queues.session_frames;
-    let (tx, mut outgoing) = mpsc::channel(session_queue);
+    let (tx, mut outgoing) = send_queue::channel(session_queue);
     let (control, mut controls) = mpsc::channel(session_queue);
     let (closed, _) = watch::channel(false);
     let session = Arc::new(Session {
@@ -1663,6 +1658,7 @@ async fn session_body(
         slow_mark: AtomicU64::new(0),
         slow_strikes: AtomicU32::new(0),
         quality: Mutex::new(quality::Quality::default()),
+        best_rtt: receive_window::BestRtt::default(),
         counts: SessionCounts::default(),
     });
     stats.sessions.fetch_add(1, Ordering::Relaxed);
@@ -1791,6 +1787,7 @@ async fn session_body(
                                 }
                                 session.counts.answers.fetch_add(1, Ordering::Relaxed);
                                 session.stats.record_rtt(ping.sent_at.elapsed());
+                                session.best_rtt.observe(ping.sent_at.elapsed());
                                 session.quality.lock().unwrap_or_else(|e|e.into_inner()).observe(ping.sent_at.elapsed(),clock());
                             }
                             session.stats.pongs.fetch_add(1, Ordering::Relaxed);
@@ -2039,8 +2036,9 @@ async fn relay_tcp(
     let opened = AtomicBool::new(matches!(opening, Opening::Open));
     // The receive window is widened only once the far side knows the stream: the credit frames
     // overtake queued frames, so sent earlier they could arrive before `Open` and be ignored.
+    let mut window = receive_window::ReceiveWindow::new(session, id);
     if opened.load(Ordering::Acquire) {
-        session.open_window(id).await?;
+        window.open().await?;
     }
     let (mut read, mut write) = socket.into_split();
     let activity = Mutex::new(Instant::now());
@@ -2068,10 +2066,10 @@ async fn relay_tcp(
     };
     let download = async {
         loop {
-            match rx.recv().await {
+            match window.next(&mut rx).await {
                 Some(Frame::Opened { .. }) if !opened.load(Ordering::Acquire) => {
                     opened.store(true, Ordering::Release);
-                    session.open_window(id).await?;
+                    window.open().await?;
                 }
                 Some(Frame::Error { message, .. }) if !opened.load(Ordering::Acquire) => {
                     bail!("target rejected: {message}")
@@ -2084,7 +2082,7 @@ async fn relay_tcp(
                         .stats
                         .bytes_from_peer
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    session.send(Frame::Credit { id, frames: 1 }).await?;
+                    window.consumed().await?;
                 }
                 Some(Frame::Eof { .. }) => {
                     write.shutdown().await?;
@@ -2758,8 +2756,8 @@ mod tests {
     }
 
     /// A session with no peer: credits sent to the peer arrive on the returned receiver.
-    fn lone_session(window: usize, stats: Arc<Stats>) -> (Session, mpsc::Receiver<Frame>) {
-        let (tx, _unused) = mpsc::channel(64);
+    pub(super) fn lone_session(window: usize, stats: Arc<Stats>) -> (Session, mpsc::Receiver<Frame>) {
+        let (tx, _unused) = send_queue::channel(64);
         let (control, credits) = mpsc::channel(256);
         let (closed, _) = watch::channel(false);
         let session = Session {
@@ -2782,6 +2780,7 @@ mod tests {
             slow_mark: AtomicU64::new(0),
             slow_strikes: AtomicU32::new(0),
             quality: Mutex::new(quality::Quality::default()),
+            best_rtt: receive_window::BestRtt::default(),
             counts: SessionCounts::default(),
         };
         (session, credits)
@@ -2800,7 +2799,7 @@ mod tests {
             }
         });
         let stats = Arc::new(Stats::default());
-        let (data_tx, mut data_rx) = mpsc::channel(64);
+        let (data_tx, mut data_rx) = send_queue::channel(64);
         let (mut session, _credits) = lone_session(CREDITS, stats.clone());
         session.tx = data_tx;
         let session = Arc::new(session);
@@ -2842,7 +2841,7 @@ mod tests {
     async fn a_credit_blocked_speedtest_download_ends_on_close_but_not_on_half_close() -> Result<()> {
         for terminal in [Some(Frame::Close { id: 0 }), Some(Frame::Error { id: 0, message: "x".into() }), None] {
             let stats = Arc::new(Stats::default());
-            let (data_tx, mut data_rx) = mpsc::channel(1024);
+            let (data_tx, mut data_rx) = send_queue::channel(1024);
             let (mut session, _credits) = lone_session(CREDITS, stats.clone());
             session.tx = data_tx;
             let session = Arc::new(session);
@@ -3119,7 +3118,7 @@ mod tests {
         assert!(!new_ended, "the new session is not probed");
     }
 
-    fn credited(credits: &mut mpsc::Receiver<Frame>) -> usize {
+    pub(super) fn credited(credits: &mut mpsc::Receiver<Frame>) -> usize {
         let mut total = 0;
         while let Ok(frame) = credits.try_recv() {
             if let Frame::Credit { frames, .. } = frame {
@@ -3127,48 +3126,6 @@ mod tests {
             }
         }
         total
-    }
-
-    #[tokio::test]
-    async fn windows_are_paid_from_the_memory_budget_and_returned_when_streams_end() {
-        let stats = Arc::new(Stats::default());
-        stats.window_budget.set_limit(300);
-        // Each stream asks for 256 - 16 = 240 frames beyond the initial window.
-        let (session, mut credits) = lone_session(256, stats.clone());
-        let (a, _keep_a) = session.register(None).unwrap();
-        session.open_window(a).await.unwrap();
-        assert_eq!(credited(&mut credits), 240);
-        let (b, _keep_b) = session.register(None).unwrap();
-        session.open_window(b).await.unwrap();
-        assert_eq!(credited(&mut credits), 60, "only what the budget has left");
-        let (c, _keep_c) = session.register(None).unwrap();
-        session.open_window(c).await.unwrap();
-        assert_eq!(
-            credited(&mut credits),
-            0,
-            "used up: the stream keeps its small window"
-        );
-        assert_eq!(stats.window_budget.used(), 300);
-        // A finished stream gives its frames back for the next one.
-        session.remove(a);
-        assert_eq!(stats.window_budget.used(), 60);
-        let (d, _keep_d) = session.register(None).unwrap();
-        session.open_window(d).await.unwrap();
-        assert_eq!(credited(&mut credits), 240);
-        // So does a session that ends with streams still open.
-        drop(session);
-        assert_eq!(stats.window_budget.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn without_a_budget_every_stream_gets_the_full_window() {
-        let stats = Arc::new(Stats::default());
-        let (session, mut credits) = lone_session(256, stats.clone());
-        for _ in 0..4 {
-            let (id, _keep) = session.register(None).unwrap();
-            session.open_window(id).await.unwrap();
-            assert_eq!(credited(&mut credits), 240);
-        }
     }
 
     /// Live test, 90 ms link: every datagram took a whole frame of credit, so a UDP conversation
@@ -3182,9 +3139,6 @@ mod tests {
         session.open_datagram_window(udp).await.unwrap();
         assert_eq!(credited(&mut credits), UDP_WINDOW - CREDITS);
         assert_eq!(stats.window_budget.used(), 64 - CREDITS, "costs what a stream costs");
-        let (tcp, _keep_tcp) = session.register(None).unwrap();
-        session.open_window(tcp).await.unwrap();
-        assert_eq!(credited(&mut credits), 64 - CREDITS, "ordinary streams are unchanged");
         // A larger stream_window is never narrowed.
         let (wide, mut credits_wide) = lone_session(2048, Arc::new(Stats::default()));
         let (id, _keep) = wide.register(None).unwrap();

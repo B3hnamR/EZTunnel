@@ -112,10 +112,10 @@ pub fn make_code(form: &Value) -> Result<CheckCode> {
 /// The options the Customize panel may change, as the terminal checker offers them: transports,
 /// raw TUN packet types, measurements, extra variants, ports and the slow threshold. Directions,
 /// the ranking and the control port stay with the rest of the form.
-const CUSTOM_KEYS: [&str; 25] = [
+const CUSTOM_KEYS: [&str; 26] = [
     "transports", "tun_profiles", "pings", "download", "upload", "parallel", "speed_sec", "hold_sec", "udp", "mtu",
     "repeat_failed", "browser_tls", "tls_fragment", "also_congestion", "also_pacer", "also_fragment",
-    "parallax_packet", "also_game", "lookalikes", "rounds", "reality_site", "reality_address", "tls_port", "port", "slow_mbps",
+    "parallax_packet", "also_game", "lookalikes", "hello_site", "rounds", "reality_site", "reality_address", "tls_port", "port", "slow_mbps",
 ];
 
 /// The preset's options with the Customize panel's choices laid over them.
@@ -340,7 +340,7 @@ mod tests {
         let both = make_code(&form).unwrap();
         assert!(both.iran_ip.is_ipv4() && both.foreign_ip.is_ipv4());
         assert_eq!(both.options.cases().iter().filter(|c| c.ipv6).count(), 2);
-        assert_eq!(both.options.cases().iter().filter(|c| !c.ipv6).count(), 3);
+        assert_eq!(both.options.cases().iter().filter(|c| !c.ipv6).count(), 4);
         form["family"] = json!("ipv4");
         let ipv4 = make_code(&form).unwrap();
         assert_eq!((ipv4.iran_ip, ipv4.foreign_ip), (both.iran_ip, both.foreign_ip));
@@ -457,6 +457,11 @@ mod tests {
         let cases = options.cases();
         assert!(cases.iter().any(|c| c.transport == Transport::FecRaw && c.variant == crate::checker::Variant::Pacer));
         assert_eq!(cases.iter().filter(|c| c.transport == Transport::Tun).count(), 2);
+        // RAW-TLS runs next to FEC-RAW and shows the site the form names.
+        assert_eq!(cases.iter().filter(|c| c.variant == crate::checker::Variant::RawTls).count(), 1);
+        let mut hello = base.clone();
+        hello["custom"] = json!({"transports": ["fec-raw"], "hello_site": "www.example.com"});
+        assert_eq!(make_code(&hello).unwrap().options.shown_site(), "www.example.com");
         for bad in [
             json!({"control_port": 9}),
             json!({"dialers": ["iran"]}),
@@ -464,6 +469,7 @@ mod tests {
             json!({"transports": ["reality"]}),
             json!({"transports": ["reality"], "reality_site": "localhost"}),
             json!({"transports": []}),
+            json!({"transports": ["fec-raw"], "hello_site": "no site"}),
             json!({"speed_sec": 0}),
             json!("everything"),
         ] {

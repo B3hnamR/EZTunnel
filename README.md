@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.svg?v=0.16.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
+  <img src="docs/assets/banner.svg?v=0.17.0" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.16.0-00afff?style=for-the-badge" alt="Release v0.16.0"></a>
+  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.17.0-00afff?style=for-the-badge" alt="Release v0.16.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-875fff?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/built_with-Rust-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-0087ff?style=for-the-badge&logo=linux&logoColor=white" alt="Linux x86_64 and ARM64">
@@ -30,7 +30,7 @@ config files to write.
 - **Simple:** answer a few questions on one server, paste one code on the other. Done.
 - **Secure:** every tunnel uses Noise IK authentication, encryption with separate keys
   per direction, and automatic session renewal.
-- **Flexible:** 24 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
+- **Flexible:** 25 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
   loss-resistant FEC and raw IPv4 carriers.
 - **Yours:** open source and self-hosted, with no telemetry. It only talks to the
   servers you configure.
@@ -77,7 +77,7 @@ never starts, stops or changes existing tunnels.
 curl -fsSLo install-eztunnel.sh https://raw.githubusercontent.com/B3hnamR/EZTunnel/main/scripts/install-latest.sh
 less install-eztunnel.sh
 sudo bash install-eztunnel.sh                      # latest release
-sudo bash install-eztunnel.sh --version v0.16.0    # a specific release
+sudo bash install-eztunnel.sh --version v0.17.0    # a specific release
 sudo bash install-eztunnel.sh --no-menu            # install only, do not open the manager
 ```
 
@@ -171,6 +171,7 @@ use the same transport.
 | Plain TCP gets blocked or throttled | **WSS**, then **XHTTPS** |
 | Hundreds of users at once | **TCPMUX**, or **WSSMUX** where TCP is filtered |
 | Only ping passes between the servers | **ICMP** |
+| A filter lets TLS to known sites through, and you want error correction as well | **RAW-TLS** |
 | A filter blocks TLS by site name | **WSS**, **HTTPS** or **XHTTPS** with a site name of your choice (SNI) |
 | You want to go through a CDN or HTTP proxy | **XHTTPS** (or **XHTTP**), or **GRPC** with a CDN that forwards gRPC |
 | Web traffic passes, but WebSocket gets blocked | **GRPC** or **HTTP2** |
@@ -235,6 +236,25 @@ in). It needs root and only runs between those two addresses. One firewall rule 
 kernel from answering the tunnel's own packets; without it the tunnel hardly works. The terminal asks before adding it, the dashboard
 adds it, and deleting the tunnel removes it. In JSON: `"transport": "fec-raw"` with
 `"raw": {"profile": "icmp", ...}`.
+
+</details>
+
+<details>
+<summary><b>RAW-TLS</b>: raw packets that look like a TLS connection</summary>
+
+**What it is:** the FEC-RAW carrier, whose TCP packets look like a browser's TLS connection to a site
+you choose: the TCP opening, the browser's hello with that name, a server's answer, and then every
+packet as one encrypted record, with TCP numbers that fit. The site itself is never contacted.
+
+**Use it when:** a filter reads the site name in the first packets and lets known sites through, and
+the route loses packets, so that a real TCP connection is slow. A filter that compares the traffic
+with a real visit to that site can still tell; then use **REALITY**.
+
+**Set up:** pick **RAW-TLS**, give the real IPv4 address of each server, a busy site that is allowed,
+and a port such as 443 that no program listens on, on either server. It needs root. Firewall rules
+keep the Linux kernel from answering the packets: the terminal asks before adding them, the dashboard
+adds them. In JSON: `"transport": "fec-raw"` with
+`"raw": {"profile": "tcp", "tls_hello": "www.example.com", ...}`, the same on both servers.
 
 </details>
 
@@ -633,7 +653,8 @@ service named `eztunnel-NAME.service`. Keep configs, backups and codes private.
 <details>
 <summary><b>Presets: what each one changes</b></summary>
 
-Apply a preset from **Manage tunnels → Apply a preset**, the dashboard's edit screen, or
+Choose a preset when you make a tunnel: the dashboard's New tunnel form sets it on both servers,
+each sized to its own memory and CPU. Later, apply one from **Manage tunnels → Apply a preset**, the dashboard's edit screen, or
 `eztunnel preset FILE [NAME] [--write]`. It shows every change before saving. Use the same preset
 on both servers. A preset never changes ports, the traffic limit, the schedule or the traffic shape.
 
@@ -659,11 +680,11 @@ In the tables, "No preset" is the default and "–" means the preset keeps the d
 
 | Setting | No preset | Balanced | Many users | Gaming | Streaming | Max capacity |
 |---|---|---|---|---|---|---|
-| Stream window (per user connection) | 128 frames (2 MiB) | – | – | **64** (1 MiB) | **256** (4 MiB) | **256** (4 MiB) |
+| Largest stream window (per user connection) | 512 frames (8 MiB) | – | – | **64** (1 MiB) | **1024** (16 MiB) | **1024** (16 MiB) |
 | User connections in total (`max_streams`) | 1024 | – | **8192** | – | – | **memory in MB × 16** (1024–65536) |
 | User connections per IP | 512 | – | **8192** | – | – | same as in total |
 | Tunnel sessions accepted (`max_connections`) | 16 | – | **64** | – | – | **cores × 16** (16–1024) |
-| Worker threads | 1 | – | **cores** (up to 8) | – | – | **cores** (up to 64) |
+| Worker threads | 2 | – | **cores** (up to 8) | – | – | **cores** (up to 64) |
 | Session queue | 128 frames | – | **512** | – | – | **1024** |
 | Memory for windows | automatic | – | – | – | – | **half of the memory** |
 | Open files limit | automatic | – | – | – | – | **user connections × 2 + 4096** |

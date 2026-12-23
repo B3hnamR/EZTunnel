@@ -604,6 +604,7 @@ pub async fn certificate(state_dir: &Path, lets_encrypt: bool, staging: bool, ad
             Ok(())
         })?;
         acme::forget(state_dir);
+        let _ = std::fs::remove_file(state_dir.join(CERTIFICATE_ERROR));
         println!("The dashboard uses its self-signed certificate again.");
         return service::apply("the self-signed certificate");
     }
@@ -611,7 +612,7 @@ pub async fn certificate(state_dir: &Path, lets_encrypt: bool, staging: bool, ad
     ensure!(address != "SERVER-IP", "this server's address was not found; give it with --address");
     let wanted = acme::AcmeSettings { address: address.clone(), staging };
     println!("Asking Let's Encrypt for a certificate for {address}.");
-    println!("It checks this server over port 80, which must be free and open for about a minute.");
+    println!("It checks this server over port 80, which must be open, and free for about a minute (or see \"Certificate\" in docs/dashboard.md for a server with a website).");
     let issued = acme::issue(state_dir, &wanted, 80).await?;
     let (_, until) = issued.validity()?;
     // The order took a while: change only the certificate choice, on the settings of now.
@@ -619,6 +620,8 @@ pub async fn certificate(state_dir: &Path, lets_encrypt: bool, staging: bool, ad
         settings.acme = Some(wanted);
         Ok(())
     })?;
+    // What failed before is over; the health check reads it.
+    let _ = std::fs::remove_file(state_dir.join(CERTIFICATE_ERROR));
     let kind = if staging { " (staging, not trusted by browsers)" } else { "" };
     println!("Certificate ready{kind}, valid until {}.", acme::utc_text(until));
     println!("The dashboard renews it by itself from now on.");

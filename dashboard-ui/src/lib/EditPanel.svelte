@@ -40,6 +40,10 @@
   let find = $state("");
   /** The preset whose values were put into the form, until it is saved or discarded. */
   let chosen = $state(null);
+  /** The saved settings of the other end, to compare its preset; `null` while unknown. */
+  let otherScreen = $state(null);
+  /** Whether a chosen preset also goes to the other end. */
+  let presetThere = $state(true);
   let draftInput = $state();
 
   const key = $derived(pendingKey(name, server));
@@ -74,6 +78,8 @@
     askUndo = false;
     showReview = false;
     find = "";
+    otherScreen = null;
+    presetThere = true;
     try {
       const { status, data } = await getEditable(n, s, signal);
       if (signal.aborted || generation !== openGeneration || !dialog?.open || n !== name || s !== server) return;
@@ -81,11 +87,65 @@
       screen = data;
       fill();
       phase = "ready";
+      loadOther(generation);
     } catch (error) {
       if (signal.aborted || generation !== openGeneration || !dialog?.open || n !== name || s !== server) return;
       loadError = error.message;
       phase = "error";
     }
+  }
+
+  /** Reads the other end in the background; without it the panel only cannot compare presets. */
+  async function loadOther(generation) {
+    const other = others.find((o) => o.online);
+    if (!other) return;
+    try {
+      const { status, data } = await getEditable(other.name, other.server, controller?.signal);
+      if (status === 200 && generation === openGeneration) otherScreen = data;
+    } catch {
+      // Not reachable now.
+    }
+  }
+
+  const presetIn = (data, id) => data?.presets?.presets?.find((p) => p.id === id && !p.problem);
+  const activePreset = (data) => data?.presets?.presets?.find((p) => p.active)?.id ?? null;
+  /** The two ends run different presets: [here, there], or null. */
+  const presetsDiffer = $derived.by(() => {
+    if (!otherScreen || !screen) return null;
+    const ends = [activePreset(screen), activePreset(otherScreen)];
+    return ends[0] !== ends[1] && ends.some((id) => id && id !== "balanced") ? ends : null;
+  });
+
+  /** What to send to a server so its end gets the preset, sized for that server. */
+  function presetBody(data, id) {
+    const p = presetIn(data, id);
+    if (!p) return null;
+    const body = {};
+    if (p.changes.length) body.settings = p.changes.map((c) => ({ name: c.name, place: c.place, value: c.to }));
+    if (p.pool != null && data.carrier?.pool != null && p.pool !== data.carrier.pool) body.carrier = { pool: p.pool };
+    return body;
+  }
+
+  /** Gives the other end the preset this end already has. */
+  async function presetToOther() {
+    const other = onlineOthers[0];
+    const id = activePreset(screen);
+    const body = other && presetBody(otherScreen, id);
+    if (!body) return;
+    const otherKey = pendingKey(other.name, other.server);
+    if (pending[key] || pending[otherKey] || pending["*"]) return say(t("busyT"), true);
+    pending[otherKey] = "edit";
+    problem = null;
+    try {
+      const { status, data } = await saveEdit(other.name, body, other.server);
+      if (status !== 200 || data.reverted) problem = { text: t("presetOtherFailed", other.serverName), detail: data?.detail ?? "" };
+      else say(t("presetOtherT", other.serverName));
+    } catch {
+      problem = { text: t("slowT", other.name), detail: "" };
+    } finally {
+      delete pending[otherKey];
+    }
+    loadOther(openGeneration);
   }
 
   /** Puts the saved settings into the form (also what Discard does). */
@@ -128,9 +188,17 @@
 
   /** Puts a preset's values into the form; nothing is saved until Save. */
   function pickPreset(p) {
+    // The changes are counted from the saved settings, so what another preset put in goes first.
+    const before = screen.presets.presets.find((q) => q.id === chosen);
+    for (const c of before?.changes ?? []) {
+      const saved = screen.settings.find((s) => s.name === c.name && s.place === c.place);
+      if (saved) form.values[`${c.place}:${c.name}`] = saved.value == null ? "" : String(saved.value);
+    }
+    if (before?.pool != null && form.carrier?.pool != null) form.carrier.pool = String(screen.carrier.pool);
     for (const c of p.changes) form.values[`${c.place}:${c.name}`] = c.to == null ? "" : String(c.to);
     if (p.pool != null && form.carrier?.pool != null) form.carrier.pool = String(p.pool);
-    chosen = p.id;
+    // The one in use changes nothing here, so there is nothing to save.
+    chosen = p.active ? null : p.id;
   }
   const presetName = (p) => t("presetNames")[p.id] ?? p.label;
   const presetText = (p) => t("presetTexts")[p.id] ?? p.description;
@@ -299,6 +367,7 @@
   const changedSettings = $derived((screen?.settings ?? []).filter(settingChanged).length);
 
   const siteOk = $derived(form.carrier?.site == null || isSite(form.carrier.site.trim().replace(/:\d{1,5}$/, "")));
+  const helloOk = $derived(form.carrier?.hello == null || isSite(form.carrier.hello.trim()));
   const siteIpOk = $derived(!form.carrier?.site_address?.trim() || isIpText(form.carrier.site_address.trim()));
   const sniOk = $derived(!form.carrier?.sni?.trim() || isSite(form.carrier.sni.trim()));
   /** Only what differs from the saved settings. */
@@ -330,6 +399,7 @@
     if (was.site != null && now.site.trim().toLowerCase() !== was.site && siteOk) carrier.site = now.site.trim().toLowerCase();
     // Another website drops the address on the server, so an address still written here goes along.
     if (was.site_address != null && siteIpOk && (now.site_address.trim() !== was.site_address || (carrier.site && now.site_address.trim()))) carrier.site_address = now.site_address.trim();
+    if (was.hello != null && now.hello.trim().toLowerCase() !== was.hello && helloOk) carrier.hello = now.hello.trim().toLowerCase();
     if (was.sni != null && now.sni.trim() !== was.sni && sniOk) carrier.sni = now.sni.trim();
     if (was.game && now.game) {
       const g = now.game;
@@ -392,6 +462,7 @@
     if (c.carrier?.tls_profile) rows.push([t("chTlsLook"), t(screen.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic"), t(c.carrier.tls_profile === "chrome" ? "ntChrome" : "ntClassic")]);
     if (c.carrier?.game) rows.push([t("chGame"), screen.carrier.game.on ? `${t("chOn")} · ${screen.carrier.game.copies}× · ${screen.carrier.game.port}` : t("chOff"), c.carrier.game.on ? `${t("chOn")} · ${c.carrier.game.copies}× · ${c.carrier.game.port}` : t("chOff")]);
     if (c.carrier?.site) rows.push([t("realitySite"), screen.carrier.site, c.carrier.site]);
+    if (c.carrier?.hello) rows.push([t("helloSite"), screen.carrier.hello, c.carrier.hello]);
     if (c.carrier?.site_address != null) rows.push([t("realityAddress"), screen.carrier.site_address || t("chNone"), c.carrier.site_address || t("chNone")]);
     if (c.carrier?.sni != null) rows.push([t("ntSni"), screen.carrier.sni || t("chNone"), c.carrier.sni || t("chNone")]);
     if (c.carrier?.tls_fragment != null) rows.push([t("chTlsFrag"), screen.carrier.tls_fragment ? t("chOn") : t("chOff"), c.carrier.tls_fragment ? t("chOn") : t("chOff")]);
@@ -424,7 +495,7 @@
   const poolError = $derived(poolChanged && (!whole(form.carrier.pool) || +plain(form.carrier.pool) < 1 || +plain(form.carrier.pool) > 16) ? t("poolErr") : "");
   /** Speed modes exist for KCP and FEC carriers, and for Parallax in packet mode. */
   const speedShown = $derived(screen?.carrier?.speed != null || (screen?.carrier?.parallax_mode != null && form.carrier?.parallax_mode === "packet"));
-  const invalid = $derived(Boolean(!sniOk || !siteOk || !siteIpOk || tunnelError || hopError || speedError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
+  const invalid = $derived(Boolean(!sniOk || !helloOk || !siteOk || !siteIpOk || tunnelError || hopError || speedError || poolError || limitError || daysError || portsError || restartError || draftError || screen?.settings.some(settingError)));
   const portsChanged = $derived(Boolean(changes.ports || changes.proxy_protocol != null));
 
   function failureText(status) {
@@ -447,7 +518,7 @@
       const sent = kind === "edit" ? changes : null;
       // Port hopping must match too: it goes to the other end the same way.
       const alsoThere = [];
-      if (sent?.tunnel_ports || sent?.carrier?.hopping || sent?.carrier?.lookalike != null || sent?.carrier?.site) {
+      if (sent?.tunnel_ports || sent?.carrier?.hopping || sent?.carrier?.lookalike != null || sent?.carrier?.site || sent?.carrier?.hello || (sent && chosen && presetThere)) {
         for (const o of onlineOthers) {
           const there = await getEditable(o.name, o.server);
           const body = {};
@@ -482,7 +553,25 @@
             }
             body.carrier = { ...body.carrier, site: sent.carrier.site };
           }
-          alsoThere.push({ ...o, body });
+          // The site name raw packets show has to match too.
+          if (sent.carrier?.hello) {
+            if (there.status !== 200 || there.data?.carrier?.hello == null) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            body.carrier = { ...body.carrier, hello: sent.carrier.hello };
+          }
+          const mustMatch = Object.keys(body).length > 0;
+          if (chosen && presetThere) {
+            const preset = there.status === 200 ? presetBody(there.data, chosen) : null;
+            if (!preset) {
+              problem = { text: t("tpOtherDiffers", o.serverName), detail: there.data?.detail ?? "" };
+              return;
+            }
+            if (preset.settings) body.settings = preset.settings;
+            if (preset.carrier) body.carrier = { ...body.carrier, ...preset.carrier };
+          }
+          if (Object.keys(body).length) alsoThere.push({ ...o, body, mustMatch });
         }
       }
       const { status, data } = kind === "undo" ? await undoEdit(name, server) : await saveEdit(name, sent, server);
@@ -502,6 +591,12 @@
           } finally {
             delete pending[otherKey];
           }
+          if ((answer.status !== 200 || answer.data?.reverted) && !o.mustMatch) {
+            // Only the preset: the tunnel works with it on one end, so this end keeps it.
+            await open(name, server);
+            problem = { text: t("presetOtherFailed", o.serverName), detail: answer.data?.detail ?? "" };
+            return;
+          }
           if (answer.status !== 200 || answer.data?.reverted) {
             // This end goes back to the port the other end still has.
             await undoEdit(name, server).catch(() => {});
@@ -510,7 +605,7 @@
             return;
           }
         }
-        say(t(sent.tunnel_ports ? "tpBothT" : "hopBothT", name));
+        say(t(sent.tunnel_ports ? "tpBothT" : alsoThere.some((o) => o.mustMatch) ? "hopBothT" : "presetBothT", name));
         shut();
         return;
       }
@@ -582,6 +677,19 @@
               {/each}
             </div>
             {#if chosen}<p class="small m0 mt8 warn-t">{t("presetChosen")}</p>{/if}
+            {#if chosen && onlineOthers.length}
+              <label class="chk mt8"><input type="checkbox" bind:checked={presetThere} /><span>{t("presetThere", onlineOthers.map((o) => o.serverName).join(", "))}</span></label>
+            {:else if chosen}
+              <p class="small muted m0 mt8">{t("presetThereSelf")}</p>
+            {:else if presetsDiffer && onlineOthers.length}
+              {@const names = presetsDiffer.map((id) => (id ? (t("presetNames")[id] ?? id) : t("presetCustom")))}
+              <div class="note warn mt12" role="note">
+                <Icon name="warn" /><span>{t("presetsDiffer", names[0], names[1], onlineOthers[0].serverName)}</span>
+              </div>
+              {#if presetsDiffer[0] && presetIn(otherScreen, presetsDiffer[0])}
+                <button type="button" class="btn mt8" onclick={presetToOther} disabled={Boolean(pending[pendingKey(onlineOthers[0].name, onlineOthers[0].server)])}>{t("presetToOther", names[0], onlineOthers[0].serverName)}</button>
+              {/if}
+            {/if}
           </section>
         {/if}
         {#if screen.carrier && (screen.carrier.parallax_mode != null || screen.carrier.pool != null || speedShown || screen.carrier.tls_profile != null || screen.carrier.game)}
@@ -631,6 +739,13 @@
                   <input id="ed-site-ip" class="input ltr" bind:value={form.carrier.site_address} autocomplete="off" spellcheck="false" aria-invalid={!siteIpOk} aria-describedby="ed-site-ip-h" />
                   <p id="ed-site-ip-h" class="small m0 {siteIpOk ? 'muted' : 'bad-t'}">{t(siteIpOk ? "realityAddressHelp" : "realityAddressErr")}</p>
                 {/if}
+              </div>
+            {/if}
+            {#if screen.carrier.hello != null}
+              <div class="mt12">
+                <label class="flabel" for="ed-hello">{t("helloSite")}</label>
+                <input id="ed-hello" class="input ltr" bind:value={form.carrier.hello} autocomplete="off" spellcheck="false" aria-invalid={!helloOk} aria-describedby="ed-hello-h" />
+                <p id="ed-hello-h" class="small m0 {helloOk ? 'muted' : 'bad-t'}">{t(helloOk ? "helloEdit" : "realitySiteErr")}</p>
               </div>
             {/if}
             {#if screen.carrier.sni != null}

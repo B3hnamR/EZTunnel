@@ -43,6 +43,9 @@ pub struct RawEndpoint {
     pub peer: Option<Ipv4Addr>,
     /// The service port and the client's source port.
     pub ports: Vec<u16>,
+    /// The ports are the other server's: the dialing side of RAW-TLS takes another port of its own
+    /// for each connection.
+    pub remote: bool,
     /// Ping-shaped packets: the kernel's answers are dropped, and the ports do not matter.
     pub icmp: bool,
 }
@@ -61,19 +64,19 @@ pub fn endpoints(config: &Config) -> Option<RawTcp> {
         .listeners
         .iter()
         .filter(|l| carries_raw(l.transport))
-        .filter_map(|l| l.raw.as_ref())
+        .filter_map(|l| l.raw.as_ref().map(|raw| (raw, false)))
         .chain(
             config
                 .paths
                 .iter()
                 .filter(|p| carries_raw(p.transport))
-                .filter_map(|p| p.raw.as_ref()),
+                .filter_map(|p| p.raw.as_ref().map(|raw| (raw, true))),
         )
-        .filter(|raw| {
+        .filter(|(raw, _)| {
             let spoofed = raw.spoof_src_ip.is_some() || raw.spoof_dst_ip.is_some() || raw.mirage.is_some();
             !raw.proto58_mode && (raw.profile == RawProfile::Tcp || raw.profile == RawProfile::Icmp && !spoofed)
         })
-        .map(|raw| {
+        .map(|(raw, dials)| {
             // The same default the packet encoder uses for the client's source port.
             let source = raw.source_port.unwrap_or(if raw.l4_port == u16::MAX {
                 u16::MAX - 1
@@ -81,13 +84,14 @@ pub fn endpoints(config: &Config) -> Option<RawTcp> {
                 raw.l4_port + 1
             });
             let mut ports = vec![raw.l4_port];
-            if source != raw.l4_port {
+            if source != raw.l4_port && raw.tls_hello.is_none() {
                 ports.push(source);
             }
             let spoofed = raw.spoof_src_ip.is_some() || raw.spoof_dst_ip.is_some();
             RawEndpoint {
                 peer: (!spoofed).then_some(raw.peer_ip),
                 ports,
+                remote: dials && raw.tls_hello.is_some(),
                 icmp: raw.profile == RawProfile::Icmp,
             }
         })
@@ -151,6 +155,7 @@ fn endpoint_rules(raw: &RawEndpoint, owner: &str) -> Vec<Rule> {
         rules.push(Rule { table: "mangle", chain: "OUTPUT", spec });
         return rules;
     }
+    let (arriving, leaving) = if raw.remote { ("--sport", "--dport") } else { ("--dport", "--sport") };
     for port in &raw.ports {
         let mut track = vec!["-p".to_string(), "tcp".to_string()];
         let mut reset = track.clone();
@@ -161,14 +166,14 @@ fn endpoint_rules(raw: &RawEndpoint, owner: &str) -> Vec<Rule> {
         track.extend(tag.iter().cloned());
         reset.extend(tag.iter().cloned());
         track.extend([
-            "--dport".into(),
+            arriving.into(),
             port.to_string(),
             "-j".into(),
             "CT".into(),
             "--notrack".into(),
         ]);
         reset.extend([
-            "--sport".into(),
+            leaving.into(),
             port.to_string(),
             "--tcp-flags".into(),
             "RST".into(),
@@ -445,6 +450,32 @@ mod tests {
         assert_eq!(top.endpoints[0].ports, vec![65535, 65534]);
     }
 
+    /// Its dialing side has another port for each connection, so only the service port is known.
+    #[test]
+    fn raw_tls_rules_name_the_service_port_on_both_ends() {
+        let mut both = config("fec-raw", tcp_raw(json!({"tls_hello": "www.example.com"})));
+        let commands = |config: &Config| rules(&endpoints(config).unwrap(), "job").iter().map(|r| r.command("-I")).collect::<Vec<_>>();
+        assert_eq!(
+            commands(&both),
+            [
+                "iptables -w 2 -t raw -I PREROUTING -p tcp -s 192.0.2.7 -m comment --comment eztunnel:job --sport 4443 -j CT --notrack",
+                "iptables -w 2 -t mangle -I OUTPUT -p tcp -d 192.0.2.7 -m comment --comment eztunnel:job --dport 4443 --tcp-flags RST RST -j DROP",
+            ]
+        );
+        let raw = both.paths[0].raw.take();
+        let mut listener: crate::config::Listener = serde_json::from_value(json!({"addr": "0.0.0.0:4443", "transport": "fec-raw"})).unwrap();
+        listener.raw = raw;
+        both.paths.clear();
+        both.listeners = vec![listener];
+        assert_eq!(
+            commands(&both),
+            [
+                "iptables -w 2 -t raw -I PREROUTING -p tcp -s 192.0.2.7 -m comment --comment eztunnel:job --dport 4443 -j CT --notrack",
+                "iptables -w 2 -t mangle -I OUTPUT -p tcp -d 192.0.2.7 -m comment --comment eztunnel:job --sport 4443 --tcp-flags RST RST -j DROP",
+            ]
+        );
+    }
+
     #[test]
     fn spoofed_addresses_limit_the_rules_by_port_only() {
         let spoofed = endpoints(&config(
@@ -469,6 +500,7 @@ mod tests {
             endpoints: vec![RawEndpoint {
                 peer: peer.map(|p| p.parse().unwrap()),
                 ports: ports.to_vec(),
+                remote: false,
                 icmp: false,
             }],
         }
