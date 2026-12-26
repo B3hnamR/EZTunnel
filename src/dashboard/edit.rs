@@ -387,10 +387,16 @@ pub fn apply(config: &Value, changes: &Value) -> Result<Value> {
         crate::manager::plan::set_speed(&mut edited, download, upload);
         for port in limits["ports"].as_array().into_iter().flatten() {
             let bind = port["bind"].as_str().context("a port limit without its port")?;
-            let map = edited["listeners"][0]["maps"]
-                .as_array_mut()
-                .and_then(|maps| maps.iter_mut().find(|m| m["bind"] == bind && m["type"] == port["type"]))
-                .with_context(|| format!("{bind} is not a forwarded port of this tunnel"))?;
+            let is_port = |m: &Value| m["bind"] == bind && m["type"] == port["type"];
+            let found = edited["listeners"][0]["maps"].as_array_mut().and_then(|maps| maps.iter_mut().find(|m| is_port(m)));
+            let Some(map) = found else {
+                // A port this same save takes out (or moves to the other protocol) has no limit to set.
+                ensure!(
+                    config["listeners"][0]["maps"].as_array().is_some_and(|maps| maps.iter().any(is_port)),
+                    "{bind} is not a forwarded port of this tunnel"
+                );
+                continue;
+            };
             let download = speed_value(&port["download"], "a port's download limit")?;
             let upload = speed_value(&port["upload"], "a port's upload limit")?;
             crate::manager::plan::set_speed(map, download, upload);
@@ -511,6 +517,12 @@ mod tests {
         let cleared = apply(&capped, &json!({"speed_limit": {"download": 0, "upload": 0,
             "ports": [{"bind": "0.0.0.0:443", "type": "tcp", "download": 0, "upload": 0}]}})).unwrap();
         assert!(cleared.get("speed_limit").is_none() && cleared["listeners"][0]["maps"][0].get("speed_limit").is_none());
+        // One save takes a port out and changes the tunnel's limit: the form still lists that port.
+        let ports = editable(&iran).unwrap()["speed_limit"]["ports"].clone();
+        let kept = crate::manager::manage::current_ports(&iran).0[0].clone();
+        let both = apply(&iran, &json!({"ports": {"text": crate::manager::plan::format_ports(&[kept]), "protocol": "tcp"},
+            "speed_limit": {"download": 50, "upload": 0, "ports": ports}})).unwrap();
+        assert_eq!(both["speed_limit"]["download_mbps"], 50.0);
         assert!(apply(&iran, &json!({"speed_limit": {"download": 0.01}})).is_err());
         assert!(apply(&iran, &json!({"speed_limit": {"ports": [{"bind": "0.0.0.0:1", "type": "tcp", "download": 5}]}})).is_err());
         // A foreign end has nothing to cap.

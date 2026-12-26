@@ -94,7 +94,7 @@ impl Family {
             Transport::Parallax if scope.parallax_packet => Family::Fec,
             Transport::Parallax => Family::Parallax,
             Transport::Tun => Family::Tun,
-            Transport::Tcp | Transport::Tcp6 | Transport::Http | Transport::Https | Transport::Ws | Transport::Wss | Transport::Grpc | Transport::Http2 | Transport::Reality => Family::Stream,
+            Transport::Tcp | Transport::TcpPlain | Transport::Tcp6 | Transport::Http | Transport::Https | Transport::Ws | Transport::Wss | Transport::Grpc | Transport::Http2 | Transport::Reality => Family::Stream,
         }
     }
 

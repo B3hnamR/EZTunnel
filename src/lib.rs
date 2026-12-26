@@ -26,6 +26,7 @@ pub mod farewell;
 pub mod fec_carrier;
 pub mod fingerprint;
 pub mod fragment;
+mod keystream;
 pub mod kcp_carrier;
 pub mod limits;
 pub mod linktest;

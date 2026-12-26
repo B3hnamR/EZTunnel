@@ -531,6 +531,23 @@ fn example(mode: ExampleMode) -> serde_json::Value {
     }
 }
 
+/// Writes a new file that only its owner can read, from the first byte on: a configuration holds
+/// the tunnel key. A leftover of an interrupted run is replaced.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // A running tunnel uses the thread count from its configuration; the other commands are short.
@@ -867,12 +884,7 @@ async fn run(cli: Cli) -> Result<()> {
                         let edited = serde_json::to_string_pretty(&presets::apply(&value, chosen, capacity)?)? + "\n";
                         if write {
                             let temporary = config.with_extension("preset-new");
-                            std::fs::write(&temporary, &edited).with_context(|| format!("write {}", temporary.display()))?;
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-                            }
+                            write_private(&temporary, edited.as_bytes()).with_context(|| format!("write {}", temporary.display()))?;
                             std::fs::rename(&temporary, &config).with_context(|| format!("replace {}", config.display()))?;
                             eprintln!("{} saved in {}; restart the tunnel to use it", chosen.label(), config.display());
                         } else {

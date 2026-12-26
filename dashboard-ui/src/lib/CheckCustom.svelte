@@ -100,7 +100,7 @@
 <script module>
   /** Every transport the checker has, with a note for the ones that need root and IPv4. */
   const TRANSPORTS = [
-    ["tcp", ""], ["wss", ""], ["https", ""], ["xhttps", ""], ["grpc", ""], ["http2", ""], ["ws", ""], ["http", ""], ["xhttp", ""], ["kcp", ""],
+    ["tcp", ""], ["tcp-plain", ""], ["wss", ""], ["https", ""], ["xhttps", ""], ["grpc", ""], ["http2", ""], ["ws", ""], ["http", ""], ["xhttp", ""], ["kcp", ""],
     ["fec-udp", ""], ["parallax", ""], ["fec-raw", "ccRootV4"], ["tun", "ccRootV4"], ["reality", "ctRealityNeeds"],
   ];
   const RAW = ["fec-raw", "fec-raw-gaming", "tun"];

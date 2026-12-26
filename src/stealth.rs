@@ -7,6 +7,7 @@
 //! version. This is protection against fixed fingerprints and cheap probes, not against traffic
 //! analysis.
 use anyhow::{Result, ensure};
+use crate::keystream::Stream;
 use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -336,27 +337,6 @@ where
     .await;
 }
 
-/// XORs `data` with the keystream of one direction, starting at byte `position` after the nonce.
-fn apply_keystream(key: &[u8; 32], nonce: &[u8; NONCE], position: u64, data: &mut [u8]) {
-    let mut done = 0;
-    while done < data.len() {
-        let absolute = position + done as u64;
-        let block = absolute / 32;
-        let offset = (absolute % 32) as usize;
-        let stream: [u8; 32] = Blake2s256::new()
-            .chain_update(key)
-            .chain_update(nonce)
-            .chain_update(block.to_le_bytes())
-            .finalize()
-            .into();
-        let take = (32 - offset).min(data.len() - done);
-        for (byte, mask) in data[done..done + take].iter_mut().zip(&stream[offset..]) {
-            *byte ^= mask;
-        }
-        done += take;
-    }
-}
-
 enum ReadState {
     Nonce {
         buf: [u8; NONCE],
@@ -387,13 +367,16 @@ pub struct Masked<S> {
     pad_min: u16,
     pad_max: u16,
     // write side
-    out_nonce: Option<[u8; NONCE]>,
     pending: Vec<u8>,
     pending_sent: usize,
     write_position: u64,
+    /// The keystream from `ahead_from` on, kept while the carrier takes a write in pieces.
+    ahead: Vec<u8>,
+    ahead_from: u64,
+    out_stream: Option<Stream>,
     // read side
     state: ReadState,
-    in_nonce: [u8; NONCE],
+    in_stream: Option<Stream>,
     read_position: u64,
 }
 
@@ -404,15 +387,17 @@ impl<S> Masked<S> {
             key: wire.mask_key(),
             pad_min: wire.stealth.pad_min.min(wire.stealth.pad_max),
             pad_max: wire.stealth.pad_max,
-            out_nonce: None,
             pending: Vec::new(),
             pending_sent: 0,
             write_position: 0,
+            ahead: Vec::new(),
+            ahead_from: 0,
+            out_stream: None,
             state: ReadState::Nonce {
                 buf: [0; NONCE],
                 filled: 0,
             },
-            in_nonce: [0; NONCE],
+            in_stream: None,
             read_position: 0,
         }
     }
@@ -436,8 +421,25 @@ impl<S> Masked<S> {
         self.write_position = 0;
         self.pending = nonce.to_vec();
         self.pending.extend_from_slice(&head);
-        self.out_nonce = Some(nonce);
+        self.out_stream = Some(Stream::counter(&self.key, &nonce));
         Ok(())
+    }
+
+    /// `data` as it goes out at the current position. A carrier that is full takes only a part of
+    /// a write, or nothing, and is offered the rest again: the keystream is made once.
+    fn mask_next(&mut self, data: &[u8]) -> Vec<u8> {
+        let used = (self.write_position - self.ahead_from) as usize;
+        if self.ahead.len() < used + data.len() {
+            self.ahead.drain(..used.min(self.ahead.len()));
+            self.ahead_from = self.write_position;
+            let have = self.ahead.len();
+            self.ahead.resize(data.len(), 0);
+            if let Some(stream) = &self.out_stream {
+                stream.apply(self.ahead_from + have as u64, &mut self.ahead[have..]);
+            }
+        }
+        let from = (self.write_position - self.ahead_from) as usize;
+        data.iter().zip(&self.ahead[from..]).map(|(byte, mask)| byte ^ mask).collect()
     }
 }
 
@@ -466,7 +468,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Masked<S> {
                             }
                             *filled += got;
                             if *filled == NONCE {
-                                this.in_nonce = *buf;
+                                this.in_stream = Some(Stream::counter(&this.key, buf));
                                 this.state = ReadState::PadLen {
                                     buf: [0; 2],
                                     filled: 0,
@@ -536,7 +538,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Masked<S> {
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         Poll::Ready(Ok(())) => {
                             let fresh = &mut out.filled_mut()[before..];
-                            apply_keystream(&this.key, &this.in_nonce, this.read_position, fresh);
+                            if let Some(stream) = &this.in_stream {
+                                stream.apply(this.read_position, fresh);
+                            }
                             this.read_position += fresh.len() as u64;
                             return Poll::Ready(Ok(()));
                         }
@@ -554,7 +558,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Masked<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.out_nonce.is_none() {
+        if this.out_stream.is_none() {
             this.start_writing()?;
         }
         while this.pending_sent < this.pending.len() {
@@ -568,10 +572,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Masked<S> {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let nonce = this.out_nonce.unwrap_or([0; NONCE]);
-        let take = data.len().min(CHUNK);
-        let mut masked = data[..take].to_vec();
-        apply_keystream(&this.key, &nonce, this.write_position, &mut masked);
+        let masked = this.mask_next(&data[..data.len().min(CHUNK)]);
         match Pin::new(&mut this.inner).poll_write(cx, &masked) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -637,6 +638,37 @@ mod tests {
         b.write_all(b"hello").await.unwrap();
         b.flush().await.unwrap();
         assert_eq!(writer.await.unwrap(), b"hello");
+    }
+
+    /// What 0.17.0 and older sent and expected, computed block by block.
+    fn keystream_of_0170(key: &[u8; 32], nonce: &[u8], length: usize) -> Vec<u8> {
+        (0..length.div_ceil(32) as u64)
+            .flat_map(|block| <[u8; 32]>::from(Blake2s256::new().chain_update(key).chain_update(nonce).chain_update(block.to_le_bytes()).finalize()))
+            .take(length)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_carrier_that_takes_writes_in_pieces_gets_the_same_bytes_as_from_0_17_0() {
+        let w = wire(5, 0);
+        // Room for 1000 bytes: every write is taken in pieces, with waiting in between.
+        let (a, mut b) = tokio::io::duplex(1000);
+        let mut a = Masked::new(a, &w);
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i * 17 % 253) as u8).collect();
+        let send = payload.clone();
+        let writer = tokio::spawn(async move {
+            for (part, size) in [(0..2, 0), (2..16_402, 1), (16_402..60_000, 2), (60_000..100_000, 3)] {
+                a.write_all(&send[part]).await.unwrap_or_else(|_| panic!("write {size}"));
+                a.flush().await.unwrap();
+            }
+        });
+        let mut raw = Vec::new();
+        b.read_to_end(&mut raw).await.unwrap();
+        writer.await.unwrap();
+        let (start, data) = raw.split_at(NONCE + 2);
+        let mask = keystream_of_0170(&w.mask_key(), &start[..NONCE], data.len());
+        let plain: Vec<u8> = data.iter().zip(&mask).map(|(byte, mask)| byte ^ mask).collect();
+        assert!(plain == payload, "the masked bytes changed");
     }
 
     #[tokio::test]

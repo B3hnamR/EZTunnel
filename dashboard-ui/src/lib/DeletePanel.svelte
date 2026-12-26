@@ -61,6 +61,8 @@
   const key = $derived(pendingKey(name, server));
   const working = $derived(pending[key] === "delete");
   const confirmed = $derived(typed.trim() === name);
+  /** What failed cannot be tried again (a tunnel replaced since it was chosen): only Close is left. */
+  const nothingLeft = $derived(remaining !== null && remaining.length === 0 && problem !== "");
 
   function failure(status, data) {
     if (status === 401) return t("signedOutNow");
@@ -70,7 +72,7 @@
   }
 
   async function run() {
-    if (!confirmed || pending[key] || pending["*"]) return;
+    if (!confirmed || nothingLeft || pending[key] || pending["*"]) return;
     const targets = remaining ?? [{ server, name }, ...others.filter((o) => also[o.key] && o.online)];
     if (remaining === null) targetCount = targets.length;
     remaining = targets;
@@ -154,7 +156,7 @@
   </div>
   <div class="dlg-f">
     <button class="btn" onclick={shut} disabled={working}>{t("cancel")}</button>
-    <button class="btn danger" onclick={run} disabled={!confirmed || working} aria-busy={working}>
+    <button class="btn danger" onclick={run} disabled={!confirmed || nothingLeft || working} aria-busy={working}>
       <Icon name="trash" />{working ? t("deleting") : t("deleteTunnel")}
     </button>
   </div>

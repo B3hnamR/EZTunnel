@@ -39,7 +39,7 @@ What tuning tries per transport, besides its default settings:
 |---|---|
 | wss, https, xhttps, grpc, http2 | browser-like TLS look, split ClientHello (TLS fragmentation), `tcp_congestion` cubic, [Game mode](game-mode.md) |
 | reality | split ClientHello, `tcp_congestion` cubic, Game mode (it looks like a browser already) |
-| tcp, ws, http, xhttp | `tcp_congestion` cubic, Game mode |
+| tcp, tcp-plain, ws, http, xhttp | `tcp_congestion` cubic, Game mode |
 | parallax | packet mode, `tcp_congestion` cubic, Game mode |
 | fec-udp | the adaptive pacer, looking like a call (SRTP) and like DTLS, Game mode |
 | kcp | Game mode |
@@ -78,8 +78,8 @@ The depth is the same for both modes:
 A tune check takes about as long per case; the case count and the estimate are shown before it
 starts. Custom lets you choose:
 
-- **Transports**: tcp, wss, https, xhttps, grpc, http2, ws, http, xhttp, kcp, fec-udp, fec-raw,
-  raw TUN and reality. reality needs the website it stands in for, so it is checked only when you choose it
+- **Transports**: tcp, tcp-plain, wss, https, xhttps, grpc, http2, ws, http, xhttp, kcp, fec-udp, fec-raw,
+  raw TUN and reality. tcp-plain does not encrypt the users' TCP data, so it is checked only when you choose it. reality needs the website it stands in for, so it is checked only when you choose it
   (Custom or a tune check) and enter one that both servers reach. fec-raw and raw TUN need root on both servers and IPv4 addresses. IPv6 is not a separate
   transport here: see IPv4 and IPv6 below. Raw TUN is checked once per chosen packet type (tcp, udp, icmp, gre,
   ipip, raw, dns): each case creates a TUN interface `ezchk0` (10.234.170.1 ⇄ .2, MTU at most 1280) on both

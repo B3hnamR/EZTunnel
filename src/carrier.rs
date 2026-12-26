@@ -486,6 +486,14 @@ pub(crate) async fn udp_for_peer(
         .with_context(|| format!("bind the UDP socket {bind}"))
 }
 
+/// Opens the TCP connection of a `tcp-plain` lane.
+pub(crate) async fn dial_lane(path: &ClientPath) -> Result<Arc<TcpStream>> {
+    let socket = dial_tcp(&path.addr, path.local_address.as_deref()).await?;
+    socket.set_nodelay(true)?;
+    tune_tcp(&socket, path.tcp_congestion.as_deref());
+    Ok(Arc::new(socket))
+}
+
 pub(crate) const NO_HTTP2: &str = "the other end of the TLS connection does not speak HTTP/2";
 
 async fn connect_to(address: &str, path: &ClientPath) -> Result<BoxIo> {
@@ -685,7 +693,7 @@ pub async fn client_carrier(path: &ClientPath) -> Result<BoxIo> {
     }
     let mut stream = connect_http(path).await?;
     match path.transport {
-        Transport::Tcp | Transport::Tcp6 | Transport::Kcp => Ok(stream),
+        Transport::Tcp | Transport::TcpPlain | Transport::Tcp6 | Transport::Kcp => Ok(stream),
         Transport::Ws | Transport::Wss => {
             let url = format!(
                 "{}://{}{}",
@@ -741,7 +749,7 @@ pub async fn server_carrier(mut tcp: TcpStream, listener: &Listener) -> Result<B
         );
     }
     match listener.transport {
-        Transport::Tcp | Transport::Tcp6 | Transport::Kcp => Ok(stream),
+        Transport::Tcp | Transport::TcpPlain | Transport::Tcp6 | Transport::Kcp => Ok(stream),
         Transport::FecRaw
         | Transport::FecUdp
         | Transport::FecRawGaming

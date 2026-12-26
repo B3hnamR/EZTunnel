@@ -29,8 +29,9 @@ config files to write.
 
 - **Simple:** answer a few questions on one server, paste one code on the other. Done.
 - **Secure:** every tunnel uses Noise IK authentication, encryption with separate keys
-  per direction, and automatic session renewal.
-- **Flexible:** 25 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
+  per direction, and automatic session renewal. (Only TCP-PLAIN, which you have to choose
+  yourself, leaves users' TCP data unencrypted.)
+- **Flexible:** 26 transports, from plain TCP to WebSocket, CDN-friendly XHTTP,
   loss-resistant FEC and raw IPv4 carriers.
 - **Yours:** open source and self-hosted, with no telemetry. It only talks to the
   servers you configure.
@@ -53,8 +54,8 @@ You install EZTunnel on **two servers** and give each one a role:
 | **Foreign** (exit) | Receives the traffic through the tunnel and reaches the real destination. |
 
 The role names are just labels; any two servers you are allowed to use will work.
-Traffic between the two is always encrypted and authenticated, whatever transport
-carries it.
+Traffic between the two is encrypted and authenticated, whatever transport carries it.
+The one exception is TCP-PLAIN, which trades that for speed.
 
 ## Quick start
 
@@ -159,8 +160,8 @@ create it. Open port 8443 in the Iran server's firewall or provider panel if nee
 
 ## Transports
 
-All transports carry the same encrypted, authenticated tunnel. They only change
-**how the packets look on the network and how they handle loss.** Both servers must
+All transports except **TCP-PLAIN** carry the same encrypted, authenticated tunnel. They only
+change **how the packets look on the network and how they handle loss.** Both servers must
 use the same transport.
 
 ### Choosing a transport
@@ -169,6 +170,7 @@ use the same transport.
 |---|---|
 | Just starting, or the network is clean | **TCP** |
 | Plain TCP gets blocked or throttled | **WSS**, then **XHTTPS** |
+| Speed or a weak processor matters most, the route is not filtered, and the users' traffic is already encrypted | **TCP-PLAIN** |
 | Hundreds of users at once | **TCPMUX**, or **WSSMUX** where TCP is filtered |
 | Only ping passes between the servers | **ICMP** |
 | A filter lets TLS to known sites through, and you want error correction as well | **RAW-TLS** |
@@ -203,6 +205,28 @@ It has the lowest overhead and the simplest setup.
 
 **Set up:** in the wizard pick **TCP**. In JSON: `"transport": "tcp"` (the default).
 Open the tunnel port on the server that listens.
+
+</details>
+
+<details>
+<summary><b>TCP-PLAIN</b>: the fastest, without encryption of the users' TCP data</summary>
+
+**What it is:** each user connection gets a TCP connection of its own between the servers, taken
+from a stock of ready ones. The servers prove who they are with the tunnel key and the destination
+is named encrypted; after that the user's bytes cross as they are, and on Linux the system moves
+them without passing them through the program. UDP and the tunnel's own messages stay encrypted.
+
+> [!WARNING]
+> Whoever can watch the route between the servers can read and change the users' TCP data that is
+> not already encrypted, and can recognize what kind of traffic it is. Use it only for traffic
+> that has encryption of its own, on a route that is not filtered. It is never chosen for you.
+
+**Use it when:** one connection must be as fast as the route allows, or the servers' processors
+are the limit. It opens more connections between the servers than the other transports.
+
+**Set up:** pick **TCP-PLAIN**. In JSON: `"transport": "tcp-plain"` on both servers.
+`ready_connections` on the side that dials sets how many connections wait ready (automatic: 16,
+more while many users come at once).
 
 </details>
 

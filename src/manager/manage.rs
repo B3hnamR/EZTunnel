@@ -1092,6 +1092,7 @@ fn change_ports(store: &Store, name: &str, config: &Value) -> Result<()> {
 
 /// The configuration with these forwarded ports: maps for unchanged ports are kept as they were
 /// (mixed protocols, per-map PROXY protocol), new ones are written for the tunnel's one address.
+/// A port's own speed limit stays with it whatever else changes.
 /// The terminal manager and the web dashboard both edit ports through this.
 pub(crate) fn with_ports(config: &Value, rules: &[PortRule], protocol: Protocol) -> Value {
     let (original_rules, original_protocol, public_ip, _) = current_ports(config);
@@ -1118,13 +1119,20 @@ pub(crate) fn with_ports(config: &Value, rules: &[PortRule], protocol: Protocol)
 }
 
 fn preserve_unedited_maps(config:&Value,old:&[PortRule],new:&[PortRule],same_protocol:bool,generated:Vec<Value>)->Vec<Value>{
-    if !same_protocol{return generated;}
     let original=config["listeners"][0]["maps"].as_array().cloned().unwrap_or_default();
     let port=|map:&Value|map["bind"].as_str().and_then(|bind|bind.rsplit_once(':')).and_then(|(_,port)|port.parse::<u16>().ok());
+    let of=|list:&[Value],listen:u16|list.iter().filter(|map|port(map)==Some(listen)).cloned().collect::<Vec<_>>();
     let mut out=Vec::new();
     for rule in new{
-        let list=if old.iter().any(|old|old==rule){&original}else{&generated};
-        out.extend(list.iter().filter(|map|port(map)==Some(rule.listen)).cloned());
+        let before=of(&original,rule.listen);
+        let unchanged=old.iter().any(|old|old==rule);
+        if unchanged&&same_protocol{out.extend(before);continue;}
+        for mut map in of(&generated,rule.listen){
+            let kept:Vec<_>=before.iter().filter(|old|(old["type"]=="udp")==(map["type"]=="udp")).cloned().collect();
+            if unchanged&&!kept.is_empty(){out.extend(kept);continue;}
+            if let Some(limit)=kept.iter().find_map(|old|old.get("speed_limit")){map["speed_limit"]=limit.clone();}
+            out.push(map);
+        }
     }out
 }
 
@@ -1400,7 +1408,7 @@ fn change_speed_limit(store: &Store, name: &str, config: &Value) -> Result<()> {
         "Caps what users get through this tunnel, in megabits per second, separately for download\n\
          (to the users) and upload (from them). The tunnel's cap covers the forwarded ports and\n\
          SOCKS5 together; a port's own cap applies on top of it. TCP slows down to the cap; UDP\n\
-         over it is dropped. Game mode's direct UDP and SOCKS5 UDP are not capped.",
+         over it is dropped. SOCKS5 UDP is not capped.",
     );
     let mut edited = config.clone();
     let mut cursor = 0;
@@ -1621,6 +1629,31 @@ mod tests {
         let added=json!({"type":"tcp","bind":"0.0.0.0:445","target":"127.0.0.1:445"});
         let maps=preserve_unedited_maps(&config,&old,&new,true,vec![added.clone()]);
         assert_eq!(&maps[..3],config["listeners"][0]["maps"].as_array().unwrap());assert_eq!(maps[3],added);
+    }
+
+    /// A port's own speed limit belongs to the port: neither another protocol nor a new target
+    /// takes it away.
+    #[test]
+    fn a_ports_speed_limit_survives_a_new_protocol_or_target() {
+        let config = json!({"listeners":[{"maps":[
+            {"type":"tcp","bind":"0.0.0.0:443","target":"127.0.0.1:443","speed_limit":{"download_mbps":20.0}},
+            {"type":"tcp","bind":"0.0.0.0:444","target":"127.0.0.1:444"}]}]});
+        let (rules, _, _, _) = current_ports(&config);
+        let both = with_ports(&config, &rules, Protocol::Both);
+        let maps = both["listeners"][0]["maps"].as_array().unwrap();
+        assert_eq!(maps.len(), 4);
+        assert_eq!(maps[0], config["listeners"][0]["maps"][0]);
+        assert_eq!(maps[1], json!({"type":"udp","bind":"0.0.0.0:443","target":"127.0.0.1:443"}));
+        let mut moved = rules.clone();
+        moved[0].target = "127.0.0.1:8443".into();
+        let edited = with_ports(&config, &moved, Protocol::Tcp);
+        let map = &edited["listeners"][0]["maps"][0];
+        assert_eq!(map["target"], "127.0.0.1:8443");
+        assert_eq!(map["speed_limit"]["download_mbps"], 20.0);
+        // A port that is taken out and later added again starts without one.
+        let without = with_ports(&config, &rules[1..], Protocol::Tcp);
+        let again = with_ports(&without, &rules, Protocol::Tcp);
+        assert!(again["listeners"][0]["maps"][0].get("speed_limit").is_none());
     }
 
     #[test]

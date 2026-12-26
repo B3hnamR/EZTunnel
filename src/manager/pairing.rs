@@ -887,6 +887,7 @@ mod tests {
     fn codes_round_trip_for_every_side_direction_and_carrier() {
         for transport in [
             Transport::Tcp,
+            Transport::TcpPlain,
             Transport::Wss,
             Transport::Xhttps,
             Transport::Kcp,

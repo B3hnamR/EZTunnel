@@ -1387,8 +1387,9 @@ mod tests {
     use super::*;
     use crate::tunnel_key::TunnelKey;
 
-    const TRANSPORTS: [Transport; 18] = [
+    const TRANSPORTS: [Transport; 19] = [
         Transport::Tcp,
+        Transport::TcpPlain,
         Transport::Tcp6,
         Transport::Http,
         Transport::Https,

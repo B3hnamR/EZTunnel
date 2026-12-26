@@ -376,6 +376,11 @@ impl Failover {
         None
     }
 
+    /// The active carrier's pool, when all users go to it (not with `spread`).
+    pub fn only_pool(&self) -> Option<&Pool> {
+        (!self.options.spread).then(|| &*self.carriers[self.active()].pool)
+    }
+
     pub fn crowded(&self) -> bool {
         if self.options.spread {
             let healthy: Vec<&Carrier> = self.carriers.iter().zip(&self.healthy).filter(|(_, ok)| ok.load(Ordering::Acquire)).map(|(c, _)| c).collect();

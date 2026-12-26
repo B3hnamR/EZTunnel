@@ -67,6 +67,10 @@ impl Bucket {
             false
         }
     }
+    fn give_back(&self, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = (state.0 + bytes as f64).min(self.burst);
+    }
     /// Takes `bytes`, waiting until the cap allows them.
     pub async fn take(&self, bytes: usize) {
         let mut left = bytes as f64;
@@ -131,11 +135,25 @@ impl Limit {
     }
     /// For a datagram: whether every cap has room for it now (and takes it).
     pub fn try_download(&self, bytes: usize) -> bool {
-        self.down.iter().all(|bucket| bucket.try_take(bytes))
+        try_every(&self.down, bytes)
     }
     pub fn try_upload(&self, bytes: usize) -> bool {
-        self.up.iter().all(|bucket| bucket.try_take(bytes))
+        try_every(&self.up, bytes)
     }
+}
+
+/// Takes `bytes` from every bucket or from none: what one port's cap drops must not use up the
+/// tunnel's cap, which the other ports share.
+fn try_every(buckets: &[Arc<Bucket>], bytes: usize) -> bool {
+    for (at, bucket) in buckets.iter().enumerate() {
+        if !bucket.try_take(bytes) {
+            for taken in &buckets[..at] {
+                taken.give_back(bytes);
+            }
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -210,5 +228,16 @@ mod tests {
         }
         let took = started.elapsed().as_secs_f64();
         assert!((1.7..=1.8).contains(&took), "2 MB minus the saved quarter second at 1 MB/s: {took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn datagrams_a_port_drops_leave_the_tunnels_cap_to_the_other_ports() {
+        let cap = |mbps| Caps::new(&SpeedLimit { download_mbps: mbps, upload_mbps: mbps });
+        let (tunnel, slow, other) = (cap(80.0), cap(1.0), cap(0.0));
+        let (slow, other) = (Limit::of(&[&tunnel, &slow]), Limit::of(&[&tunnel, &other]));
+        // Far more than either cap: only what the slow port lets through counts.
+        let passed = (0..10_000).filter(|_| slow.try_download(1000) && slow.try_upload(1000)).count();
+        assert!(passed < 100, "{passed}");
+        assert!((0..2000).all(|_| other.try_download(1000) && other.try_upload(1000)));
     }
 }

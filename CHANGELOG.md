@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### New transport: TCP-PLAIN
+
+- **TCP-PLAIN** (`tcp-plain`): each user connection gets a TCP connection of its own between the
+  servers, taken from a stock of ready ones, and on Linux the system moves its bytes without passing
+  them through the program. It takes a small part of the processor time of the other transports.
+- **It does not encrypt the users' TCP data between the servers.** Whoever can watch the route can read
+  and change what is not encrypted already. Use it only for traffic that has encryption of its own, on
+  a route that is not filtered. It is never chosen for you. The handshake, the destination's name, UDP
+  and the tunnel's own messages stay encrypted.
+- `ready_connections` sets how many connections wait ready for new users. The terminal, the dashboard
+  and the transport check offer TCP-PLAIN too. Both servers need this version for it.
+
+### Faster
+
+- TCP-based transports need much less processor time for the same traffic. Between two servers about
+  80 ms apart, one TCP tunnel at 800 Mbit/s went from about 185% to 100% of a core.
+- KCP no longer spends processor time waiting for a lock.
+
+### Fixed
+
+- After a user or a destination disappeared, the other side of the connection could be held for up to
+  an hour.
+- When a destination answers early and stops taking an upload, the whole answer now reaches the user.
+- Game mode: a player's UDP could stop for up to 6 minutes after a short outage, or after the
+  destination refused a packet.
+- UDP that one port's speed limit dropped still used up the limit of the whole tunnel.
+- Changing the protocol or target of a port removed its speed limit.
+- The dashboard refused to save when a port was removed or moved and speed limits changed at once.
+- Undoing a change in the dashboard went back on one server only. What must be the same on both ends,
+  such as the tunnel port, now goes back on the other server too, if it is connected.
+- The dashboard could say that a tunnel was deleted after its deletion had been refused.
+- Leaving a tunnel's page during a speed test sent the rest of the test to a wrong address.
+- Game mode stayed on in the New tunnel form after changing from GAME to another transport.
+- The Game mode fields of the edit screen did not take Persian digits.
+- `eztunnel preset --write` left the tunnel key readable by other users of the server for a moment.
+- The help said that speed limits do not cover Game mode's direct UDP. They do.
+
+### Updating
+
+- Tunnels from 0.17.0 keep working, also with this version on one end only.
+
 ## 0.17.0 (2026-12-23)
 
 ### New transport: RAW-TLS

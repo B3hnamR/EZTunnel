@@ -138,6 +138,10 @@ fn transports() -> Vec<(Transport, &'static str)> {
         ),
         tcpmux,
         (
+            Transport::TcpPlain,
+            "TCP-PLAIN  fastest, least CPU; users' TCP data is NOT encrypted between the servers",
+        ),
+        (
             Transport::Wss,
             "WSS        WebSocket inside TLS; looks like HTTPS (good where TCP is filtered)",
         ),
@@ -1485,7 +1489,7 @@ fn carry(plan: &mut Plan) -> Result<bool> {
         {
             mtu = suggested;
             ui::note(&format!(
-                "The interface {interface} has MTU {interface_mtu}, so the TUN MTU is set to {mtu}                  to fit the raw packets (change it under Customize)."
+                "The interface {interface} has MTU {interface_mtu}, so the TUN MTU is set to {mtu} to fit the raw packets (change it under Customize)."
             ));
         }
         plan.tun = Some(TunPlan {

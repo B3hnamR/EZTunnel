@@ -52,6 +52,169 @@ pub struct SecureConnection {
     state: TransportState,
     shape: Shape,
     codecs: Option<crate::wire::Codecs>,
+    /// A frame that was read to see what the connection is for; its reader gets it first.
+    first: Option<Frame>,
+}
+
+/// The socket of a `tcp-plain` connection, which its data uses directly after the handshake.
+pub(crate) struct Shared(Arc<TcpStream>);
+
+impl AsyncRead for Shared {
+    fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, out: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            std::task::ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read(out.initialize_unfilled()) {
+                Ok(count) => {
+                    out.advance(count);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return std::task::Poll::Ready(Err(error)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Shared {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        loop {
+            std::task::ready!(self.0.poll_write_ready(cx))?;
+            match self.0.try_write(data) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                result => return std::task::Poll::Ready(result),
+            }
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    /// Never used: a lane ends its directions itself, a session drops the socket.
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A `tcp-plain` connection past its handshake, ready for one user.
+pub(crate) struct Lane {
+    pub reader: SecureReader,
+    pub writer: SecureWriter,
+    pub socket: Arc<TcpStream>,
+}
+
+/// What a `tcp-plain` listener was called for.
+pub(crate) enum Called {
+    Session(Box<SecureConnection>),
+    Lane(Lane),
+}
+
+/// The first frame on a connection dialed as a lane. No heartbeat uses this number.
+const LANE_HELLO: u64 = u64::MAX - 1;
+/// The answer to it. A listener on another transport answers with the number it was sent.
+const LANE_READY: u64 = u64::MAX - 2;
+/// The client's answer to a heartbeat on a lane it dialed and no longer needs. The server closes
+/// the lane, unless a user took it meanwhile: only the server knows that.
+pub(crate) const LANE_SPARE: u64 = u64::MAX - 3;
+
+/// The dialing side: says that `connection` is a lane and waits until the other side agrees.
+async fn offer_lane(connection: SecureConnection, socket: Arc<TcpStream>, timeout: Duration) -> Result<Lane> {
+    let (mut reader, mut writer) = connection.split();
+    tokio::time::timeout(timeout, async {
+        writer.send(&Frame::Ping { nonce: LANE_HELLO }).await?;
+        loop {
+            match reader.recv().await? {
+                Frame::Pong { nonce: LANE_READY } => return Ok(()),
+                Frame::Pong { nonce: LANE_HELLO } => {
+                    anyhow::bail!("the other server's transport is not tcp-plain; set the same transport on both servers")
+                }
+                // A listener on another transport starts with a heartbeat of its own.
+                Frame::Ping { .. } | Frame::Pong { .. } => {}
+                _ => anyhow::bail!("unexpected answer to a tcp-plain connection"),
+            }
+        }
+    })
+    .await
+    .context("the other server did not answer on a new connection")??;
+    Ok(Lane { reader, writer, socket })
+}
+
+/// The listening side: reads the first frame, which only the live peer can have written (see
+/// `engine::Admission`), and tells a lane from a session.
+async fn called_for(connection: SecureConnection, socket: Arc<TcpStream>, timeout: Duration) -> Result<Called> {
+    let shape = connection.shape;
+    let (mut reader, mut writer) = connection.split();
+    let first = tokio::time::timeout(timeout, reader.recv())
+        .await
+        .context("the peer sent nothing after the handshake")??;
+    if first == (Frame::Ping { nonce: LANE_HELLO }) {
+        tokio::time::timeout(timeout, writer.send(&Frame::Pong { nonce: LANE_READY }))
+            .await
+            .context("tunnel write timeout")??;
+        return Ok(Called::Lane(Lane { reader, writer, socket }));
+    }
+    let codecs = match (writer.rotation, reader.rotation) {
+        (Some(tx), Some(rx)) => Some(crate::wire::Codecs { tx, rx }),
+        _ => None,
+    };
+    let stream = reader.stream.unsplit(writer.stream);
+    drop(writer.state);
+    let state = Arc::try_unwrap(reader.state)
+        .map_err(|_| anyhow!("cipher state still in use"))?
+        .into_inner()
+        .map_err(|_| anyhow!("cipher state poisoned"))?;
+    Ok(Called::Session(Box::new(SecureConnection { stream, state, shape, codecs, first: Some(first) })))
+}
+
+/// Dials a lane from the client.
+pub(crate) async fn connect_lane(path: &ClientPath, private: &[u8; 32]) -> Result<Lane> {
+    let server_key = crate::config::decode_key(&path.server_public_key)?;
+    let timeout = Duration::from_secs(path.dial_timeout);
+    let (connection, socket) = tokio::time::timeout(timeout, async {
+        let socket = crate::carrier::dial_lane(path).await?;
+        let stream = masked(Box::new(Shared(socket.clone())), path.transport, &path.wire);
+        Ok::<_, anyhow::Error>((initiate(stream, private, &server_key, path.wire.version).await?.shaped(&path.wire), socket))
+    })
+    .await
+    .context("peer connection/handshake timed out")??;
+    offer_lane(connection, socket, timeout).await
+}
+
+/// Dials a lane from a server with `server_dials`.
+pub(crate) async fn connect_lane_responder(listener: &Listener, private: &[u8; 32], peers: &[[u8; 32]], dial_timeout_sec: u64) -> Result<Lane> {
+    let timeout = Duration::from_secs(dial_timeout_sec);
+    let socket = tokio::time::timeout(timeout, crate::carrier::dial_lane(&listener.dial_path(dial_timeout_sec)))
+        .await
+        .context("reverse peer handshake timed out")??;
+    let stream = masked(Box::new(Shared(socket.clone())), listener.transport, &listener.wire);
+    let connection = respond(stream, private, peers, &listener.wire, timeout).await?.shaped(&listener.wire);
+    offer_lane(connection, socket, timeout).await
+}
+
+fn accepted_socket(incoming: crate::kcp_carrier::Incoming) -> Result<Arc<TcpStream>> {
+    let crate::kcp_carrier::Incoming::Tcp(socket) = incoming else {
+        anyhow::bail!("tcp-plain needs a TCP connection");
+    };
+    socket.set_nodelay(true)?;
+    Ok(Arc::new(socket))
+}
+
+/// Answers a connection on a server's `tcp-plain` listener.
+pub(crate) async fn accept_plain(incoming: crate::kcp_carrier::Incoming, listener: &Listener, private: &[u8; 32], peers: &[[u8; 32]], timeout: Duration) -> Result<Called> {
+    let socket = accepted_socket(incoming)?;
+    let stream = masked(Box::new(Shared(socket.clone())), listener.transport, &listener.wire);
+    let connection = respond(stream, private, peers, &listener.wire, timeout).await?.shaped(&listener.wire);
+    called_for(connection, socket, timeout).await
+}
+
+/// Answers a connection on a listening client's `tcp-plain` path.
+pub(crate) async fn accept_plain_initiator(incoming: crate::kcp_carrier::Incoming, path: &ClientPath, private: &[u8; 32], timeout: Duration) -> Result<Called> {
+    let server_key = crate::config::decode_key(&path.server_public_key)?;
+    let socket = accepted_socket(incoming)?;
+    let stream = masked(Box::new(Shared(socket.clone())), path.transport, &path.wire);
+    let connection = tokio::time::timeout(Duration::from_secs(path.dial_timeout), initiate(stream, private, &server_key, path.wire.version))
+        .await
+        .context("reverse peer handshake timed out")??
+        .shaped(&path.wire);
+    called_for(connection, socket, timeout).await
 }
 
 pub struct SecureReader {
@@ -61,6 +224,7 @@ pub struct SecureReader {
     epoch: u64,
     epoch_started: Instant,
     epoch_records: u64,
+    first: Option<Frame>,
 }
 
 pub struct SecureWriter {
@@ -83,6 +247,7 @@ impl SecureConnection {
             state: traffic.state,
             shape: Shape::default(),
             codecs: traffic.codecs,
+            first: None,
         }
     }
     /// Applies the wire version 2 shaping settings (record padding, burst jitter) to what this
@@ -117,6 +282,7 @@ impl SecureConnection {
                 epoch: 0,
                 epoch_started: Instant::now(),
                 epoch_records: 0,
+                first: self.first,
             },
             SecureWriter {
                 stream: write,
@@ -134,6 +300,9 @@ impl SecureConnection {
 
 impl SecureReader {
     pub async fn recv(&mut self) -> Result<Frame> {
+        if let Some(frame) = self.first.take() {
+            return Ok(frame);
+        }
         self.recv_inner().await
     }
 
@@ -187,7 +356,7 @@ impl SecureReader {
 
 /// Test-only pair using the same authenticated session derivation as production.
 #[cfg(test)]
-fn test_pair() -> Result<[SecureConnection; 2]> {
+pub(crate) fn test_pair() -> Result<[SecureConnection; 2]> {
     let server = Builder::new(NOISE_PATTERN.parse()?).generate_keypair()?;
     let client = Builder::new(NOISE_PATTERN.parse()?).generate_keypair()?;
     let mut a = Builder::new(NOISE_PATTERN.parse()?)

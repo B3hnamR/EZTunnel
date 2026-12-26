@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 /// The carriers the dashboard can set up, in the order it offers them.
-pub const TRANSPORTS: [&str; 13] =
-    ["tcp", "wss", "xhttps", "https", "grpc", "http2", "reality", "parallax", "fec-udp", "kcp", "xhttp", "ws", "http"];
+pub const TRANSPORTS: [&str; 14] =
+    ["tcp", "tcp-plain", "wss", "xhttps", "https", "grpc", "http2", "reality", "parallax", "fec-udp", "kcp", "xhttp", "ws", "http"];
 
 /// Which of the optional choices a carrier has, for the form (`GET /api/new-tunnel`).
 pub fn options_of(transport: Transport) -> Value {

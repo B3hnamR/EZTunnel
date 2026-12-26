@@ -493,9 +493,9 @@ impl Hub {
                     let deadline={let flows=hub.flows.lock().await;let Some(entry)=flows.get(&key).filter(|entry|entry.instance==instance)else{break;};entry.touched+idle};
                     drop(hub);
                     tokio::select! {
-                        packet=rx.recv()=>{let Some(packet)=packet else{break;};socket.send(&packet.bytes).await?;}
+                        packet=rx.recv()=>{let Some(packet)=packet else{break;};match socket.send(&packet.bytes).await{Err(error) if !refused(&error)=>return Err(error.into()),_=>{}}}
                         result=socket.recv(&mut bytes)=>{
-                            let size=result?;let Some(hub)=weak.upgrade()else{break;};
+                            let size=match result{Ok(size)=>size,Err(error) if refused(&error)=>continue,Err(error)=>return Err(error.into())};let Some(hub)=weak.upgrade()else{break;};
                             let(generation,inbound)={let mut flows=hub.flows.lock().await;let Some(entry)=flows.get_mut(&key).filter(|entry|entry.instance==instance)else{break;};entry.touched=Instant::now();(entry.generation,entry.channel.clone())};
                             // The newest of: a ready channel to the peer, and the one its last
                             // datagram came in on (still in use and not expired).
@@ -517,14 +517,20 @@ impl Hub {
             }.await;
             if let Err(error)=result{tracing::debug!(%error,"gaming UDP target ended");}
             if let Some(hub)=weak.upgrade(){
-                let removed={let mut flows=hub.flows.lock().await;if flows.get(&key).is_some_and(|entry|entry.instance==instance){flows.remove(&key);true}else{false}};
-                if removed{hub.retire(key).await;}
+                // Ended on this side only (idle, or an error): the user may still be there and
+                // sending on the same flow, so it is not retired; its next datagram opens it again.
+                let mut flows=hub.flows.lock().await;
+                if flows.get(&key).is_some_and(|entry|entry.instance==instance){flows.remove(&key);}
             }
         });
         let mut tasks=self.tasks.lock().unwrap_or_else(|e|e.into_inner());tasks.retain(|task|!task.is_finished());tasks.push(task);
         Ok(())
     }
 }
+
+/// The destination's port was closed when an earlier datagram got there (its program is
+/// restarting, for example): only that datagram is lost.
+fn refused(error:&std::io::Error)->bool {matches!(error.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::ConnectionReset)}
 
 fn config_role_is_origin(peer:Option<[u8;32]>)->bool {peer.is_none()}
 
@@ -677,5 +683,67 @@ mod tests {
         assert!(!hub.flows.lock().await.contains_key(&(peer,[6;16])));
         assert!(hub.tombstones.lock().await.contains_key(&(peer,[6;16])));
         Ok(())
+    }
+
+    /// A hub of the destination's side with one ready channel, as an origin would have made it.
+    async fn destination_hub(listener_port:u16)->Result<(Arc<Hub>,Arc<Channel>,tempfile::TempDir)> {
+        let key=crate::tunnel_key::TunnelKey::generate()?.display();
+        let directory=tempfile::tempdir()?;let path=directory.path().join("config.json");
+        let control=TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"mode":"server","tunnel_key":key,"listeners":[{"addr":format!("127.0.0.1:{listener_port}")}],
+            "gaming":{"control_address":control.to_string(),"udp_bind":"127.0.0.1:0","max_flows":4}}))?)?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600))?;}
+        let config=crate::config::Config::load(&path)?;let hub=Hub::start(&config).await?;
+        let server=Builder::new(crate::transport::NOISE_PATTERN.parse()?).generate_keypair()?;
+        let client=Builder::new(crate::transport::NOISE_PATTERN.parse()?).generate_keypair()?;
+        let listener=TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;
+        let allowed=[client.public.clone().try_into().unwrap()];
+        let task=tokio::spawn(async move{let(s,_)=listener.accept().await?;handshake(s,&server.private.try_into().unwrap(),None,&allowed,&Options::default(),"127.0.0.1:34569".parse()?).await});
+        let _client_side=handshake(TcpStream::connect(addr).await?,&client.private.try_into().unwrap(),Some(server.public.try_into().unwrap()),&[],&Options::default(),"127.0.0.1:34570".parse()?).await?;
+        let (codec,_,_,_,_,_)=task.await??;
+        let channel=Arc::new(Channel{codec:Mutex::new(codec),address:"127.0.0.1:34570".parse()?,peer:client.public.try_into().unwrap(),migrate:false,any_port:false,generation:1,challenge:[0;16],
+            ready:std::sync::atomic::AtomicBool::new(true),created:Instant::now(),fragments:Mutex::new(HashMap::new())});
+        Ok((hub,channel,directory))
+    }
+
+    /// The game server restarts: while it is away its port refuses datagrams, and the user, who
+    /// keeps sending on the same flow, plays on as soon as it is back.
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    async fn a_flow_survives_a_destination_that_was_away()->Result<()> {
+        let (hub,channel,_directory)=destination_hub(25552).await?;
+        let place=UdpSocket::bind("127.0.0.1:0").await?;let target=place.local_addr()?.to_string();drop(place);
+        let allowed=["127.0.0.1:*".to_string()];
+        for sequence in 1..=5 {
+            let _=hub.deliver(channel.clone(),[7;16],1,sequence,target.clone(),vec![1],&allowed,Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let game=UdpSocket::bind(&target).await?;
+        hub.deliver(channel.clone(),[7;16],1,6,target.clone(),b"back".to_vec(),&allowed,Duration::from_secs(5)).await?;
+        let mut bytes=[0;16];
+        // A refusal still waiting on the socket may cost one datagram more.
+        for sequence in 7..12 {
+            if let Ok(got)=tokio::time::timeout(Duration::from_millis(300),game.recv(&mut bytes)).await {
+                assert_eq!(&bytes[..got?],b"back");return Ok(());
+            }
+            hub.deliver(channel.clone(),[7;16],1,sequence,target.clone(),b"back".to_vec(),&allowed,Duration::from_secs(5)).await?;
+        }
+        anyhow::bail!("nothing reached the destination after it came back")
+    }
+
+    /// Nothing got through for longer than the idle time (the path was down): the flow ends, and
+    /// the same user's next datagram opens it again.
+    #[tokio::test]
+    async fn an_idle_flow_opens_again_for_the_same_user()->Result<()> {
+        let (hub,channel,_directory)=destination_hub(25553).await?;
+        let game=UdpSocket::bind("127.0.0.1:0").await?;let target=game.local_addr()?.to_string();
+        let allowed=["127.0.0.1:*".to_string()];let idle=Duration::from_millis(200);let mut bytes=[0;16];
+        hub.deliver(channel.clone(),[8;16],1,1,target.clone(),vec![1],&allowed,idle).await?;
+        tokio::time::timeout(Duration::from_secs(5),game.recv(&mut bytes)).await??;
+        for _ in 0..100 {if hub.flows.lock().await.is_empty(){break;}tokio::time::sleep(Duration::from_millis(50)).await;}
+        assert!(hub.flows.lock().await.is_empty(),"the idle flow was not let go");
+        hub.deliver(channel.clone(),[8;16],1,2,target.clone(),vec![2],&allowed,idle).await?;
+        let size=tokio::time::timeout(Duration::from_secs(5),game.recv(&mut bytes)).await??;
+        assert_eq!(&bytes[..size],&[2]);Ok(())
     }
 }

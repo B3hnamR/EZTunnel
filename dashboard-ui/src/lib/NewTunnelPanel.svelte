@@ -55,6 +55,7 @@
   $effect(() => {
     if (open && dialog && !dialog.open) {
       f = blank();
+      gameSet = bothSet = false;
       f.foreign = places.find((p) => p.id !== LOCAL && p.online)?.id ?? "";
       if (prefill) {
         for (const [k, v] of Object.entries(prefill)) if (v != null) f[k] = v;
@@ -107,13 +108,24 @@
   const ipv6Choices = $derived(transports.find((x) => x.name === "ipv6")?.transports ?? []);
   const transportInfo = $derived(transports.find((x) => x.name === kind));
   // GAME switches Game mode on and expects game UDP: TCP and UDP forwarding by default.
+  // Both go back with another transport, unless they were chosen by hand.
+  let gameSet = false;
+  let bothSet = false;
   $effect(() => {
-    if (kind === "game") {
-      untrack(() => {
-        f.game = true;
-        if (f.protocol === "tcp") f.protocol = "both";
-      });
-    }
+    const on = kind === "game";
+    untrack(() => {
+      if (on) {
+        if (!f.game) f.game = gameSet = true;
+        if (f.protocol === "tcp") {
+          f.protocol = "both";
+          bothSet = true;
+        }
+        return;
+      }
+      if (gameSet) f.game = false;
+      if (bothSet && f.protocol === "both") f.protocol = "tcp";
+      gameSet = bothSet = false;
+    });
   });
   const isV4 = (s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s ?? "");
   // ICMP: each server's own address, filled in again when another server is chosen.
@@ -503,6 +515,9 @@
           {#if noIpv6}<p class="small m0 bad-t" role="alert">{t("ntNoIpv6", target?.name ?? "")}</p>{/if}
           {#if show("port")}<p class="small m0 bad-t">{show("port")}</p>{/if}
           {/if}
+          {#if isFailover ? f.carriers.some((c) => c.transport === "tcp-plain") : kind === "tcp-plain"}
+            <div class="note warn mt12" role="note"><Icon name="warn" /><span>{t("plainWarn")}</span></div>
+          {/if}
           {#if opts.site}
             <div>
               <label class="flabel" for="nt-site">{t("realitySite")}</label>
@@ -638,7 +653,7 @@
                 <p class="muted small m0 ehelp">{t(opts.lookalike && f.lookalike ? "lookNoHop" : "ntHopHelp")}</p>
               {/if}
               {#if opts.game}
-                <label class="chk mt12"><input type="checkbox" bind:checked={f.game} /><span>{t("ntGame")}</span></label>
+                <label class="chk mt12"><input type="checkbox" bind:checked={f.game} onchange={() => (gameSet = false)} /><span>{t("ntGame")}</span></label>
                 <p class="muted small m0 ehelp">{t("ntGameHelp")}</p>
                 {#if f.game}
                   {#if !gameUdp}<p class="small m0 warn-t">{t("ntGameNeedsUdp")}</p>{/if}
@@ -684,7 +699,7 @@
               <div>
                 <span class="flabel" id="nt-proto-l">{t("protocol")}</span>
                 <div class="seg full" role="group" aria-labelledby="nt-proto-l">
-                  {#each [["tcp", "TCP"], ["udp", "UDP"], ["both", t("tcpUdp")]] as [v, label]}<button type="button" aria-pressed={f.protocol === v} onclick={() => (f.protocol = v)}>{label}</button>{/each}
+                  {#each [["tcp", "TCP"], ["udp", "UDP"], ["both", t("tcpUdp")]] as [v, label]}<button type="button" aria-pressed={f.protocol === v} onclick={() => { f.protocol = v; bothSet = false; }}>{label}</button>{/each}
                 </div>
               </div>
             {/if}

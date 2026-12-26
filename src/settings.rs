@@ -1021,6 +1021,17 @@ pub fn all() -> Vec<Setting> {
         needs: &[],
     });
     for (place, role) in [(Listener, "server"), (Path, "client")] {
+        list.push(Setting {
+            name: "ready_connections",
+            place,
+            role,
+            default: json!(0),
+            min: 0,
+            max: crate::config::READY_MOST as u64,
+            unit: "connections",
+            description: "tcp-plain: connections kept ready for new users; 0 = automatic (16). While many users come at once it keeps up to 16 times as many (at most 1024) and closes the extra ones after 3 minutes.",
+            needs: &[],
+        });
         // The side that dials opens the lanes: the client, or the server of a direct tunnel.
         list.push(Setting {
             name: "parallax.lanes",

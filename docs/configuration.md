@@ -24,6 +24,7 @@ Strict JSON rejects unknown settings. Bind addresses are literal IP:port, with b
 | `listeners[].addr` | Server | Local carrier bind address; with `server_dials`, the client's address to connect to. |
 | `listeners[].connection_pool` | Server | With `server_dials`, the number of parallel connections the server opens. Default automatic, as for `paths[].connection_pool`. |
 | `listeners[].connection_pool_max` | Server | With `server_dials`, the most connections under load. Default automatic, as for `paths[].connection_pool_max`. |
+| `listeners[].ready_connections` | Server | `tcp-plain` with `server_dials`: as `paths[].ready_connections`. |
 | `listeners[].tls_auto`, `paths[].tls_auto` | Both | Default false. With a TLS carrier and `tunnel_key`: the listening side presents a certificate derived from the key, and the dialing side accepts exactly that certificate. No certificate files are needed and the TLS name (SNI) can be anything. |
 | `listeners[].maps[]` | Server | `type`: `tcp` or `udp`, local `bind`, client-side `target`. Targets under `.invalid` are refused: they are reserved for the speed test. |
 | `socks5` | Server | Optional local SOCKS5 bind: TCP CONNECT and UDP ASSOCIATE (DNS, QUIC and other UDP through the tunnel). No password. |
@@ -32,6 +33,7 @@ Strict JSON rejects unknown settings. Bind addresses are literal IP:port, with b
 | `paths[].server_public_key` | Client | Without `tunnel_key`: the pinned server key. |
 | `paths[].connection_pool` | Client | Sessions kept open; 0..1024. Default 0, automatic: 6 for TCP, TCP6, HTTP(S), WS(S) and XHTTP(S); 3 for KCP, FEC-UDP and Parallax; 1 for raw carriers and TUN (which allow only 1). Never more than this path's share of `max_connections`. Several sessions spread the users, so one slow or blocked connection does not stall everyone. |
 | `paths[].connection_pool_max` | Client | The most sessions under load; 0..1024. Default 0, automatic: 16, or 8 for KCP, FEC-UDP and Parallax. Every 5 seconds the pool checks its sessions; while they carry 32 or more user connections each on average and all of them answer, it opens one more, up to this number and `max_connections`. An extra session closes itself after 3 minutes without users. Set it equal to `connection_pool` for a fixed pool. The peer needs no change: the side that dials counts the users on its own sessions. |
+| `paths[].ready_connections` | Client | `tcp-plain`: connections kept ready for new users; 0..512. Default 0, automatic: 16. The stock follows the busiest recent second (twice the users it brought), up to 16 times this number and at most 1024; extra ones close after 3 minutes. |
 | `paths[].retry_interval` | Client | Default 1; 1..30 seconds; reconnect delay capped at 30. |
 | `paths[].dial_timeout` | Client | Default 10; 1..300 seconds, including connection/handshake. |
 | `listeners[].tls_fragment`, `paths[].tls_fragment` | Both | Off by default. `{"enabled": true}` makes the dialing side of a TLS carrier (`wss`, `https`, `xhttps`, `grpc`, `http2`, `reality`) split its ClientHello into small TLS records, each in its own TCP packet, with a cut inside the server name. `min_bytes` (10), `max_bytes` (60) and `delay_ms` (5, random pause up to this) tune it. Any TLS server accepts the result, but some filters drop split packets: then the tunnel never connects. Test it before relying on it, and turn it off if the link does not come up. |
@@ -80,7 +82,9 @@ Create one from the dashboard: **New tunnel → Failover**, choose 2 to 4 transp
 
 ## Carrier settings
 
-Every listener and path can specify `transport`: `tcp` (default), `kcp`, `http`, `https`, `ws`, `wss`, `xhttp`, `xhttps`, `grpc`, `http2`, `reality`, `tcp6`, `parallax`, `fec-udp`, `fec-raw`, `fec-raw-gaming`, or `tun`. Both ends must match. KCP and FEC-UDP use UDP; FEC-raw/gaming/TUN use raw IPv4; the other carriers use TCP. `tcp6` requires `[IPv6]:port` at both ends. Parallax has a nested `parallax` object whose `mode` (`stream` or `packet`) must match on both ends; see [Parallax](parallax.md).
+Every listener and path can specify `transport`: `tcp` (default), `tcp-plain`, `kcp`, `http`, `https`, `ws`, `wss`, `xhttp`, `xhttps`, `grpc`, `http2`, `reality`, `tcp6`, `parallax`, `fec-udp`, `fec-raw`, `fec-raw-gaming`, or `tun`. Both ends must match. KCP and FEC-UDP use UDP; FEC-raw/gaming/TUN use raw IPv4; the other carriers use TCP. `tcp6` requires `[IPv6]:port` at both ends. Parallax has a nested `parallax` object whose `mode` (`stream` or `packet`) must match on both ends; see [Parallax](parallax.md).
+
+`tcp-plain` does not encrypt the users' TCP data between the servers: whoever can watch or change that route can read and change what is not encrypted already. Each user connection (a forwarded TCP port or a SOCKS5 connection) takes one of the connections that the dialing side keeps ready, and its bytes cross as they are; on Linux the system moves them without a copy through the program. The tunnel's normal encrypted sessions stay open beside them for UDP and heartbeats, and carry a user when no connection is ready; with `failover.spread` all users go through sessions. `allowed_targets`, speed limits, user limits, `timeouts.tcp_idle_sec` and PROXY headers work as on `tcp`. The connections use the same tunnel port, and a dialing side needs up to 16 handshakes at once at the listening side (`max_pending_per_ip`).
 
 `http_path` defaults to `/tunnel` and must match on both ends for HTTP/WebSocket modes. It is an ASCII absolute path, at most 512 bytes, without whitespace, control characters, query, or fragment. XHTTP has a nested `xhttp` object with `mode` (`stream-up`, `packet-up`, `auto`), optional `host` and `edge_addrs`, upload body/concurrency bounds, buffering limits, streaming-probe timeouts, User-Agent and query padding. See [XHTTP settings](xhttp.md).
 
@@ -296,6 +300,8 @@ Generated from `eztunnel settings`, which prints this list as JSON (name, defaul
 | `dial_timeout` | each `paths[]` entry | client | 10 seconds | 1..300 | Time allowed to connect and finish the handshake. |
 | `connection_pool` | each `paths[]` entry | client | 0 (automatic) | 0..1024 | Parallel tunnel sessions to keep open; 0 = automatic (6 for TCP, HTTP and WebSocket carriers, 3 for KCP, FEC-UDP and Parallax). More sessions spread users and limit the effect of one dropping. |
 | `connection_pool_max` | each `paths[]` entry | client | 0 (automatic) | 0..1024 | Most sessions under load: the pool opens more while its sessions are busy and closes the extra ones after 3 idle minutes; 0 = automatic (16, or 8 for packet carriers), the pool size = no growth. Also capped by max_connections. |
+| `ready_connections` | each `listeners[]` entry | server | 0 (automatic) | 0..512 | tcp-plain: connections kept ready for new users; 0 = automatic (16). While many users come at once it keeps up to 16 times as many (at most 1024) and closes the extra ones after 3 minutes. |
+| `ready_connections` | each `paths[]` entry | client | 0 (automatic) | 0..512 | tcp-plain: connections kept ready for new users; 0 = automatic (16). While many users come at once it keeps up to 16 times as many (at most 1024) and closes the extra ones after 3 minutes. |
 | `xhttp.socket_buf_bytes` | each `listeners[]` entry | server | unset | 65536..67108864 | XHTTP: fixed TCP socket buffer. Unset lets the kernel grow it with the link (fastest); a fixed value caps one connection's speed. |
 | `xhttp.socket_buf_bytes` | each `paths[]` entry | client | unset | 65536..67108864 | XHTTP: fixed TCP socket buffer. Unset lets the kernel grow it with the link (fastest); a fixed value caps one connection's speed. |
 | `tls_fragment.min_bytes` | each `listeners[]` entry | server | 10 bytes | 1..1024 | TLS fragmentation (when on): smallest piece of the ClientHello per TLS record. |
@@ -417,7 +423,7 @@ together. A forwarded port's own `speed_limit` applies on top of it. Download is
 users and upload what comes from them, in megabits per second; each is 0 (or absent) for no limit,
 or 0.1 to 100000. TCP slows down to the cap (the other side waits through the tunnel's flow
 control); a UDP datagram over the cap is dropped, as on a slower link. Up to a quarter of a second
-of the rate can go at once after a pause. Game mode's direct UDP path and SOCKS5 UDP are not capped.
+of the rate can go at once after a pause. SOCKS5 UDP is not capped.
 
 ### Planned restarts and the traffic quota
 

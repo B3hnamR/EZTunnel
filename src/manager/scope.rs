@@ -150,6 +150,8 @@ pub fn applies(setting: &Setting, scope: &Scope) -> bool {
             "retry_interval" => !scope.server_dials,
             // The wizard and Change settings ask for the pool on their own row.
             "connection_pool" | "connection_pool_max" => false,
+            // Only the side that dials keeps connections ready.
+            "ready_connections" => scope.transport == Transport::TcpPlain && scope.dials(),
             _ => true,
         },
     }
@@ -228,6 +230,7 @@ pub fn section(setting: &Setting) -> Section {
         Some("timeouts") => Section::Keepalive,
         Some("queues") => Section::Capacity,
         _ => match name {
+            "ready_connections" => Section::Carrier,
             "heartbeat_sec" | "dead_timeout_sec" | "retry_interval" | "dial_timeout" => {
                 Section::Keepalive
             }
@@ -373,10 +376,22 @@ mod tests {
     fn every_setting_has_a_section_and_carrier_ones_are_first() {
         for setting in crate::settings::all() {
             let group = setting.name.split_once('.').map(|(g, _)| g);
-            if matches!(group, Some("kcp" | "fec" | "parallax" | "xhttp" | "tls_fragment")) {
+            if matches!(group, Some("kcp" | "fec" | "parallax" | "xhttp" | "tls_fragment")) || setting.name == "ready_connections" {
                 assert_eq!(section(&setting), Section::Carrier, "{}", setting.name);
             } else {
                 assert_ne!(section(&setting), Section::Carrier, "{}", setting.name);
+            }
+        }
+    }
+
+    #[test]
+    fn ready_connections_are_offered_on_the_dialing_side_of_tcp_plain_only() {
+        for transport in every_transport().into_iter().chain([Transport::TcpPlain]) {
+            for (mode, server_dials) in [(Mode::Server, false), (Mode::Server, true), (Mode::Client, false), (Mode::Client, true)] {
+                let base = Scope::of_config(&json!({"mode":"client","paths":[{"addr":"192.0.2.1:1"}]})).unwrap();
+                let scope = Scope { mode, transport, server_dials, ..base };
+                let offered = names(&scope).iter().filter(|name| **name == "ready_connections").count();
+                assert_eq!(offered, usize::from(transport == Transport::TcpPlain && scope.dials()), "{scope:?}");
             }
         }
     }

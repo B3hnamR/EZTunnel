@@ -130,6 +130,16 @@ pub(super) async fn answer_speedtest(
 
 /// Server side: one speed test stream. Returns the bytes moved.
 async fn one_stream(pool: &Pool, download: bool, bytes: u64, tuning: Tuning) -> Result<u64> {
+    let direction = if download { "down" } else { "up" };
+    let target = format!("{direction}.{bytes}{TARGET_SUFFIX}");
+    // On `tcp-plain` the test takes the way the users' data takes.
+    if let Some(lane) = pool.lane(tuning.probe)
+        && let Some(lane) = super::plain::open(lane, &target, None, tuning).await
+    {
+        let moved = lane.test(download, bytes, tuning).await?;
+        ensure!(moved == bytes, "speed test stream closed early");
+        return Ok(moved);
+    }
     let session = pool
         .pick()
         .context("the tunnel is not connected to the other server")?;
@@ -138,12 +148,11 @@ async fn one_stream(pool: &Pool, download: bool, bytes: u64, tuning: Tuning) -> 
         session: session.clone(),
         id,
     };
-    let direction = if download { "down" } else { "up" };
     session
         .send(Frame::Open {
             id,
             kind: StreamKind::Tcp,
-            target: format!("{direction}.{bytes}{TARGET_SUFFIX}"),
+            target,
             proxy: None,
         })
         .await?;
@@ -408,6 +417,7 @@ mod tests {
             tcp_idle: None,
             stream_queue: 32,
             early_data: true,
+            probe: Duration::from_secs(5),
         };
         let server = {
             let path = path.clone();
@@ -456,6 +466,7 @@ mod tests {
             tcp_idle: None,
             stream_queue: 32,
             early_data: true,
+            probe: Duration::from_secs(5),
         }
     }
 

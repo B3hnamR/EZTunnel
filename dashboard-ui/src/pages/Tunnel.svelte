@@ -140,9 +140,11 @@
   let testing = $state(false);
   const busyKey = $derived(pendingKey(name, server));
   async function speedTest() {
-    if (pending[busyKey]) return say(t("busyT"), true);
+    // Taken once: leaving the page changes `name`, and with it what `busyKey` would say later.
+    const [held, tunnel, at] = [busyKey, name, server];
+    if (pending[held]) return say(t("busyT"), true);
     testing = true;
-    pending[busyKey] = "speedtest";
+    pending[held] = "speedtest";
     results = [];
     try {
       for (const [direction, streams] of [["down", 1], ["up", 1], ["down", 4], ["up", 4]]) {
@@ -150,7 +152,7 @@
         results.push(row);
         const i = results.length - 1;
         try {
-          const { status: code, data } = await runTool(name, "speedtest", { direction, streams, bytes: testSize << 20 }, server);
+          const { status: code, data } = await runTool(tunnel, "speedtest", { direction, streams, bytes: testSize << 20 }, at);
           results[i] = code === 200 ? { ...row, state: "done", bps: data.bytes_per_second, seconds: data.seconds } : { ...row, state: "failed", detail: data?.detail ?? "" };
           if (code !== 200) break;
         } catch {
@@ -159,7 +161,7 @@
         }
       }
     } finally {
-      delete pending[busyKey];
+      delete pending[held];
       testing = false;
     }
   }
@@ -197,17 +199,18 @@
 
   // Traffic count reset.
   function resetCount() {
-    ask(t("resetQ", name), t("resetText"), t("resetGo"), async () => {
-      if (pending[busyKey]) return say(t("busyT"), true);
-      pending[busyKey] = "restart";
+    const [held, tunnel, at] = [busyKey, name, server];
+    ask(t("resetQ", tunnel), t("resetText"), t("resetGo"), async () => {
+      if (pending[held]) return say(t("busyT"), true);
+      pending[held] = "restart";
       try {
-        const { status: code, data } = await runTool(name, "quota_reset", {}, server);
-        if (code !== 200) return say(`${t("failedT", name)} ${data?.detail ?? ""}`, true);
-        say(data.came_up === false ? t("notUpT", name) : t("resetDone", name), data.came_up === false);
+        const { status: code, data } = await runTool(tunnel, "quota_reset", {}, at);
+        if (code !== 200) return say(`${t("failedT", tunnel)} ${data?.detail ?? ""}`, true);
+        say(data.came_up === false ? t("notUpT", tunnel) : t("resetDone", tunnel), data.came_up === false);
       } catch {
-        say(t("slowT", name), true);
+        say(t("slowT", tunnel), true);
       } finally {
-        delete pending[busyKey];
+        delete pending[held];
       }
     });
   }

@@ -218,8 +218,9 @@ pub struct Options {
 
 /// The transports the first release checks, in the order they are shown. IPv6 is not a transport
 /// of its own here: with both servers' IPv6 addresses every case also runs over IPv6.
-pub const CHECKABLE: [Transport; 15] = [
+pub const CHECKABLE: [Transport; 16] = [
     Transport::Tcp,
+    Transport::TcpPlain,
     Transport::Wss,
     Transport::Https,
     Transport::Xhttps,
@@ -236,7 +237,8 @@ pub const CHECKABLE: [Transport; 15] = [
     Transport::Reality,
 ];
 
-/// The transports a preset selects: everything that needs nothing special.
+/// The transports a preset selects: everything that needs nothing special. `tcp-plain` is left out
+/// because it does not encrypt: it is checked when somebody chooses it.
 pub const RECOMMENDED: [Transport; 12] = [
     Transport::Tcp,
     Transport::Wss,

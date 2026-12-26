@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, Mutex, MutexGuard, Weak,
     },
     time::Duration,
 };
@@ -13,7 +13,6 @@ use std::{
 use byte_string::ByteStr;
 use kcp::KcpResult;
 use log::{debug, error, trace};
-use spin::Mutex as SpinMutex;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, Notify},
@@ -22,8 +21,19 @@ use tokio::{
 
 use crate::{batch::Incoming, skcp::KcpSocket, KcpConfig};
 
+/// The lock around a session's KCP machine. It is held while a batch goes to the kernel, so whoever
+/// waits for it sleeps: a spinning wait costs a whole core, and on a small server it can keep the
+/// holder itself from running. Added by eztunnel.
+pub struct SocketLock(Mutex<KcpSocket>);
+
+impl SocketLock {
+    pub fn lock(&self) -> MutexGuard<'_, KcpSocket> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 pub struct KcpSession {
-    socket: SpinMutex<KcpSocket>,
+    socket: SocketLock,
     closed: AtomicBool,
     session_expire: Duration,
     session_close_notifier: Option<(mpsc::Sender<(SocketAddr, Weak<KcpSession>)>, SocketAddr)>,
@@ -62,7 +72,7 @@ impl KcpSession {
         input_tx: mpsc::Sender<Vec<u8>>,
     ) -> KcpSession {
         KcpSession {
-            socket: SpinMutex::new(socket),
+            socket: SocketLock(Mutex::new(socket)),
             closed: AtomicBool::new(false),
             session_expire,
             session_close_notifier,
@@ -265,7 +275,7 @@ impl KcpSession {
         session
     }
 
-    pub fn kcp_socket(&self) -> &SpinMutex<KcpSocket> {
+    pub fn kcp_socket(&self) -> &SocketLock {
         &self.socket
     }
 

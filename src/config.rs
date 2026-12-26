@@ -30,6 +30,9 @@ pub enum MapKind {
 pub enum Transport {
     #[default]
     Tcp,
+    /// Users' TCP data crosses as it is, on connections of its own (see `engine::plain`).
+    #[serde(rename = "tcp-plain")]
+    TcpPlain,
     Kcp,
     Parallax,
     Mirage,
@@ -59,7 +62,7 @@ impl Transport {
     /// over many packets and need fewer; raw carriers and TUN have exactly one.
     pub fn auto_pool(self) -> usize {
         match self {
-            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 6,
+            Self::Tcp | Self::TcpPlain | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 6,
             Self::Kcp | Self::FecUdp | Self::Parallax => 3,
             Self::Mirage | Self::FecRaw | Self::FecRawGaming | Self::Tun => 1,
         }
@@ -68,7 +71,7 @@ impl Transport {
     /// How far the pool may grow under load when `connection_pool_max` is not set.
     pub fn auto_pool_max(self) -> usize {
         match self {
-            Self::Tcp | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 16,
+            Self::Tcp | Self::TcpPlain | Self::Tcp6 | Self::Http | Self::Https | Self::Ws | Self::Wss | Self::Xhttp | Self::Xhttps | Self::Grpc | Self::Http2 | Self::Reality => 16,
             Self::Kcp | Self::FecUdp | Self::Parallax => 8,
             Self::Mirage | Self::FecRaw | Self::FecRawGaming | Self::Tun => 1,
         }
@@ -677,6 +680,7 @@ impl Listener {
             server_public_key: String::new(),
             connection_pool: self.connection_pool,
             connection_pool_max: self.connection_pool_max,
+            ready_connections: self.ready_connections,
             retry_interval: 1,
             dial_timeout,
             local_address: self.local_address.clone(),
@@ -699,6 +703,7 @@ impl ClientPath {
             server_name: None,
             connection_pool: 1,
             connection_pool_max: 1,
+            ready_connections: 0,
             xhttp: self.xhttp.clone(),
             fec: self.fec.clone(),
             kcp: self.kcp.clone(),
@@ -759,6 +764,9 @@ pub struct Listener {
     /// With `server_dials`: most sessions under load (0 = automatic).
     #[serde(default)]
     pub connection_pool_max: usize,
+    /// `tcp-plain` with `server_dials`: connections kept ready for new users (0 = automatic).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ready_connections: usize,
     #[serde(default)]
     pub xhttp: XhttpOptions,
     #[serde(default)]
@@ -860,6 +868,9 @@ pub struct ClientPath {
     /// when the extra ones are idle); 0 (or absent) = automatic. Equal to the pool: no growth.
     #[serde(default)]
     pub connection_pool_max: usize,
+    /// `tcp-plain`: connections kept ready for new users (0 = automatic, see `ready_sizes`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ready_connections: usize,
     #[serde(default = "one_u64")]
     pub retry_interval: u64,
     #[serde(default = "ten")]
@@ -1153,6 +1164,20 @@ impl Config {
         let single = self.tun.is_some() || listener.raw.is_some();
         pool_sizes(listener.connection_pool, listener.connection_pool_max, listener.transport, single, share)
     }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Most `ready_connections` a side may ask for.
+pub const READY_MOST: usize = 512;
+
+/// The connections `tcp-plain` keeps ready for a `ready_connections` setting, and the most it
+/// keeps while many users come at once.
+pub fn ready_sizes(set: usize) -> (usize, usize) {
+    let ready = if set == 0 { 16 } else { set };
+    (ready, (ready * 16).clamp(ready, 1024))
 }
 
 fn fragment_is_default(value: &crate::fragment::TlsFragment) -> bool {
@@ -2241,6 +2266,10 @@ impl Config {
                         listener.connection_pool_max <= 1024,
                         "connection_pool_max must be 0 (automatic) to 1024"
                     );
+                    ensure!(
+                        listener.ready_connections <= READY_MOST,
+                        "ready_connections must be 0 (automatic) to {READY_MOST}"
+                    );
                     validate_tls_auto(
                         listener.tls_auto,
                         listener.transport,
@@ -2474,6 +2503,10 @@ impl Config {
                     ensure!(
                         path.connection_pool_max <= 1024,
                         "connection_pool_max must be 0 (automatic) to 1024"
+                    );
+                    ensure!(
+                        path.ready_connections <= READY_MOST,
+                        "ready_connections must be 0 (automatic) to {READY_MOST}"
                     );
                     ensure!(
                         (1..=30).contains(&path.retry_interval)

@@ -403,8 +403,8 @@
     if (was.sni != null && now.sni.trim() !== was.sni && sniOk) carrier.sni = now.sni.trim();
     if (was.game && now.game) {
       const g = now.game;
-      const same = g.on === was.game.on && (!g.on || (+g.port === was.game.port && +g.copies === was.game.copies && (g.iran_address ?? "") === (was.game.iran_address ?? "")));
-      if (!same) carrier.game = g.on ? { on: true, port: +g.port, copies: +g.copies, iran_address: g.iran_address || null } : { on: false };
+      const same = g.on === was.game.on && (!g.on || (+plain(g.port) === was.game.port && +plain(g.copies) === was.game.copies && (g.iran_address ?? "") === (was.game.iran_address ?? "")));
+      if (!same) carrier.game = g.on ? { on: true, port: +plain(g.port), copies: +plain(g.copies), iran_address: g.iran_address || null } : { on: false };
     }
     if (was.hopping && now.hopping && !hopError) {
       const h = now.hopping;
@@ -504,6 +504,57 @@
     return t("saveFailed");
   }
 
+  const hopOf = (h) => (h?.on ? { on: true, first: h.first, last: h.last } : { on: false });
+  /** What both ends must have the same, as a save sends it. */
+  const matching = (data) => ({
+    hopping: data.carrier?.hopping ? hopOf(data.carrier.hopping) : null,
+    lookalike: data.carrier?.lookalike ?? null,
+    site: data.carrier?.site ?? null,
+    hello: data.carrier?.hello ?? null,
+  });
+
+  /** After this end went back from `was`: the other end follows in what must match, where it still
+   *  has what this end had. Returns the problem to show, or null. */
+  async function undoThere(was) {
+    if (!onlineOthers.length) return null;
+    const { status, data: now } = await getEditable(name, server);
+    if (status !== 200) return { text: t("undoOtherFailed", onlineOthers[0].serverName), detail: now?.detail ?? "" };
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const [before, after] = [matching(was), matching(now)];
+    const portsBefore = (was.tunnel_ports ?? []).map((c) => c.port);
+    const portsAfter = (now.tunnel_ports ?? []).map((c) => c.port);
+    const fields = Object.keys(before).filter((k) => before[k] != null && after[k] != null && !same(before[k], after[k]));
+    const portsMoved = portsBefore.length === portsAfter.length && !same(portsBefore, portsAfter);
+    if (!fields.length && !portsMoved) return null;
+    for (const o of onlineOthers) {
+      const otherKey = pendingKey(o.name, o.server);
+      let answer;
+      try {
+        const there = await getEditable(o.name, o.server);
+        if (there.status !== 200) answer = there;
+        else {
+          const body = {};
+          const theirs = matching(there.data);
+          for (const k of fields) if (same(theirs[k], before[k])) body.carrier = { ...body.carrier, [k]: after[k] };
+          const list = there.data.tunnel_ports ?? [];
+          if (portsMoved && list.length === portsAfter.length) {
+            const ports = list.map((c, i) => (!c.fixed && c.port === portsBefore[i] && portsAfter[i] !== portsBefore[i] ? portsAfter[i] : null));
+            if (ports.some((p) => p != null)) body.tunnel_ports = ports;
+          }
+          if (!Object.keys(body).length) continue;
+          pending[otherKey] = "edit";
+          answer = await saveEdit(o.name, body, o.server);
+        }
+      } catch {
+        answer = { status: 504, data: null };
+      } finally {
+        delete pending[otherKey];
+      }
+      if (answer.status !== 200 || answer.data?.reverted) return { text: t("undoOtherFailed", o.serverName), detail: answer.data?.detail ?? "" };
+    }
+    return null;
+  }
+
   async function run(kind) {
     if (kind === "edit" && draft.trim() && !addDraft()) return;
     // Taken once: closing the panel clears `name`, and with it what `key` would say later.
@@ -574,6 +625,7 @@
           if (Object.keys(body).length) alsoThere.push({ ...o, body, mustMatch });
         }
       }
+      const was = screen;
       const { status, data } = kind === "undo" ? await undoEdit(name, server) : await saveEdit(name, sent, server);
       if (status !== 200) {
         problem = { text: failureText(status), detail: data?.detail ?? "" };
@@ -614,6 +666,14 @@
         await open(name, server);
         problem = text;
         return;
+      }
+      if (kind === "undo" && data.changed) {
+        const left = await undoThere(was);
+        if (left) {
+          await open(name, server);
+          problem = left;
+          return;
+        }
       }
       if (!data.changed) {
         say(t("noChangeT", name));
@@ -999,7 +1059,7 @@
       {/if}
       {#if askUndo}
         <div class="note warn eundo" role="alert">
-          <Icon name="undo" /><span class="grow">{t("undoQ")}</span>
+          <Icon name="undo" /><span class="grow">{t("undoQ")}{#if onlineOthers.length}{" "}{t("undoBoth", onlineOthers.map((o) => o.serverName).join(", "))}{/if}</span>
           <button class="btn" onclick={() => (askUndo = false)}>{t("cancel")}</button>
           <button class="btn danger" onclick={() => run("undo")}>{t("undoGo")}</button>
         </div>

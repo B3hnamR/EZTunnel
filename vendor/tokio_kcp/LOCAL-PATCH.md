@@ -32,3 +32,7 @@ EZTunnel's optional pacer (`fec.pacer`). Neither changes the KCP wire format.
 ## Peer pinning and replacement cleanup (EZTunnel)
 
 UDP-backed client streams connect their socket to the configured peer, including batched receives. Established conversation IDs are no longer replaced by incoming packet IDs; explicit conv=0 allocation remains supported. Session close notifications carry a weak identity reference, and the listener removes only that exact session, even if an address and conversation ID have been reused. The wire format is unchanged.
+
+## Sleeping lock (EZTunnel)
+
+The lock around a session's KCP machine is a standard mutex (`SocketLock`) instead of a spinning one, and the `spin` dependency is gone: the lock is held while a batch goes to the kernel, and waiting for it in a loop wasted processor time. The KCP wire format is unchanged.

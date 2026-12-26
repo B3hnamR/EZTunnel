@@ -42,17 +42,12 @@ impl Rotation {
     }
 
     fn mask(&self, nonce: u64, bytes: &mut [u8]) {
-        let mut mask = blake3::Hasher::new_keyed(&self.key);
-        mask.update(b"eztunnel wire v3 record mask");
-        mask.update(&nonce.to_be_bytes());
-        let mut stream = mask.finalize_xof();
-        let mut block = [0; 256];
-        for chunk in bytes.chunks_mut(block.len()) {
-            stream.fill(&mut block[..chunk.len()]);
-            for (byte, mask) in chunk.iter_mut().zip(&block) {
-                *byte ^= mask;
-            }
-        }
+        // The extended output of BLAKE3, keyed with the direction's key, over this text and the nonce.
+        const TEXT: &[u8; 28] = b"eztunnel wire v3 record mask";
+        let mut message = [0; TEXT.len() + 8];
+        message[..TEXT.len()].copy_from_slice(TEXT);
+        message[TEXT.len()..].copy_from_slice(&nonce.to_be_bytes());
+        crate::keystream::Stream::extended(&self.key, &message).apply(0, bytes);
     }
 
     pub fn encode(&self, nonce: u64, bytes: &mut [u8]) {
@@ -426,6 +421,21 @@ mod tests {
         codec.encode(5, &mut bytes);
         codec.decode(5, &mut bytes);
         assert_eq!(Frame::decode(&bytes).unwrap(), frame);
+    }
+
+    #[test]
+    fn v3_record_masks_are_those_of_0_17_0() {
+        let rotation = Rotation::new([6; 32]);
+        for (nonce, length) in [(0u64, 1usize), (1, 40), (u64::MAX - 3, 16_399)] {
+            let mut hasher = blake3::Hasher::new_keyed(&[6; 32]);
+            hasher.update(b"eztunnel wire v3 record mask");
+            hasher.update(&nonce.to_be_bytes());
+            let mut expected = vec![0; length];
+            hasher.finalize_xof().fill(&mut expected);
+            let mut got = vec![0; length];
+            rotation.mask(nonce, &mut got);
+            assert!(got == expected, "nonce {nonce}, length {length}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Authenticated reverse forwarding. Every task is owned by a enclosing JoinSet;
 //! dropping `run` closes tunnels, listeners, and forwarded sockets.
 use crate::{
-    config::{ClientPath, Config, Listener, Mode, decode_key},
+    config::{ClientPath, Config, Listener, Mode, Transport, decode_key},
     limits::{AcceptBackoff, PendingLimiter, RetryPause, jitter},
     stats::{Stats, report},
     transport::{self, SecureConnection},
@@ -28,6 +28,7 @@ use tokio::{
 mod control;
 mod failover;
 mod live_ports;
+mod plain;
 mod quality;
 mod receive_window;
 mod send_queue;
@@ -122,6 +123,8 @@ struct Tuning {
     stream_queue: usize,
     /// Send a new connection's data without waiting for `Opened` (`stream_early_data`).
     early_data: bool,
+    /// How long a connection may leave a question unanswered (`probe_sec`).
+    probe: Duration,
 }
 
 impl Tuning {
@@ -134,6 +137,7 @@ impl Tuning {
                 .then(|| Duration::from_secs(config.timeouts.tcp_idle_sec)),
             stream_queue: config.queues.stream_frames,
             early_data: config.stream_early_data,
+            probe: Duration::from_secs(config.timeouts.probe_sec),
         }
     }
 }
@@ -143,6 +147,8 @@ impl Tuning {
 enum Opening {
     /// The far side already confirmed the stream (`Opened` was received).
     Open,
+    /// This side connected to the destination itself.
+    Reached,
     /// Early data: the far side is still connecting. It must answer `Opened` (or `Error`) within
     /// this time; data sent meanwhile waits in its stream queue.
     Pending(Duration),
@@ -668,8 +674,15 @@ struct Pool {
     turn: AtomicUsize,
     quality_steering: bool,
     quality_fresh_ms: u64,
+    /// Ready connections of the `tcp-plain` listeners.
+    lanes: Vec<Arc<plain::Lanes>>,
 }
 impl Pool {
+    /// A ready `tcp-plain` connection, when there is one.
+    fn lane(&self, probe: Duration) -> Option<tokio::sync::oneshot::Receiver<plain::Ready>> {
+        self.lanes.iter().find_map(|lanes| lanes.take(probe))
+    }
+
     fn insert(&self, session: &Arc<Session>) {
         let mut entries = self
             .sessions
@@ -911,6 +924,14 @@ impl Sessions {
         }
     }
 
+    /// A ready `tcp-plain` connection for a new user, when there is one.
+    fn lane(&self, probe: Duration) -> Option<tokio::sync::oneshot::Receiver<plain::Ready>> {
+        match self {
+            Sessions::Pool(pool) => pool.lane(probe),
+            Sessions::Failover(failover) => failover.only_pool().and_then(|pool| pool.lane(probe)),
+        }
+    }
+
     fn crowded(&self) -> bool {
         match self {
             Sessions::Pool(pool) => pool.crowded(),
@@ -1009,7 +1030,13 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
     }
     match config.mode {
         Mode::Server => {
+            let lanes: Vec<Option<Arc<plain::Lanes>>> = config
+                .listeners
+                .iter()
+                .map(|listener| (listener.transport == Transport::TcpPlain).then(Arc::default))
+                .collect();
             let all = Arc::new(Pool {
+                lanes: lanes.iter().flatten().cloned().collect(),
                 quality_steering: config.path_quality_steering,
                 quality_fresh_ms: config.heartbeat_sec.saturating_mul(3000).max(1000),
                 ..Pool::default()
@@ -1041,11 +1068,11 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                 tasks.spawn(async move { control::serve(&path, Some(all), stats, tuning,gaming,changes).await });
             }
             let fresh_ms = config.heartbeat_sec.saturating_mul(3000).max(1000);
-            let locals: Vec<Arc<Pool>> = config
-                .listeners
-                .iter()
-                .map(|_| {
+            let locals: Vec<Arc<Pool>> = lanes
+                .into_iter()
+                .map(|lanes| {
                     Arc::new(Pool {
+                        lanes: lanes.into_iter().collect(),
                         quality_steering: config.path_quality_steering,
                         quality_fresh_ms: fresh_ms,
                         ..Pool::default()
@@ -1117,6 +1144,8 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                 let gaming=gaming.clone();
                 tasks.spawn(async move { control::serve(&path, None, stats, tuning,gaming,None).await });
             }
+            // User connections on `tcp-plain` lanes; those on sessions have `max_streams` each.
+            let room = Arc::new(Semaphore::new(config.max_streams));
             let slots = Arc::new(Semaphore::new(config.max_connections));
             let pending =
                 PendingLimiter::new(config.max_pending_handshakes, config.max_pending_per_ip);
@@ -1129,8 +1158,21 @@ pub(crate) async fn run_forwarding(config: Config, stats: Arc<Stats>) -> Result<
                         slots.clone(),
                         pending.clone(),
                         stats.clone(),
+                        room.clone(),
                     ));
                     continue;
+                }
+                if path.transport == Transport::TcpPlain {
+                    let (path, config, private, stats, room) = (path.clone(), config.clone(), private.clone(), stats.clone(), room.clone());
+                    tasks.spawn(plain::keep_ready(path.ready_connections, config.timeouts.retry_max_sec, move |mut ticket: plain::Ticket| {
+                        let (path, config, private, stats, room) = (path.clone(), config.clone(), private.clone(), stats.clone(), room.clone());
+                        async move {
+                            let place = room.try_acquire_owned().context("as many users as max_streams allows")?;
+                            let lane = transport::connect_lane(&path, &private).await.inspect_err(|error| dial_failed(&path.addr, error))?;
+                            ticket.connected();
+                            plain::answer(lane, config, stats, place, Some(ticket)).await
+                        }
+                    }));
                 }
                 let (base, most) = config.path_pool(path);
                 let most = most.min(config.max_connections);
@@ -1231,6 +1273,19 @@ async fn server_listener(
                 false,
             ));
         }
+        if let Some(lanes) = local.lanes.first().cloned() {
+            let (listener, config, private, allowed) = (listener.clone(), config.clone(), private.clone(), allowed.clone());
+            connections.spawn(plain::keep_ready(listener.ready_connections, config.timeouts.retry_max_sec, move |mut ticket: plain::Ticket| {
+                let (listener, config, private, allowed, lanes) = (listener.clone(), config.clone(), private.clone(), allowed.clone(), lanes.clone());
+                async move {
+                    let lane = transport::connect_lane_responder(&listener, &private, &allowed, config.timeouts.server_dial_sec)
+                        .await
+                        .inspect_err(|error| dial_failed(&listener.addr, error))?;
+                    ticket.connected();
+                    lanes.offer(lane, &config, Some(ticket)).await
+                }
+            }));
+        }
         let (listener, config, private, allowed, local, all, slots, stats) =
             (listener.clone(), config.clone(), private.clone(), allowed.clone(), local.clone(), all.clone(), slots.clone(), stats.clone());
         let pool = load.clone();
@@ -1260,8 +1315,20 @@ async fn server_listener(
                 let listener = listener.clone();
                 let private = private.clone();
                 connections.spawn(async move {
-                    let secure = match transport::accept_listener(stream, &listener, &private, &allowed, Duration::from_secs(config.timeouts.handshake_sec)).await {
-                        Ok(secure) => secure,
+                    let handshake = Duration::from_secs(config.timeouts.handshake_sec);
+                    let accepted = if listener.transport == Transport::TcpPlain {
+                        transport::accept_plain(stream, &listener, &private, &allowed, handshake).await
+                    } else {
+                        transport::accept_listener(stream, &listener, &private, &allowed, handshake).await.map(|secure| transport::Called::Session(Box::new(secure)))
+                    };
+                    let secure = match accepted {
+                        Ok(transport::Called::Session(secure)) => *secure,
+                        Ok(transport::Called::Lane(lane)) => {
+                            // The peer proved itself: the lane no longer counts as a pending connection.
+                            drop(waiting);
+                            let lanes = local.lanes.first().context("this listener keeps no plain connections")?;
+                            return lanes.offer(lane, &config, None).await;
+                        }
                         Err(error) => { stats.reject_connection(); return Err(error); }
                     };
                     // V02: the slot is taken only after liveness proof (see Admission); until
@@ -1392,6 +1459,7 @@ async fn client_reverse_listener(
     slots: Arc<Semaphore>,
     pending: Arc<PendingLimiter>,
     stats: Arc<Stats>,
+    room: Arc<Semaphore>,
 ) -> Result<()> {
     let mut acceptor = crate::kcp_carrier::Acceptor::bind(&path.listen_config()).await?;
     let mut sessions = JoinSet::new();
@@ -1411,9 +1479,21 @@ async fn client_reverse_listener(
                 };
                 let (path, config, slots, stats) = (path.clone(), config.clone(), slots.clone(), stats.clone());
                 let private = private.clone();
+                let room = room.clone();
                 sessions.spawn(async move {
-                    let secure = match transport::accept_initiator(incoming, &path, &private).await {
-                        Ok(secure) => secure,
+                    let accepted = if path.transport == Transport::TcpPlain {
+                        transport::accept_plain_initiator(incoming, &path, &private, Duration::from_secs(config.timeouts.handshake_sec)).await
+                    } else {
+                        transport::accept_initiator(incoming, &path, &private).await.map(|secure| transport::Called::Session(Box::new(secure)))
+                    };
+                    let secure = match accepted {
+                        Ok(transport::Called::Session(secure)) => *secure,
+                        Ok(transport::Called::Lane(lane)) => {
+                            // The peer proved itself: the lane no longer counts as a pending connection.
+                            drop(waiting);
+                            let place = room.try_acquire_owned().context("as many users as max_streams allows")?;
+                            return plain::answer(lane, config, stats, place, None).await;
+                        }
                         Err(error) => { stats.reject_connection(); return Err(error); }
                     };
                     let admission = Admission { slots, pending: Some(waiting) };
@@ -1816,17 +1896,7 @@ async fn session_body(
                             }
                             continue;
                         }
-                        if !config.allowed_targets.iter().any(|allowed| target_allowed(allowed, &target)) {
-                            // Logged on the 1st, 2nd, 4th, 8th ... refusal: visible, but a peer
-                            // that keeps asking cannot flood the log.
-                            let count = session.stats.targets_denied.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count.is_power_of_two() {
-                                tracing::warn!(
-                                    target = %target.chars().take(100).collect::<String>(),
-                                    refused = count,
-                                    "the other server asked for a destination that allowed_targets does not list; refused"
-                                );
-                            }
+                        if !plain::allowed(&config, &target, &session.stats) {
                             let _ = session.tx.try_send(Frame::Error { id, message: "target not allowed".into() });
                             continue;
                         }
@@ -2033,7 +2103,8 @@ async fn relay_tcp(
     opening: Opening,
     rate: &crate::rate::Limit,
 ) -> Result<()> {
-    let opened = AtomicBool::new(matches!(opening, Opening::Open));
+    let to_user = !matches!(opening, Opening::Reached);
+    let opened = AtomicBool::new(!matches!(opening, Opening::Pending(_)));
     // The receive window is widened only once the far side knows the stream: the credit frames
     // overtake queued frames, so sent earlier they could arrive before `Open` and be ignored.
     let mut window = receive_window::ReceiveWindow::new(session, id);
@@ -2047,13 +2118,21 @@ async fn relay_tcp(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
     };
+    let uploaded = tokio::sync::Notify::new();
+    // Set when the other side ended the connection although this user still sends.
+    let refused = AtomicBool::new(false);
+    // Ends only with an error; `download` is told when everything went out.
     let upload = async {
         let mut buffer = vec![0; DATA_SIZE];
         loop {
             let count = read.read(&mut buffer).await?;
             if count == 0 {
                 session.send(Frame::Eof { id }).await?;
-                return Ok::<(), anyhow::Error>(());
+                uploaded.notify_one();
+                // The other direction may wait long for its next bytes; nothing else would tell it
+                // that nobody is left to take them.
+                plain::broken(read.as_ref()).await;
+                return Err::<(), anyhow::Error>(anyhow::anyhow!("connection reset"));
             }
             touch();
             rate.upload(count).await;
@@ -2065,7 +2144,7 @@ async fn relay_tcp(
         }
     };
     let download = async {
-        loop {
+        let lost = loop {
             match window.next(&mut rx).await {
                 Some(Frame::Opened { .. }) if !opened.load(Ordering::Acquire) => {
                     opened.store(true, Ordering::Release);
@@ -2076,7 +2155,9 @@ async fn relay_tcp(
                 }
                 Some(Frame::Data { data, .. }) => {
                     rate.download(data.len()).await;
-                    write.write_all(&data).await?;
+                    if let Err(error) = write.write_all(&data).await {
+                        break Some(error);
+                    }
                     touch();
                     session
                         .stats
@@ -2084,13 +2165,27 @@ async fn relay_tcp(
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
                     window.consumed().await?;
                 }
-                Some(Frame::Eof { .. }) => {
-                    write.shutdown().await?;
-                    return Ok::<(), anyhow::Error>(());
-                }
+                Some(Frame::Eof { .. }) => break write.shutdown().await.err(),
                 Some(Frame::Close { .. }) | None => bail!("remote stream closed"),
                 Some(Frame::Error { message, .. }) => bail!("remote stream error: {message}"),
                 _ => bail!("invalid frame for TCP stream state"),
+            }
+        };
+        // This direction is over: everything arrived, or the receiver is gone. What it sent before
+        // (an early answer to an upload) still goes out; data that arrives for it meanwhile is
+        // thrown away, without credit for more.
+        loop {
+            tokio::select! {
+                biased;
+                () = uploaded.notified() => return lost.map_or(Ok(()), |error| Err(error.into())),
+                frame = window.next(&mut rx) => match frame {
+                    Some(Frame::Data { .. } | Frame::Eof { .. }) => {}
+                    _ => {
+                        // Not for a destination: its user is gone, and a download would go on for nothing.
+                        refused.store(to_user && lost.is_none(), Ordering::Release);
+                        bail!("remote stream closed");
+                    }
+                }
             }
         }
     };
@@ -2108,11 +2203,23 @@ async fn relay_tcp(
     };
     // Keep receiving/crediting while upload waits for its own credit. Both
     // directions must reach EOF before returning (TCP half-close semantics).
-    tokio::select! {
-        result = async { tokio::try_join!(upload, download).map(|_| ()) } => result,
+    let result = tokio::select! {
+        result = upload => result,
+        result = download => result,
         result = watchdog => result,
         result = open_deadline(opening, &opened) => result,
+    };
+    if refused.load(Ordering::Acquire) {
+        // Closing a connection with unread data resets it, and the user would lose the end of
+        // the answer that is still on its way.
+        let _ = time::timeout(plain::GIVE_UP, async {
+            let mut buffer = vec![0; DATA_SIZE];
+            while read.read(&mut buffer).await? > 0 {}
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
     }
+    result
 }
 
 async fn session_scope<F>(session: &Session, future: F) -> Result<()>
@@ -2163,7 +2270,7 @@ async fn target_stream(
                     .context("write the PROXY protocol header")?;
             }
             session.send(Frame::Opened { id }).await?;
-            relay_tcp(socket, session, id, rx, tuning.tcp_idle, Opening::Open, &crate::rate::Limit::none()).await
+            relay_tcp(socket, session, id, rx, tuning.tcp_idle, Opening::Reached, &crate::rate::Limit::none()).await
         }
         StreamKind::Udp => {
             let addr = crate::dial::udp_address(target, tuning.connect).await?;
@@ -2289,22 +2396,28 @@ async fn tcp_map(
                     continue;
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else { stats.refuse_stream(); continue; };
-                let Some(session) = pool.pick() else { stats.refuse_stream(); continue; };
-                let Ok((id, mut rx)) = session.register(None) else { stats.refuse_stream(); continue; };
-                let guard = StreamGuard { session: session.clone(), id };
+                if let Some(lane) = pool.lane(tuning.probe) {
+                    let (pool, stats) = (pool.clone(), stats.clone());
+                    tasks.spawn(async move {
+                        let (_permit, _user) = (permit, user_slot);
+                        socket.set_nodelay(true)?;
+                        if let Some(mut lane) = plain::open(lane, &target, proxy, tuning).await {
+                            let _counted = plain::Counted::new(&stats);
+                            if !tuning.early_data {
+                                lane.confirmed(tuning.open).await?;
+                            }
+                            return lane.relay(socket, tuning, &rate, &stats).await;
+                        }
+                        // The lane broke just now: an ordinary session carries this user.
+                        let Some((session, id, rx, _guard)) = on_session(&pool) else { stats.refuse_stream(); return Ok(()); };
+                        forward(&session, id, rx, socket, target, proxy, tuning, &rate).await
+                    });
+                    continue;
+                }
+                let Some((session, id, rx, guard)) = on_session(&pool) else { stats.refuse_stream(); continue; };
                 tasks.spawn(async move {
                     let (_permit, _guard, _user) = (permit, guard, user_slot);
-                    session_scope(&session, close_stream(&session, id, async {
-                        socket.set_nodelay(true)?;
-                        session.send(Frame::Open { id, kind: StreamKind::Tcp, target, proxy }).await?;
-                        let opening = if tuning.early_data {
-                            Opening::for_new_stream(&tuning)
-                        } else {
-                            await_open(&mut rx, tuning.open).await?;
-                            Opening::Open
-                        };
-                        relay_tcp(socket, &session, id, rx, tuning.tcp_idle, opening, &rate).await
-                    })).await
+                    forward(&session, id, rx, socket, target, proxy, tuning, &rate).await
                 });
             }
             result = tasks.join_next(), if !tasks.is_empty() => { log_forward_result(result); }
@@ -2317,6 +2430,39 @@ async fn tcp_map(
         log_forward_result(Some(result));
     }
     Ok(())
+}
+
+/// A place for a new user connection on a session.
+fn on_session(pool: &Sessions) -> Option<(Arc<Session>, u32, mpsc::Receiver<Frame>, StreamGuard)> {
+    let session = pool.pick()?;
+    let (id, rx) = session.register(None).ok()?;
+    let guard = StreamGuard { session: session.clone(), id };
+    Some((session, id, rx, guard))
+}
+
+/// Carries a forwarded port's user connection over a session.
+#[allow(clippy::too_many_arguments)]
+async fn forward(
+    session: &Arc<Session>,
+    id: u32,
+    mut rx: mpsc::Receiver<Frame>,
+    socket: TcpStream,
+    target: String,
+    proxy: Option<crate::wire::ProxyInfo>,
+    tuning: Tuning,
+    rate: &crate::rate::Limit,
+) -> Result<()> {
+    session_scope(session, close_stream(session, id, async {
+        socket.set_nodelay(true)?;
+        session.send(Frame::Open { id, kind: StreamKind::Tcp, target, proxy }).await?;
+        let opening = if tuning.early_data {
+            Opening::for_new_stream(&tuning)
+        } else {
+            await_open(&mut rx, tuning.open).await?;
+            Opening::Open
+        };
+        relay_tcp(socket, session, id, rx, tuning.tcp_idle, opening, rate).await
+    })).await
 }
 
 fn log_forward_result(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>) {
@@ -2646,6 +2792,19 @@ async fn socks_stream(
             return socks_udp::associate(socket, pool, users, limit, tuning, stats,gaming).await;
         }
     };
+    if let Some(lane) = pool.lane(tuning.probe) {
+        if let Some(mut lane) = plain::open(lane, &target, None, tuning).await {
+            let _counted = plain::Counted::new(&stats);
+            if !tuning.early_data {
+                if let Err(error) = lane.confirmed(tuning.open).await {
+                    socks_reply(&mut socket, 2).await?;
+                    return Err(error);
+                }
+            }
+            socks_reply(&mut socket, 0).await?;
+            return lane.relay(socket, tuning, &rate, &stats).await;
+        }
+    }
     let Some(session) = pool.pick() else {
         stats.refuse_stream();
         socks_reply(&mut socket, 3).await?;
@@ -3190,6 +3349,7 @@ mod tests {
             tcp_idle: None,
             stream_queue,
             early_data: true,
+            probe: Duration::from_secs(5),
         };
         assert_eq!(udp_queue(&tuning(32)), UDP_QUEUE);
         assert_eq!(udp_queue(&tuning(1000)), 1000, "a larger setting is kept");
