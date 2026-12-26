@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.0 (2026-12-27)
 
 ### New transport: TCP-PLAIN
 
@@ -12,7 +12,7 @@
   a route that is not filtered. It is never chosen for you. The handshake, the destination's name, UDP
   and the tunnel's own messages stay encrypted.
 - `ready_connections` sets how many connections wait ready for new users. The terminal, the dashboard
-  and the transport check offer TCP-PLAIN too. Both servers need this version for it.
+  and the transport check offer TCP-PLAIN too. Both servers need 0.18.0 for it.
 
 ### Faster
 
@@ -41,7 +41,7 @@
 
 ### Updating
 
-- Tunnels from 0.17.0 keep working, also with this version on one end only.
+- Tunnels from 0.17.0 keep working, also with 0.18.0 on one end only.
 
 ## 0.17.0 (2026-12-23)
 
