@@ -16,9 +16,15 @@
 
 ### Faster
 
-- TCP-based transports need much less processor time for the same traffic. Between two servers about
-  80 ms apart, one TCP tunnel at 800 Mbit/s went from about 185% to 100% of a core.
-- KCP no longer spends processor time waiting for a lock.
+- **TCP, WS, HTTP, XHTTP and PARALLAX** need much less processor time. They hide the shape of their
+  traffic themselves, and that step now works on eight blocks at once. Where the processor was the
+  limit, one connection became about 1.5 to 2 times faster in our lab. Between two servers about 80 ms
+  apart, one TCP tunnel at 800 Mbit/s went from about 185% to 100% of a core.
+- The bytes on the wire are the same, so one updated server already gains; update both for the full gain.
+- **KCP and FEC-UDP** no longer spend processor time waiting for a lock: about 20% less on the sending
+  side, at the same speed.
+- WSS, HTTPS, XHTTPS, GRPC and HTTP2 never had that step, because TLS does it for them. Their speed
+  changes little.
 
 ### Fixed
 
