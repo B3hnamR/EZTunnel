@@ -1,7 +1,7 @@
 //! The hub's side of other servers: which agents may connect, the one-time join tokens, and the
 //! agents connected now with their latest snapshot. Requests to an agent (start a tunnel, read a
 //! log) go over its link and wait for the answer.
-use super::link::{self, JoinCode};
+use super::link::{self, JoinCode, Reverse};
 use super::ops::refused;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ const MAX_TOKENS: usize = 32;
 /// The first message after the handshake must arrive within this time.
 const FIRST_MESSAGE: Duration = Duration::from_secs(15);
 /// The dashboard sends every agent a message at least this often.
-const HEARTBEAT: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(5);
 /// An agent that sent nothing for this long is shown as offline.
 pub const OFFLINE_AFTER: u64 = 20;
 
@@ -48,6 +48,8 @@ pub struct Registered {
     /// A display name set on the dashboard; `name` keeps what the server called itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverse: Option<Reverse>,
 }
 
 /// An agent connected now.
@@ -103,13 +105,19 @@ impl Drop for RemoteFollow {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Joining([u8; 16]),
+    Registered(String),
+}
+
 pub struct Fleet {
     dir: PathBuf,
     private: [u8; 32],
     public: [u8; 32],
     registry: Mutex<Vec<Registered>>,
     carrier: Mutex<Option<String>>,
-    tokens: Mutex<HashMap<[u8; 16], u64>>,
+    tokens: Mutex<HashMap<[u8; 16], (u64, Option<Reverse>, Option<u16>)>>,
     live: Mutex<HashMap<String, Connected>>,
     next_request: AtomicU64,
     /// Each joined server's history, kept by this server (`history/servers/ID`).
@@ -198,15 +206,25 @@ impl Fleet {
 
     /// A one-time code for `eztunnel agent join`, valid for `JOIN_VALID`.
     pub fn join_code(&self, host: &str, port: u16) -> Result<(String, u64)> {
+        self.join_with(host, port, None)
+    }
+
+    pub(super) fn join_with(&self, host: &str, port: u16, reverse: Option<Reverse>) -> Result<(String, u64)> {
+        self.make_code(host, port, reverse, None)
+    }
+
+    pub(super) fn make_code(&self, host: &str, port: u16, reverse: Option<Reverse>, discover_port: Option<u16>) -> Result<(String, u64)> {
+        let reverse = reverse.map(Reverse::check).transpose()?;
+        ensure!(discover_port.is_none_or(|p| p >= 1024 && reverse.is_none()), "invalid automatic agent port");
         let now = super::now();
         let mut tokens = self.tokens.lock().unwrap();
-        tokens.retain(|_, expires| *expires > now);
+        tokens.retain(|_, (expires, _, _)| *expires > now);
         ensure!(tokens.len() < MAX_TOKENS, "too many join codes are waiting; wait a few minutes");
         let mut token = [0u8; 16];
         super::random_bytes(&mut token)?;
         let expires = now + JOIN_VALID.as_secs();
-        tokens.insert(token, expires);
-        let code = JoinCode { host: host.to_string(), port, hub_key: self.public, token, carrier: self.carrier.lock().unwrap().clone() };
+        tokens.insert(token, (expires, reverse, discover_port));
+        let code = JoinCode { host: host.to_string(), port, hub_key: self.public, token, reverse, discover_port, carrier: self.carrier.lock().unwrap().clone() };
         Ok((code.encode(), expires))
     }
 
@@ -216,11 +234,84 @@ impl Fleet {
         !self.tokens.lock().unwrap().contains_key(&code.token)
     }
 
-    fn take_token(&self, token: &[u8; 16]) -> bool {
-        let now = super::now();
+    fn take_token(&self, token: &[u8; 16], target: Option<&Target>, observed: Option<std::net::IpAddr>) -> Option<Option<Reverse>> {
         let mut tokens = self.tokens.lock().unwrap();
-        tokens.retain(|_, expires| *expires > now);
-        tokens.remove(token).is_some()
+        let (expires, reverse, discover_port) = *tokens.get(token)?;
+        if expires <= super::now() { return None; }
+        match target {
+            None if !reverse.is_some_and(|r| r.only) => {}
+            Some(Target::Joining(expected)) if expected == token && reverse.is_some() => {}
+            _ => return None,
+        }
+        tokens.remove(token);
+        Some(reverse.or_else(|| Reverse::observed(observed?, discover_port?)))
+    }
+
+    /// Keep a single dial task per configured registration or unexpired code.
+    /// The owning dashboard task cancels outstanding dials on shutdown.
+    pub(super) async fn reverse_loop(self: Arc<Self>, event: impl Fn(std::net::IpAddr, &str, String) + Clone + Send + Sync + 'static) {
+        // Use the same pinned TLS carrier as the checker. Authentication and
+        // authorization still happen inside it, including the expected peer check.
+        let carrier = self.carrier.lock().unwrap().clone();
+        let connector = match carrier {
+            Some(text) => {
+                let config = crate::tunnel_key::TunnelKey::parse(&text)
+                    .and_then(|key| key.tls(None)?.client_config());
+                match config {
+                    Ok(config) => Some(tokio_rustls::TlsConnector::from(config)),
+                    Err(error) => {
+                        eprintln!("reverse agent TLS unavailable: {error:#}");
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut running = std::collections::HashSet::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            while let Some(done) = tasks.try_join_next() {
+                if let Ok(target) = done { running.remove(&target); }
+            }
+            let now = super::now();
+            let mut wanted = Vec::new();
+            for (&token, &(expires, reverse, _)) in self.tokens.lock().unwrap().iter() {
+                if let Some(r) = reverse && expires > now { wanted.push((Target::Joining(token), r)); }
+            }
+            {
+                let registry = self.registry.lock().unwrap();
+                let live = self.live.lock().unwrap();
+                for r in registry.iter() {
+                    if let Some(reverse) = r.reverse && !live.contains_key(&r.id) {
+                        wanted.push((Target::Registered(r.key.clone()), reverse));
+                    }
+                }
+            }
+            for (target, reverse) in wanted {
+                if !running.insert(target.clone()) { continue; }
+                let hub = self.clone();
+                let event = event.clone();
+                let tls = connector.clone();
+                tasks.spawn(async move {
+                    let addr = reverse.endpoint;
+                    if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await {
+                        let _ = stream.set_nodelay(true);
+                        let audit = |kind: &str, detail| event(addr.ip(), kind, detail);
+                        if let Some(tls) = tls {
+                            let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+                            if let Ok(Ok(io)) = tokio::time::timeout(Duration::from_secs(3), tls.connect(name, stream)).await {
+                                let _ = hub.serve_from(io, audit, Some(&target), None).await;
+                            }
+                        } else {
+                            let _ = hub.serve_from(stream, audit, Some(&target), None).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    target
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// The registered servers with what is known about each now.
@@ -237,6 +328,8 @@ impl Fleet {
                     "id": r.id,
                     "name": r.label.as_ref().unwrap_or(&r.name),
                     "joined_name": r.name,
+                    "agent_endpoint": r.reverse.map(|rev| rev.endpoint.to_string()),
+                    "direction": r.reverse.map_or("normal", |r| if r.only { "reverse" } else { "auto" }),
                     "added": r.added,
                     "online": seen.is_some_and(|s| now.saturating_sub(s) < OFFLINE_AFTER),
                     "last_seen": seen,
@@ -344,16 +437,52 @@ impl Fleet {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_at(stream, None, event).await
+    }
+
+    pub(super) async fn serve_at<S>(self: &Arc<Self>, stream: S, ip: Option<std::net::IpAddr>, event: impl Fn(&str, String)) -> Result<String>
+    where S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.serve_from(stream, event, None, ip).await
+    }
+
+    async fn serve_from<S>(self: &Arc<Self>, stream: S, event: impl Fn(&str, String), target: Option<&Target>, observed: Option<std::net::IpAddr>) -> Result<String>
+    where S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut reader, mut writer, key) =
             tokio::time::timeout(Duration::from_secs(10), link::accept(stream, &self.private))
                 .await
                 .context("agent handshake timed out")??;
         let id = id_of(&key);
-        let known = self.registry.lock().unwrap().iter().any(|r| r.key == hex::encode(key));
-        let first = tokio::time::timeout(FIRST_MESSAGE, reader.recv())
-            .await
-            .context("agent sent nothing")??;
-        if !known {
+        let peer = hex::encode(key);
+        if let Some(Target::Registered(expected)) = target {
+            ensure!(*expected == peer, "unexpected reverse agent identity");
+        }
+        // Probe streams never register, consume a token, displace the active
+        // connection or appear online. Only the selected stream continues.
+        let first = tokio::time::timeout(FIRST_MESSAGE, async {
+            let mut first = reader.recv().await?;
+            if first["type"] == "ping" {
+                for seq in 0..crate::control_routes::PROBES {
+                    ensure!(first["type"] == "ping" && first["seq"] == seq, "invalid agent probe");
+                    writer.send(&json!({"type":"ping","seq":seq,"data":"v".repeat(1024)})).await?;
+                    first = reader.recv().await?;
+                }
+            }
+            anyhow::Ok(first)
+        }).await.context("agent sent nothing")??;
+        let registered = self.registry.lock().unwrap().iter().find(|r| r.key == peer).cloned();
+        let known = registered.is_some();
+        if let Some(r) = registered && first["type"] != "join" {
+            ensure!(first["type"] == "hello", "expected a registered agent greeting");
+            match target {
+                Some(Target::Registered(_)) if r.reverse.is_some() => {}
+                None if !r.reverse.is_some_and(|r| r.only) => {}
+                _ => bail!("unexpected agent direction"),
+            }
+        }
+        let mut joined_reverse = None;
+        if !known || first["type"] == "join" {
             if first["type"] != "join" {
                 // A server removed here: said so, so its agent stops asking every few seconds (an
                 // agent from before 0.16.0 does not read it and keeps trying, as before).
@@ -366,11 +495,12 @@ impl Fleet {
                 .ok()
                 .and_then(|t| t.try_into().ok())
                 .context("join without a token")?;
-            if !self.take_token(&token) {
+            let Some(reverse) = self.take_token(&token, target, observed.filter(|_| first["discover"] == true)) else {
                 let _ = writer.send(&json!({"type": "refused", "reason": "the join code is unknown, used or expired"})).await;
                 event("server_refused", "join code unknown, used or expired".into());
                 bail!("join with an unknown, used or expired code");
-            }
+            };
+            joined_reverse = reverse;
             let name: String = first["name"]
                 .as_str()
                 .unwrap_or("server")
@@ -379,16 +509,26 @@ impl Fleet {
                 .take(63)
                 .collect();
             let mut registry = self.registry.lock().unwrap();
-            registry.retain(|r| r.id != id);
+            let mut updated = registry.clone();
             let name = if name.is_empty() { "server".to_string() } else { name };
-            registry.push(Registered { id: id.clone(), key: hex::encode(key), name: name.clone(), added: super::now(), label: None });
-            self.save_registry(&registry)?;
+            if let Some(previous) = updated.iter_mut().find(|r| r.key == peer) {
+                previous.reverse = reverse;
+            } else {
+                ensure!(!updated.iter().any(|r| r.id == id), "duplicate server id");
+                updated.push(Registered { id: id.clone(), key: peer, name: name.clone(), added: super::now(), label: None, reverse });
+            }
+            self.save_registry(&updated)?;
+            *registry = updated;
             event("server_joined", format!("{name} ({id})"));
         }
         // `heartbeat` promises a message at least this often, so an agent on a route that went
         // silent notices and looks for another way; an agent from before it ignores the field.
         let carrier = self.carrier.lock().unwrap().clone();
-        writer.send(&json!({"type": "welcome", "id": id, "heartbeat": HEARTBEAT.as_secs(), "carrier": carrier})).await?;
+        let confirm = first["confirm"] == true && first["type"] == "hello";
+        writer.send(&json!({"type": "welcome", "id": id, "heartbeat": HEARTBEAT.as_secs(), "carrier": carrier, "probe": true, "confirm": confirm, "reverse": joined_reverse})).await?;
+        // A direction change is a registration transaction, never a second
+        // running link. The agent reloads the settings after saving them.
+        if known && first["type"] == "join" { return Ok("agent settings updated".into()); }
         let history = self.history(&id).context("open the server's history")?;
 
         // Complete frames outside select: losing a select branch must not discard bytes.
@@ -408,9 +548,14 @@ impl Fleet {
         let hello = if first["type"] == "hello" { first.clone() } else { first.get("hello").cloned().unwrap_or(Value::Null) };
         let link = self.next_request.fetch_add(1, Ordering::Relaxed);
         let streams: Streams = Arc::default();
-        // The registration socket normally closes after welcome. Only advertise
-        // a usable agent after its hello or a subsequent message on this link.
-        let seen = (first["type"] == "hello").then(super::now);
+        // A hello can get through even when the next packet is lost. Wait for
+        // traffic after welcome before advertising this link as online.
+        let seen = None;
+        let agent_link = first["type"] == "hello";
+        let mut waiting_for_update = agent_link;
+        let mut last_message = tokio::time::Instant::now();
+        let mut last_ack = last_message;
+        let mut confirmed = !confirm;
         let replaced = self.live.lock().unwrap().insert(
             id.clone(),
             Connected { hello, snapshot: None, seen, requests: requests_tx, close: Some(close_tx), link, streams: streams.clone() },
@@ -436,7 +581,19 @@ impl Fleet {
                     let mut live = self.live.lock().unwrap();
                     let Some(connected) = live.get_mut(&id) else { break "removed".to_string() };
                     if connected.link != link { break "replaced".to_string(); }
-                    connected.seen = Some(super::now());
+                    if waiting_for_update {
+                        waiting_for_update = false;
+                        // Promptly acknowledge a new agent's first update with
+                        // the existing heartbeat, including on an older agent.
+                        heartbeat.reset_immediately();
+                    }
+                    if message["type"] == "ping" && confirm {
+                        last_ack = tokio::time::Instant::now();
+                        confirmed = true;
+                    } else {
+                        last_message = tokio::time::Instant::now();
+                    }
+                    if confirmed { connected.seen = Some(super::now()); }
                     match message["type"].as_str() {
                         Some("hello") => connected.hello = message,
                         Some("snapshot") => {
@@ -484,8 +641,20 @@ impl Fleet {
                         Err(_) => break "agent write timed out".to_string(),
                     }
                 }
-                _ = cleanup.tick() => {}
+                _ = cleanup.tick() => {
+                    // On a one-way failure the agent may keep receiving pings
+                    // while its updates never arrive. End that stale link too.
+                    if confirm && last_ack.elapsed() >= HEARTBEAT * 3 + Duration::from_secs(5) {
+                        break "agent stopped acknowledging heartbeats".to_string();
+                    }
+                    if agent_link && last_message.elapsed() >= HEARTBEAT * 3 + Duration::from_secs(5) {
+                        break "agent stopped sending updates".to_string();
+                    }
+                }
                 _ = heartbeat.tick() => {
+                    if waiting_for_update {
+                        continue;
+                    }
                     // Agents skip every message that is not a request, old ones included.
                     match tokio::time::timeout(Duration::from_secs(30), writer.send(&json!({"type": "ping"}))).await {
                         Ok(Ok(())) => {}
@@ -630,6 +799,51 @@ mod tests {
         tx.send(&first).await.unwrap();
         let answer = rx.recv().await.unwrap_or(Value::Null);
         (rx, tx, answer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hello_alone_is_offline_and_a_one_way_link_expires() -> Result<()> {
+        check_link_health(false).await?;
+        check_link_health(true).await
+    }
+
+    async fn check_link_health(confirm: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fleet = Fleet::open(dir.path())?;
+        let code = JoinCode::decode(&fleet.join_code("h", 1)?.0)?;
+        let (private, _) = link::generate_keypair()?;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let hub = fleet.clone();
+        let registering = tokio::spawn(async move { hub.serve(b, |_, _| {}).await });
+        {
+            let (mut rx, mut tx) = link::connect(a, &private, &fleet.public).await?;
+            tx.send(&json!({"type":"join","token":hex::encode(code.token),"name":"test"})).await?;
+            assert_eq!(rx.recv().await?["type"], "welcome");
+        }
+        registering.await??;
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let hub = fleet.clone();
+        let serving = tokio::spawn(async move { hub.serve(b, |_, _| {}).await });
+        let (mut rx, mut tx) = link::connect(a, &private, &fleet.public).await?;
+        tx.send(&json!({"type":"hello","confirm":confirm})).await?;
+        assert_eq!(rx.recv().await?["type"], "welcome");
+        assert_eq!(fleet.servers()[0]["online"], false);
+        tx.send(&json!({"type":"snapshot","snapshot":{"tunnels":[]}})).await?;
+        let ack = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
+        assert_eq!(ack["type"], "ping");
+        if confirm {
+            assert_eq!(fleet.servers()[0]["online"], false);
+            tx.send(&json!({"type":"ping"})).await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fleet.servers()[0]["online"], true);
+
+        // The dashboard can still write, but the agent never sends another update.
+        let ended = tokio::time::timeout(Duration::from_secs(40), serving).await???;
+        assert_eq!(ended, if confirm { "agent stopped acknowledging heartbeats" } else { "agent stopped sending updates" });
+        assert_eq!(fleet.servers()[0]["online"], false);
+        Ok(())
     }
 
     #[tokio::test]

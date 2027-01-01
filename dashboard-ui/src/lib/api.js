@@ -35,7 +35,7 @@ export const restartAll = (server) => call("POST", server && server !== "local" 
 export const getLogs = (name, lines, server, signal) =>
   call("GET", `${base(server)}/tunnels/${encodeURIComponent(name)}/logs?lines=${lines}`, undefined, 25_000, signal);
 export const getServers = (signal) => call("GET", "/api/servers", undefined, 10_000, signal);
-export const createJoinCode = () => call("POST", "/api/join-codes", {});
+export const createJoinCode = (options = {}) => call("POST", "/api/join-codes", options);
 export const removeServer = (id) => call("DELETE", `/api/servers/${encodeURIComponent(id)}`);
 export const renameServer = (id, name) => call("POST", `/api/servers/${encodeURIComponent(id)}/name`, { name });
 export const getActivity = (limit) => call("GET", `/api/activity?limit=${limit}`);

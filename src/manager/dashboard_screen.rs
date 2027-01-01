@@ -41,6 +41,7 @@ mod with_dashboard {
         Log,
         Remove,
         Join,
+        Watch,
         AgentRestart,
         Leave,
         Pause,
@@ -127,6 +128,7 @@ mod with_dashboard {
         if joined < dashboard::MOST_DASHBOARDS {
             steps.push((Step::Join, "Join another dashboard too (the ones it has stay)"));
         }
+        steps.push((Step::Watch, "Watch live dashboard connections"));
         steps.push((Step::AgentRestart, "Restart the agent"));
         if s.dashboards.iter().any(|d| !d.paused) && joined > 1 {
             steps.push((Step::Pause, "Pause one dashboard (stop connecting to it for now)"));
@@ -172,9 +174,11 @@ tunnel live and lets you create, edit, start and stop tunnels on all your server
                 if s.dashboards.len() > 1 {
                     ui::info(&format!("  {}  {}", ui::accent(&joined.address), ui::dim(&format!("id {}", joined.id))));
                 }
-                for line in dashboard::agent_joined_lines(joined) {
+                let lines = dashboard::agent_joined_lines(joined);
+                for line in lines.iter().take(2) {
                     ui::note(&format!("    {line}"));
                 }
+                if lines.len() > 2 { ui::note("    Open Watch live dashboard connections for details."); }
             }
             if s.dashboards.len() > 1 {
                 ui::note("Every dashboard here manages all of this server's tunnels.");
@@ -200,7 +204,7 @@ tunnel live and lets you create, edit, start and stop tunnels on all your server
                 }
                 ui::fail(&format!("{error:#}"));
             }
-            ui::pause();
+            if step != Step::Watch { ui::pause(); }
         }
     }
 
@@ -327,12 +331,13 @@ Let's Encrypt checks this server over port 80 for about a minute, so port 80 mus
                 dashboard::remove(state_dir(), delete)?;
             }
             Step::Join => {
-                ui::note("On the dashboard, open Servers → Add a server and copy the join code (ezj1-…).");
-                let code = ui::ask("Join code", None, |text: &String| {
-                    if text.trim().starts_with("ezj1-") { Ok(()) } else { Err("a join code starts with ezj1-".to_string()) }
-                })?;
+                ui::note("Servers → Easy connect → Create a join command. Paste only the ezj1-… code below.");
+                let code = ui::paste("Join code", |text: &String| {
+                    dashboard::join_preview(text.trim()).map(|_| ()).map_err(|e| e.to_string())
+                }, |text| dashboard::join_preview(text.trim()).unwrap_or_default())?;
                 run_self(&["agent", "join", code.trim()])?;
             }
+            Step::Watch => run_self(&["agent", "status", "--watch"])?,
             Step::AgentRestart => {
                 dashboard::agent_restart()?;
                 ui::ok("The agent restarted.");
@@ -407,11 +412,11 @@ Let's Encrypt checks this server over port 80 for about a minute, so port 80 mus
         fn each_state_offers_only_the_steps_that_fit_it() {
             let only = |s: &Summary| steps(s).into_iter().map(|(step, _)| step).collect::<Vec<_>>();
             assert_eq!(only(&summary(false, false, false, false)), [Step::SetUp, Step::Join]);
-            assert_eq!(only(&summary(false, false, false, true)), [Step::SetUp, Step::Join, Step::AgentRestart, Step::Leave]);
+            assert_eq!(only(&summary(false, false, false, true)), [Step::SetUp, Step::Join, Step::Watch, Step::AgentRestart, Step::Leave]);
             // Two dashboards, one paused: join a third, pause the other, resume the paused one.
             let mut two = summary(false, false, false, true);
             two.dashboards.push(dashboard_at("198.51.100.30:40000", "f0e1d2c3b4", true));
-            assert_eq!(only(&two), [Step::SetUp, Step::Join, Step::AgentRestart, Step::Pause, Step::Resume, Step::Leave]);
+            assert_eq!(only(&two), [Step::SetUp, Step::Join, Step::Watch, Step::AgentRestart, Step::Pause, Step::Resume, Step::Leave]);
             // A server running its own dashboard can still join others, once it is joined to one.
             assert!(only(&summary(true, true, true, true)).contains(&Step::Join));
             assert!(!only(&summary(true, true, true, false)).contains(&Step::Join));

@@ -720,7 +720,7 @@ async fn agent_link(State(state): State<Arc<AppState>>, mut request: Request) ->
         let _slot = slot;
         if let Ok(upgraded) = upgrade.await {
             let io = hyper_util::rt::TokioIo::new(upgraded);
-            link_ended(ip, fleet.serve(io, |event, detail| events.audit.record(ip, event, &detail)).await);
+            link_ended(ip, fleet.serve_at(io, ip, |event, detail| events.audit.record(ip, event, &detail)).await);
         }
     });
     let mut response = StatusCode::SWITCHING_PROTOCOLS.into_response();
@@ -844,20 +844,60 @@ async fn join_code(State(state): State<Arc<AppState>>, request: Request) -> Resp
         return unauthorized();
     }
     let ip = client_ip(&request);
+    let body = match read_json(request).await { Ok(b) => b, Err(e) => return e };
+    let direction = body["direction"].as_str().unwrap_or("auto");
+    let address = body["agent_ip"].as_str().unwrap_or("").trim();
+    if body.get("agent_ip").is_some_and(|v| !v.is_string() && !v.is_null()) {
+        return error(StatusCode::BAD_REQUEST, "bad_agent_ip");
+    }
+    let detect = direction == "auto" && address.is_empty() && body["discover"] == true;
+    let enabled = direction == "reverse" || (direction == "auto" && (!address.is_empty() || detect));
+    if !matches!(direction, "normal" | "auto" | "reverse") {
+        return error(StatusCode::BAD_REQUEST, "bad_direction");
+    }
+    if !enabled && !body["agent_port"].is_null() {
+        return error(StatusCode::BAD_REQUEST, "bad_agent_port");
+    }
+    let mut reverse = None;
+    let mut discover_port = None;
+    if enabled {
+        let port = if body["agent_port"].is_null() {
+            let mut bytes = [0; 2];
+            if super::random_bytes(&mut bytes).is_err() {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "random_port_failed");
+            }
+            32768 + (u16::from_be_bytes(bytes) & 0x3fff)
+        } else {
+            let Some(number) = body["agent_port"].as_u64().filter(|n| (1024..=65535).contains(n)) else {
+                return error(StatusCode::BAD_REQUEST, "bad_agent_port");
+            };
+            number as u16
+        };
+        if detect {
+            discover_port = Some(port);
+        } else {
+            let Some(ip) = address.parse::<IpAddr>().ok().filter(|ip| !ip.is_loopback()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_agent_ip");
+            };
+            let r = super::link::Reverse { endpoint: SocketAddr::new(ip, port), only: direction == "reverse" };
+            if r.check().is_err() { return error(StatusCode::BAD_REQUEST, "bad_agent_endpoint"); }
+            reverse = Some(r);
+        }
+    }
     let (code, expires) = match &state.fleet {
-        Some(fleet) => match fleet.join_code(&state.reach().0, state.reach().1) {
+        Some(fleet) => match fleet.make_code(&state.reach().0, state.reach().1, reverse, discover_port) {
             Ok(made) => made,
             Err(failure) => return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "failed", "detail": format!("{failure:#}")}))).into_response(),
         },
         // The demo shows the shape of a code; it admits nothing.
         None => (
-            super::link::JoinCode { host: state.reach().0, port: state.reach().1, hub_key: [7; 32], token: [3; 16], carrier: None }.encode(),
+            super::link::JoinCode { host: state.reach().0, port: state.reach().1, hub_key: [7; 32], token: [3; 16], carrier: None, reverse, discover_port }.encode(),
             super::now() + super::fleet::JOIN_VALID.as_secs(),
         ),
     };
     state.audit.record(ip, "join_code", "created a join command");
     let command = join_command(&state.reach(), state.cert.as_deref(), &code);
-    Json(json!({"code": code, "command": command, "expires": expires})).into_response()
+    Json(json!({"code": code, "command": command, "expires": expires, "agent_port": discover_port.or_else(|| reverse.map(|r| r.endpoint.port()))})).into_response()
 }
 
 async fn remove_server(State(state): State<Arc<AppState>>, Path(id): Path<String>, request: Request) -> Response {
@@ -1875,6 +1915,22 @@ async fn conntest_start_owned(State(state): State<Arc<AppState>>, request: Reque
         Ok(code) => code,
         Err(problem) => return failed(StatusCode::BAD_REQUEST, format!("{problem:#}")),
     };
+    // A previous snapshot can outlive a usable return path. Check both
+    // agents before dispatching either side of a new job. No mutations here.
+    if let Some(fleet) = &state.fleet {
+        let ready = |id: String| async move {
+            if id == "local" { return Ok(()); }
+            fleet.request(&id, json!({"op":"names"}), Duration::from_secs(4)).await.map(|_| ())
+        };
+        let (left, right) = tokio::join!(ready(iran.clone()), ready(foreign.clone()));
+        for (role, result) in [("Iran", left), ("foreign", right)] {
+            if let Err(problem) = result {
+                return failed(StatusCode::BAD_GATEWAY, format!(
+                    "{role} dashboard agent did not confirm the connection ({problem:#}). No test was started. Wait for reconnection or run the terminal checker on both servers."
+                ));
+            }
+        }
+    }
     let id = super::conntest::job_id(&code);
     state.audit.record(ip, "action", &format!("transport check between {iran} and {foreign}"));
     // Recorded before anything is sent: a start whose answer is lost may still run, and must stay
@@ -2726,6 +2782,7 @@ pub async fn serve(
     if acceptor.is_some() && let Some(fleet) = state.fleet.as_ref() {
         let bound = listener.local_addr()?;
         extra.spawn(agent_udp(state.clone(), bound));
+        let events = state.clone();
         match fleet.enable_carriers() {
             Ok(key) => {
                 let mut listeners = crate::control_routes::Listeners::start(
@@ -2739,7 +2796,7 @@ pub async fn serve(
                         tokio::spawn(async move {
                             let _slot = slot;
                             if let Some(fleet) = &state.fleet {
-                                link_ended(ip, fleet.serve(stream, |event, detail| state.audit.record(ip,event,&detail)).await);
+                                link_ended(ip, fleet.serve_at(stream, ip, |event, detail| state.audit.record(ip,event,&detail)).await);
                             }
                         });
                     }
@@ -2747,6 +2804,7 @@ pub async fn serve(
             }
             Err(error) => eprintln!("alternate agent listeners unavailable: {error:#}"),
         }
+        extra.spawn(fleet.clone().reverse_loop(move |ip, kind, detail| events.audit.record(Some(ip), kind, &detail)));
     }
     loop {
         let permit = slots.clone().acquire_owned().await?;
@@ -2800,7 +2858,7 @@ where
 {
     let Some(fleet) = state.fleet.clone() else { return };
     let Ok(_slot) = state.agent_slots.clone().try_acquire_owned() else { return };
-    link_ended(Some(ip), fleet.serve(stream, |event, detail| state.audit.record(Some(ip), event, &detail)).await);
+    link_ended(Some(ip), fleet.serve_at(stream, Some(ip), |event, detail| state.audit.record(Some(ip), event, &detail)).await);
 }
 
 /// One journal line per agent link that ended, so "why did that server go offline" has an answer
@@ -2976,6 +3034,47 @@ mod tests {
     async fn json_of(response: Response) -> serde_json::Value {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reverse_direction_requires_an_explicit_endpoint_and_a_session() {
+        let (app, _) = app().await;
+        let path = "/api/join-codes";
+        let valid = r#"{"direction":"reverse","agent_ip":"203.0.113.8","agent_port":41818}"#;
+        assert_eq!(call(&app, post(path, valid, true)).await.status(), StatusCode::UNAUTHORIZED);
+        let cookie = signed_in(&app).await;
+        for body in [r#"{"direction":"reverse"}"#,
+            r#"{"direction":"auto","agent_ip":"127.0.0.1","agent_port":7777}"#,
+            r#"{"direction":"reverse","agent_ip":"203.0.113.9","agent_port":22}"#,
+            r#"{"direction":"auto","discover":true,"agent_port":65536}"#,
+            r#"{"direction":"auto","discover":true,"agent_port":-1}"#,
+            r#"{"direction":"auto","discover":true,"agent_port":3000.5}"#,
+            r#"{"direction":"reverse","discover":true}"#] {
+            let response = call(&app, with_cookie(post(path, body, true), &cookie)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        for (body, detect, manual) in [
+            (r#"{"direction":"reverse","agent_ip":"203.0.113.8"}"#, false, false),
+            (r#"{"direction":"auto","agent_ip":"2001:db8::5"}"#, false, false),
+            (r#"{"direction":"auto","discover":true}"#, true, false),
+            (r#"{"direction":"auto","discover":true,"agent_port":41818}"#, true, true),
+        ] {
+            let response = call(&app, with_cookie(post(path, body, true), &cookie)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = json_of(response).await;
+            let code = super::super::link::JoinCode::decode(data["code"].as_str().unwrap()).unwrap();
+            let port = data["agent_port"].as_u64().unwrap() as u16;
+            if manual { assert_eq!(port, 41818); } else { assert!((32768..49152).contains(&port)); }
+            assert_eq!(code.discover_port, detect.then_some(port));
+            assert_eq!(code.reverse.map(|r| r.endpoint.port()), (!detect).then_some(port));
+        }
+        for (body, reverse) in [(valid, true), ("{}", false), (r#"{"direction":"normal"}"#, false)] {
+            let response = call(&app, with_cookie(post(path, body, true), &cookie)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = json_of(response).await;
+            let code = super::super::link::JoinCode::decode(json["code"].as_str().unwrap()).unwrap();
+            assert_eq!(code.reverse.is_some(), reverse);
+        }
     }
 
     #[tokio::test]

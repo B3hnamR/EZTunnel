@@ -159,6 +159,31 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((reader, writer, peer))
 }
 
+/// Only the operator or the observed address of an authenticated join can
+/// supply an endpoint. Never accept a dial target from an agent message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Reverse {
+    pub endpoint: std::net::SocketAddr,
+    pub only: bool,
+}
+
+impl Reverse {
+    pub(super) fn observed(ip: std::net::IpAddr, port: u16) -> Option<Self> {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() { return None; }
+        Self { endpoint: std::net::SocketAddr::new(ip, port), only: false }.check().ok()
+    }
+
+    pub fn check(self) -> Result<Self> {
+        let ip = self.endpoint.ip();
+        ensure!(self.endpoint.port() >= 1024 && !ip.is_unspecified() && !ip.is_multicast()
+            && !matches!(ip, std::net::IpAddr::V4(v) if v.is_broadcast() || v.is_link_local())
+            && !matches!(ip, std::net::IpAddr::V6(v) if v.is_unicast_link_local() || v.to_ipv4_mapped().is_some()),
+            "enter the agent IP and a TCP port from 1024 to 65535");
+        Ok(self)
+    }
+}
+
 /// What a join code carries: where the hub is, the key it proves, and a one-time token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinCode {
@@ -167,6 +192,9 @@ pub struct JoinCode {
     pub hub_key: [u8; 32],
     pub token: [u8; 16],
     pub(crate) carrier: Option<String>,
+    pub(crate) reverse: Option<Reverse>,
+    /// Auto fallback after the first authenticated outbound join.
+    pub(crate) discover_port: Option<u16>,
 }
 
 const CODE_PREFIX: &str = "ezj1-";
@@ -184,6 +212,13 @@ impl JoinCode {
             code.push('.');
             code.push_str(key);
         }
+        if let Some(port) = self.discover_port {
+            code.push_str(&format!(".auto-{port}"));
+        } else if let Some(reverse) = self.reverse {
+            code.push_str(".r-");
+            code.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&reverse).expect("serializable reverse settings")));
+        }
         code
     }
 
@@ -192,6 +227,22 @@ impl JoinCode {
         let Some(body) = text.trim().strip_prefix(CODE_PREFIX) else {
             bail!("this is not a join code (it starts with {CODE_PREFIX})");
         };
+        let (body, discover_port) = match body.rsplit_once(".auto-") {
+            Some((body, digits)) if digits.len() <= 5 => {
+                let port = digits.parse::<u16>().context("invalid agent port")?;
+                ensure!(port >= 1024, "invalid agent port");
+                (body, Some(port))
+            }
+            _ => (body, None),
+        };
+        let (body, reverse) = match body.rsplit_once(".r-") {
+            Some((body, encoded)) if encoded.len() <= 160 => {
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)?;
+                (body, Some(serde_json::from_slice::<Reverse>(&bytes)?.check()?))
+            }
+            _ => (body, None),
+        };
+        ensure!(reverse.is_none() || discover_port.is_none(), "conflicting agent directions");
         let (body, carrier) = match body.split_once('.') {
             Some((body, key)) => {
                 ensure!(key.len() == 29, "invalid carrier settings");
@@ -211,7 +262,7 @@ impl JoinCode {
         Ok(Self {
             hub_key: bytes[..32].try_into()?,
             token: bytes[32..48].try_into()?,
-            carrier,
+            carrier, reverse, discover_port,
             port: u16::from_be_bytes([bytes[48], bytes[49]]),
             host,
         })
@@ -280,13 +331,18 @@ mod tests {
 
     #[test]
     fn join_codes_round_trip_and_reject_damage() {
-        let code = JoinCode { host: "203.0.113.10".into(), port: 38_471, hub_key: [9; 32], token: [4; 16], carrier: None };
+        let code = JoinCode { host: "203.0.113.10".into(), port: 38_471, hub_key: [9; 32], token: [4; 16], carrier: None, reverse: None, discover_port: None };
         let text = code.encode();
         assert!(text.starts_with("ezj1-"));
         assert_eq!(JoinCode::decode(&text).unwrap(), code);
         assert_eq!(JoinCode::decode(&format!("  {text}\n")).unwrap().address(), "203.0.113.10:38471");
         assert!(JoinCode::decode("hello").is_err());
         assert!(JoinCode::decode(&text[..text.len() - 20]).is_ok_and(|c| c != code) || JoinCode::decode(&text[..text.len() - 20]).is_err());
+        let auto = JoinCode { discover_port: Some(44000), ..code.clone() };
+        assert_eq!(JoinCode::decode(&auto.encode()).unwrap(), auto);
+        for bad in ["0", "1023", "65536", "abc", ""] {
+            assert!(JoinCode::decode(&format!("{text}.auto-{bad}")).is_err());
+        }
         let v6 = JoinCode { host: "2001:db8::5".into(), ..code.clone() };
         assert_eq!(JoinCode::decode(&v6.encode()).unwrap().address(), "[2001:db8::5]:38471");
         let bad = JoinCode { host: "evil.example;rm -rf /".into(), ..code };

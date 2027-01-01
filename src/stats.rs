@@ -229,6 +229,9 @@ pub struct Stats {
     /// Tunnel sessions opened since start. Growing fast while `sessions` stays the same means
     /// the link keeps dropping and reconnecting.
     pub sessions_total: AtomicU64,
+    /// Sessions that received an authenticated record after admission.
+    pub(crate) confirmed_sessions: AtomicU64,
+    pub(crate) first_confirmation: OnceLock<Instant>,
     pub streams_total: AtomicU64,
     /// User connections turned away because no session or stream capacity was available.
     pub streams_refused: AtomicU64,

@@ -1838,7 +1838,6 @@ async fn session_body(
                     tracing::info!("the other server answers on this session again");
                 }
                 silence_reported = false;
-                heard_any = true;
                 if let Some(admission) = admission.take() {
                     match admission.admit() {
                         Some(slot) => _slot = Some(slot),
@@ -1856,6 +1855,13 @@ async fn session_body(
                         probe_older_sessions(&all, &session, probe);
                     }
                     announce();
+                }
+                // A local session can exist before the peer proves it can send records.
+                // Count each admitted session once, including on the dialing side.
+                if !heard_any {
+                    heard_any = true;
+                    session.stats.confirmed_sessions.fetch_add(1, Ordering::Relaxed);
+                    let _ = session.stats.first_confirmation.set(last_received.into_std());
                 }
                 match frame {
                     Frame::Ping { nonce } => { let _ = session.control.try_send(Frame::Pong { nonce }); }

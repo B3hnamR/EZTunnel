@@ -23,6 +23,11 @@ else
 fi
 
 code=${1:-}
+if [[ $code == *.r-* || $code == *.auto-* ]]; then
+  # Older join scripts strip unknown settings. Never turn a reverse join into an outbound join.
+  can_join() { [[ -x $1 ]] && "$1" agent status --help 2>&1 | grep -q -- '--watch'; }
+  needs='join a dashboard with a reverse connection'
+fi
 [[ $code == ezj1-* ]] || die 'Run it with the join code the dashboard shows: bash join.sh CODE'
 (( EUID == 0 )) || die 'Run it as root (sudo -i first, or sudo bash).'
 command -v curl >/dev/null 2>&1 || die 'curl is needed. Install it with your package manager and run the command again.'

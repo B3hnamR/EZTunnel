@@ -36,3 +36,9 @@ UDP-backed client streams connect their socket to the configured peer, including
 ## Sleeping lock (EZTunnel)
 
 The lock around a session's KCP machine is a standard mutex (`SocketLock`) instead of a spinning one, and the `spin` dependency is gone: the lock is held while a batch goes to the kernel, and waiting for it in a loop wasted processor time. The KCP wire format is unchanged.
+
+## Recovery by evidence (EZTunnel)
+
+`KcpConfig::recovery` (default `None`) applies `Kcp::set_recovery` of the vendored `kcp` crate. A session with it
+acknowledges up to 16 received packets, or 5 ms of them, in one packet (`KcpSocket::send_acks`), and sends new data as
+soon as acknowledgements make room. The KCP wire format is unchanged.

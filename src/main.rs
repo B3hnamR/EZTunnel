@@ -170,6 +170,9 @@ enum AgentCommand {
     },
     /// Show whether this server reaches its dashboards, and why a way to one did not work.
     Status {
+        /// Refresh the connection progress until Ctrl+C.
+        #[arg(long)]
+        watch: bool,
         /// Only this dashboard (its id from `agent list`).
         #[arg(long)]
         id: Option<String>,
@@ -579,7 +582,10 @@ async fn run(cli: Cli) -> Result<()> {
             Command::Agent { action } => match action {
                 AgentCommand::Join { code, config_dir, no_service } => eztunnel::dashboard::agent_join(&code, &config_dir, !no_service).await?,
                 AgentCommand::Run { config_dir } => eztunnel::dashboard::agent_run(&config_dir).await?,
-                AgentCommand::Status { id, config_dir } => eztunnel::dashboard::agent_status(&config_dir, id.as_deref())?,
+                AgentCommand::Status { id, config_dir, watch } => {
+                    if watch { eztunnel::dashboard::agent_watch(&config_dir, id.as_deref()).await?; }
+                    else { eztunnel::dashboard::agent_status(&config_dir, id.as_deref())?; }
+                }
                 AgentCommand::List { config_dir } => eztunnel::dashboard::agent_list(&config_dir)?,
                 AgentCommand::Leave { id, all, config_dir } => eztunnel::dashboard::agent_leave(&config_dir, id.as_deref(), all)?,
                 AgentCommand::Pause { id, config_dir } => eztunnel::dashboard::agent_pause(&config_dir, &id, true)?,

@@ -704,6 +704,18 @@ pub fn agent_status(config_dir: &Path, id: Option<&str>) -> Result<()> {
     agent::status(config_dir, id)
 }
 
+pub use agent::watch as agent_watch;
+
+/// Show the destination and listener before running the join command.
+pub(crate) fn join_preview(text: &str) -> Result<String> {
+    let code = link::JoinCode::decode(text)?;
+    let mode = match code.reverse {
+        None => "outbound".to_string(),
+        Some(r) => format!("{} · agent TCP port {}", if r.only { "reverse" } else { "auto" }, r.endpoint.port()),
+    };
+    Ok(format!("{} · {mode}", code.address()))
+}
+
 /// `eztunnel agent list`.
 pub fn agent_list(config_dir: &Path) -> Result<()> {
     agent::list(config_dir)

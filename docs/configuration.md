@@ -94,7 +94,7 @@ TLS listeners (`https`, `wss`, `xhttps`, `grpc`, `http2`) need `tls_auto` (with 
 
 With `server_dials: true`, the server's listener supplies the address it connects to and, for TLS, `ca_file`/`server_name` (or `tls_auto`); the client's path supplies its local listening address and, for TLS, `cert_file`/`key_file` (or `tls_auto`). The server still holds the port maps and SOCKS5 and the client still checks `allowed_targets`; only the direction of the connection between them changes. An XHTTP `host` override selects the HTTP authority and TLS SNI hostname. Over `kcp`, `fec-udp` and Parallax packet mode the dialing server sends one wake-up byte first, because those listeners notice a new session only when data arrives.
 
-FEC transports accept a nested `fec` object: `mtu` defaults to 1350 (512..9000), `profile` defaults to `default` with optional `gaming`, `knock` defaults to true, `knock_timeout_ms` defaults to 3000 (500..30000), and `max_peers` defaults to 256 (1..4096). FEC-UDP uses an additional UDP knock port: data port + 10000, or data port - 1000 when the first value would overflow. Both ends must agree on knock. Raw FEC-raw/gaming require `raw` settings and one connection; see [raw protocol](raw-protocol.md). The gaming transport forces its gaming profile. Send/receive windows, socket buffers, and an opt-in adaptive RTT/window controller are described in [FEC tuning](fec-tuning.md), including its memory accounting boundaries.
+FEC transports accept a nested `fec` object: `mtu` defaults to 1350 (512..9000), `profile` defaults to `default` with optional `gaming`, `knock` defaults to true, `knock_timeout_ms` defaults to 3000 (500..30000), and `max_peers` defaults to 256 (1..4096). With knock enabled, FEC-UDP uses the tunnel port first. It also supports the secondary UDP port (data port + 10000, or data port − 1000 above 55535) for older peers. Both ends must agree on knock. Update both ends to use a single open port. Raw FEC-raw/gaming require `raw` settings and one connection; see [raw protocol](raw-protocol.md). The gaming transport forces its gaming profile. Send/receive windows, socket buffers, and an opt-in adaptive RTT/window controller are described in [FEC tuning](fec-tuning.md), including its memory accounting boundaries.
 
 `fec.pacer` (default false) adds RTT-aware pacing to `fec-udp`, `fec-raw` and
 `fec-raw-gaming`. Plain `kcp` does not use the FEC stream wrapper, so this setting
@@ -117,6 +117,41 @@ lost 1, 2, 3 or more packets. Any `n` lost data packets
 of a group are repaired by any `n` of its parity packets. A sender that hears no reports (a server
 before 0.15.0) sends no extra parity, and an older receiver ignores the extra packets and the
 reports, so mixed versions keep working as before. `fec.parity_max: 1` turns it off.
+
+### Fewer repair packets on a clean line (FEC-UDP)
+
+While the other end reports no losses worth mentioning (at most 1 packet in 1000, five reports in a
+row), `fec-udp` sends one repair packet for up to `fec.parity_span` groups of 10 (default 4: one per
+40 packets instead of one per 10). It still repairs one lost packet among those it covers. The first
+report of more than 3 lost packets in 1000 brings back one per 10 at once. Both changes are logged.
+Only a sender whose peer says that it understands these packets uses them, so mixed versions keep
+working with one per 10. `fec.parity_span: 1` turns it off; the gaming profile and
+`fec.parity_max: 1` never use it.
+
+### Smart resends (FEC-UDP)
+
+With `fec.smart_resend: 1` (the default) `fec-udp` decides by evidence what to resend: a packet is
+lost when packets sent after it have arrived, not when a timer runs out or an acknowledgement repeats.
+A missing packet no longer stops the sender: `fec.sndwnd` counts the packets on their way, not the
+distance from the oldest missing one. One packet acknowledges up to 16 received ones, and the
+unfinished last packet of a write waits up to 3 ms for more data while many are on their way (not in
+the gaming profile).
+
+The send window follows the line. It starts at 256 packets and doubles each round trip until the line
+is full. While the delay stays low it may grow beyond `fec.sndwnd`, up to `fec.max_window` (default
+4096 packets). A growing queue takes it back, to `fec.sndwnd` at the least. When packets are
+lost, the sender briefly sends less and compares: losses that stay are chance and do not slow it down;
+losses that go away mean the line is full, and the window settles at what the line delivers.
+`fec.max_window: 0` keeps it at `fec.sndwnd`; so do `fec.adaptive` and `fec.tuner`, which set windows
+of their own.
+
+The receiver keeps what arrives behind a missing packet, so it offers eight times `fec.rcvwnd` (at most
+8192 packets). Memory is used only while packets wait there.
+
+The packets keep their format, and the other server may be any version: each direction gains from the
+version of its sender, and fully once both ends have it. `fec.resend` and `fec.nodelay` have no effect
+in this mode. `fec.congestion_control: true` turns it off, and so does `fec.smart_resend: 0`, which
+restores the earlier rules. It applies to `fec-udp` only.
 
 ### Lookalikes (FEC-UDP and KCP)
 
@@ -282,6 +317,12 @@ Generated from `eztunnel settings`, which prints this list as JSON (name, defaul
 | `fec.session_expire_sec` | each `paths[]` entry | client | 60 seconds | 5..3600 | Inactive FEC KCP sessions are closed after this long. |
 | `fec.partial_flush_ms` | each `listeners[]` entry | server | 10 ms | 0..1000 | FEC: when fewer than 10 packets were sent and nothing follows for this long, a parity packet for those few is sent, so a loss among them is repaired at once instead of waiting for a retransmission (the end of every transfer, short requests and answers). Costs at most one packet per pause. 0 = off. A receiver older than 0.8.4 ignores these packets. |
 | `fec.partial_flush_ms` | each `paths[]` entry | client | 10 ms | 0..1000 | FEC: when fewer than 10 packets were sent and nothing follows for this long, a parity packet for those few is sent, so a loss among them is repaired at once instead of waiting for a retransmission (the end of every transfer, short requests and answers). Costs at most one packet per pause. 0 = off. A receiver older than 0.8.4 ignores these packets. |
+| `fec.parity_span` | each `listeners[]` entry | server | 4 groups | 1..4 | FEC-UDP: while nothing is lost, one repair packet covers this many groups of 10 (see [Fewer repair packets](#fewer-repair-packets-on-a-clean-line-fec-udp)). 1 = always one per 10. |
+| `fec.parity_span` | each `paths[]` entry | client | 4 groups | 1..4 | FEC-UDP: while nothing is lost, one repair packet covers this many groups of 10 (see [Fewer repair packets](#fewer-repair-packets-on-a-clean-line-fec-udp)). 1 = always one per 10. |
+| `fec.smart_resend` | each `listeners[]` entry | server | 1 | 0..1 | FEC-UDP: resends by evidence and does not stop at a missing packet (see [Smart resends](#smart-resends-fec-udp)). 0 = the earlier rules. |
+| `fec.smart_resend` | each `paths[]` entry | client | 1 | 0..1 | FEC-UDP: resends by evidence and does not stop at a missing packet (see [Smart resends](#smart-resends-fec-udp)). 0 = the earlier rules. |
+| `fec.max_window` | each `listeners[]` entry | server | 4096 packets | 0..8192 | FEC-UDP with `fec.smart_resend`: `fec.sndwnd` may grow by itself up to this many packets while the delay stays low. 0 = fixed. |
+| `fec.max_window` | each `paths[]` entry | client | 4096 packets | 0..8192 | FEC-UDP with `fec.smart_resend`: `fec.sndwnd` may grow by itself up to this many packets while the delay stays low. 0 = fixed. |
 | `kcp.resend_burst` | each `listeners[]` entry | server | 128 packets | 0..8192 | Plain kcp: most packets resent at once (per `kcp.interval_ms`) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
 | `kcp.resend_burst` | each `paths[]` entry | client | 128 packets | 0..8192 | Plain kcp: most packets resent at once (per `kcp.interval_ms`) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
 | `fec.resend_burst` | each `listeners[]` entry | server | 128 packets | 0..8192 | FEC: most packets resent at once (per interval) because their retransmission timer expired; the others follow in the next intervals, oldest first. Without a limit a timeout resends the whole window in one burst, and a short queue on the path drops most of it again (the transfer then stalls for seconds). 0 = no limit (the behaviour before 0.8.5). |
@@ -322,7 +363,7 @@ One user connection can only have a limited amount of data in flight before the 
 | --- | --- | --- | --- |
 | all | `stream_window` (frames of 16 KiB) | up to 512 = 8 MiB | 90 MB/s; 1024 gives about 180 MB/s. About half of that with packet loss |
 | `kcp` | `kcp.send_window`/`recv_window` × MTU, and `kcp.socket_buf_bytes` | 1024 packets, 4 MiB | 15 MB/s |
-| `fec-udp`, `fec-raw` | `fec.sndwnd`/`rcvwnd` × MTU, and `fec.socket_buf_bytes` | 1024 packets, 4 MiB | 15 MB/s |
+| `fec-udp`, `fec-raw` | `fec.sndwnd`/`rcvwnd` × MTU, and `fec.socket_buf_bytes` | 1024 packets, 4 MiB | 15 MB/s; `fec-udp` grows to `fec.max_window` on a clean line, about 60 MB/s |
 | `xhttp`, `xhttps` | `xhttp.socket_buf_bytes` when set (unset = the kernel sizes it) | unset | link speed |
 
 The *Balanced*, *Streaming / big downloads* and *Max capacity* presets raise the FEC windows to 2048 packets (about twice the speed ceiling at 90 ms); on the real test link one connection went from about 100 to 165-185 Mbit/s with no extra loss on a full line. KCP keeps 1024 packets in every preset: larger KCP windows built up several seconds of delay and heavy UDP loss once the line was full. *Streaming* and *Max capacity* let `stream_window` grow to 1024. Set the same preset on both servers: each one decides the window for the data it receives, so a preset on one server only speeds up one direction.

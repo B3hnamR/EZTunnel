@@ -3,6 +3,10 @@
 
 `fec-raw`, `fec-raw-gaming` and `fec-udp` use a KCP stream with a 10-data/1-parity FEC envelope. `fec-raw` uses a TCP camouflage header; `fec-udp` uses UDP. Noise authenticates and encrypts the stream using locally pinned public keys.
 
+By default, FEC-UDP sends a one-byte knock on the tunnel socket before opening a session. If the reply has not arrived after 200 ms, the client also tries the secondary UDP port (tunnel port + 10000, or − 1000 above 55535). Either reply lets startup continue. If neither port answers, startup fails. Both ports use the same source IP table and expiry.
+
+Update both ends to operate with only the tunnel port reachable. Older peers still need the secondary port. The listener logs a warning if another process owns that port and continues on the tunnel port. Keep the two ports distinct from other binds in the same configuration. Setting `knock` to false on both ends disables this step. Hopping, SRTP and DTLS skip it automatically.
+
 Each listener or client path accepts this optional `fec` object:
 
 ```json
@@ -18,6 +22,9 @@ Each listener or client path accepts this optional `fec` object:
   "knock_ttl_sec": 30,
   "session_expire_sec": 60,
   "partial_flush_ms": 10,
+  "parity_span": 4,
+  "smart_resend": 1,
+  "max_window": 4096,
   "sndwnd": 1024,
   "rcvwnd": 1024,
   "socket_buf_bytes": 4194304,
@@ -40,6 +47,8 @@ Each listener or client path accepts this optional `fec` object:
 ```
 
 Parity is sent after every 10 data packets. A burst that ends before 10 (the last packets of every transfer, most requests and answers) would otherwise have none, and a loss there waits for KCP's retransmission timer. So when nothing more is sent for `partial_flush_ms` (default 10 ms, 0..1000, 0 = off), the sender adds a *partial parity* for the packets of that group, and the next packet starts a new group. It repairs one lost packet among those it covers, costs at most one packet per pause, and is ignored by receivers older than 0.8.4. The receiver keeps the last 8 groups open, so a packet delayed behind a few later groups still finds its group.
+
+Three fields apply to `fec-udp` only: `parity_span` (one repair packet for several groups while nothing is lost), `smart_resend` (resends by evidence) and `max_window` (how far the send window may grow by itself). See [Fewer repair packets](configuration.md#fewer-repair-packets-on-a-clean-line-fec-udp) and [Smart resends](configuration.md#smart-resends-fec-udp).
 
 `sndwnd` and `rcvwnd` are KCP segment counts, accepted from 128 through 8192. Static defaults are 1024. Gaming caps each window at 1024 and enables immediate writes and KCP nodelay; normal raw FEC delays writes and leaves nodelay disabled. Both raw profiles default to a 10 ms update interval, fast retransmit after 2 ACKs, disabled KCP congestion control, and delayed input ACKs. FEC-UDP and Parallax packet mode (which runs the same FEC layer) default to immediate writes and input ACKs, and leave nodelay disabled outside the gaming profile: with nodelay the resend timer fires about one round trip after a packet was sent, before its acknowledgement can arrive on a steady link, and data that had arrived was sent twice. Raw carriers do not use the UDP knock.
 

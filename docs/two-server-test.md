@@ -15,7 +15,8 @@ server** runs the real service (`client` role). Replace `IRAN_IP` and `FOREIGN_I
 - Firewall (very important): allow the tunnel port only from the other server's address.
   For a reverse tunnel on the Iran server: `ufw allow from FOREIGN_IP to any port 7000 proto tcp`,
   and the user ports, for example `ufw allow 18080/tcp`. For UDP carriers (`kcp`, `fec-udp`)
-  allow UDP instead of TCP, and for `fec-udp` also the knock port (tunnel port + 10000).
+  allow UDP instead of TCP. For `fec-udp` with an older peer, also allow the secondary UDP
+  port (tunnel port + 10000, or − 1000 above 55535).
 - A test service on the foreign server, for example `python3 -m http.server 8080 --bind 127.0.0.1`.
 
 ## 1. Install (both servers)

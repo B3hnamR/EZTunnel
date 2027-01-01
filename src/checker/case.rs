@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::task::JoinHandle;
@@ -234,19 +234,10 @@ fn udp_free(port: u16) -> bool {
     std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
 }
 
-/// The FEC-UDP knock port that goes with `port` (the rule of `fec_carrier`).
-fn knock_port(port: u16) -> u16 {
-    if port <= 55_535 {
-        port + 10_000
-    } else {
-        port - 1000
-    }
-}
-
 fn port_free(transport: Transport, port: u16) -> bool {
     match transport {
-        Transport::FecUdp => udp_free(port) && udp_free(knock_port(port)),
-        Transport::Kcp => udp_free(port),
+        // FEC-UDP can knock on the tunnel port even if its secondary port is busy.
+        Transport::FecUdp | Transport::Kcp => udp_free(port),
         // Raw packets have no socket; a program on the port would get them too.
         Transport::FecRaw | Transport::FecRawGaming | Transport::Tun | Transport::Mirage => {
             tcp_free(port) && udp_free(port)
@@ -286,7 +277,13 @@ pub fn choose_port(spec: &CaseSpec, options: &Options, side: Side) -> Result<u16
     let game = spec.variant == Variant::Game;
     let free = |port: u16| port_free(transport, port) && (!game || game_port_free(port, side));
     let chosen = |port: u16| -> Result<u16> {
-        if free(port) { Ok(port) } else { bail!("port {port} (or the Game mode port after it) is in use on this server") }
+        if !port_free(transport, port) {
+            bail!("tunnel port {port} is in use or unavailable on this server");
+        }
+        if game && !game_port_free(port, side) {
+            bail!("Game mode port {} is in use or unavailable on this server", plan::game_port(port));
+        }
+        Ok(port)
     };
     let web: &[u16] = if transport.uses_tls() || spec.variant == Variant::RawTls {
         if options.tls_port != 0 {
@@ -317,6 +314,39 @@ pub fn choose_port(spec: &CaseSpec, options: &Options, side: Side) -> Result<u16
     }
 }
 
+/// A cancelled listener can still be releasing sockets on another worker. Retry
+/// a requested port briefly, without silently changing the port being measured.
+async fn after_cleanup<T>(mut check: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    loop {
+        match check() {
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(super) async fn choose_available_port(spec: &CaseSpec, options: &Options, side: Side) -> Result<u16> {
+    let pick = || choose_port(spec, options, side);
+    let fixed = if spec.transport.uses_tls() || spec.variant == Variant::RawTls {
+        options.tls_port
+    } else {
+        options.port
+    };
+    if fixed == 0 { pick() } else { after_cleanup(pick).await }
+}
+
+pub(super) async fn check_game_port(port: u16, side: Side) -> Result<()> {
+    after_cleanup(|| {
+        if !game_port_free(port, side) {
+            bail!("Game mode port {} is in use or unavailable on this server", plan::game_port(port));
+        }
+        Ok(())
+    }).await
+}
+
 /// A free local port for the Iran server's test map.
 pub fn local_port() -> Result<u16> {
     // The map is TCP and UDP on the same number, so both must be free.
@@ -339,9 +369,8 @@ pub struct Running {
     task: JoinHandle<Result<()>>,
     pub stats: Arc<Stats>,
     firewall: Vec<crate::manager::rawfw::Rule>,
-    /// Time from the start until the first authenticated session.
-    handshake: Arc<OnceLock<Duration>>,
-    watcher: JoinHandle<()>,
+    started: Instant,
+    udp_listener: Option<std::net::SocketAddr>,
 }
 
 impl Running {
@@ -350,6 +379,15 @@ impl Running {
     pub async fn start(setup: &Setup) -> Result<Self> {
         let value = setup.config()?;
         let config: Config = plan::check(&value).context("test configuration")?;
+        let udp_listener = if setup.listens()
+            && matches!(setup.spec.transport, Transport::Kcp | Transport::FecUdp)
+        {
+            config.listeners.first().map(|listener| &listener.addr)
+                .or_else(|| config.paths.first().map(|path| &path.addr))
+                .and_then(|addr| addr.parse().ok())
+        } else {
+            None
+        };
         let mut firewall = Vec::new();
         if let Some(raw) = crate::manager::rawfw::endpoints(&config)
             && crate::manager::rawfw::iptables_available()
@@ -359,23 +397,7 @@ impl Running {
         let stats = Arc::new(Stats::default());
         let started = Instant::now();
         let task = tokio::spawn(crate::engine::run_with_stats(config, stats.clone()));
-        let handshake = Arc::new(OnceLock::new());
-        let watcher = {
-            let (stats, handshake) = (stats.clone(), handshake.clone());
-            tokio::spawn(async move {
-                while stats.sessions_total.load(Relaxed) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                let _ = handshake.set(started.elapsed());
-            })
-        };
-        let mut running = Self {
-            task,
-            stats,
-            firewall,
-            handshake,
-            watcher,
-        };
+        let mut running = Self { task, stats, firewall, started, udp_listener };
         tokio::time::sleep(START_WAIT).await;
         if running.task.is_finished() {
             let outcome = (&mut running.task).await;
@@ -391,7 +413,31 @@ impl Running {
 
     /// Time from the start until the first authenticated session, once there was one.
     pub fn handshake(&self) -> Option<Duration> {
-        self.handshake.get().copied()
+        self.handshake_since(self.started)
+    }
+
+    pub(super) fn handshake_since(&self, since: Instant) -> Option<Duration> {
+        self.stats.first_confirmation.get().map(|at| at.saturating_duration_since(since))
+    }
+
+    /// Abort the test engine and join it before acknowledging a stop. Its nested
+    /// UDP sessions may retain the listener while draining their final packets.
+    pub(super) async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let listener = self.udp_listener;
+        drop(self);
+        if let Some(addr) = listener {
+            // KCP drains for up to 10 seconds. Only wait for a socket we owned,
+            // and stay within the control link's 15-second stop deadline.
+            let until = tokio::time::Instant::now() + Duration::from_millis(10_500);
+            while matches!(std::net::UdpSocket::bind(addr),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+                && tokio::time::Instant::now() < until
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
 
     /// Whether the tunnel task ended (it never ends on its own while healthy).
@@ -478,7 +524,6 @@ fn remove_rules(rules: &[crate::manager::rawfw::Rule]) -> Vec<String> {
 impl Drop for Running {
     fn drop(&mut self) {
         self.task.abort();
-        self.watcher.abort();
         // Bounded: at most FIREWALL_DEADLINE per recorded rule (4 rules per raw endpoint), and
         // off the async workers when a runtime is running, so cleanup never stalls other tasks.
         let rules = std::mem::take(&mut self.firewall);
@@ -500,6 +545,7 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// Both ends bind the Game mode UDP port; only the Iran server listens on its TCP control.
     #[test]
@@ -554,6 +600,52 @@ mod tests {
             reality_address: None,
             hello_site: "www.example.com".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn checker_requires_a_peer_record_before_reporting_a_handshake() -> Result<()> {
+        let mut server = setup(Transport::Tcp, Some(Side::Foreign), Side::Iran);
+        server.iran_ip = "127.0.0.2".parse()?;
+        server.foreign_ip = "127.0.0.1".parse()?;
+        server.port = local_port()?;
+        server.map_port = local_port()?;
+        let client = Setup { side: Side::Foreign, ..server.clone() };
+        let config = plan::check(&client.config()?)?;
+        let running = Running::start(&server).await?;
+        let private = config.private_key()?;
+        let connection = crate::transport::connect_path(&config.paths[0], &private).await?;
+        let (_reader, mut writer) = connection.split();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(running.stats.sessions_total.load(Relaxed) > 0);
+        assert!(running.handshake().is_none(), "a pending session is not peer confirmation");
+        assert_eq!(running.stats.confirmed_sessions.load(Relaxed), 0);
+        writer.send(&crate::wire::Frame::Ping { nonce: 42 }).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while running.handshake().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await?;
+        assert_eq!(running.stats.confirmed_sessions.load(Relaxed), 1);
+        running.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checker_retries_a_transient_busy_port_but_never_substitutes_another() -> Result<()> {
+        let spec = setup(Transport::FecUdp, Some(Side::Foreign), Side::Iran).spec;
+        let held = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let port = held.local_addr()?.port();
+        let options = Options { port, ..Options::default() };
+        let error = choose_available_port(&spec, &options, Side::Iran).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("tunnel port {port}")));
+        assert!(!error.to_string().contains("Game mode"));
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        };
+        let (chosen, ()) = tokio::join!(choose_available_port(&spec, &options, Side::Iran), release);
+        assert_eq!(chosen?, port);
+        Ok(())
     }
 
     #[test]
@@ -689,6 +781,16 @@ mod tests {
         };
         assert!(impossible(&tcp6, v4, v4).is_some());
         assert!(impossible(&tcp6, v6, v6).is_none());
+    }
+
+    #[test]
+    fn fec_udp_checks_need_only_the_main_udp_port_free() {
+        let main = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let addr = main.local_addr().unwrap();
+        let _secondary = std::net::UdpSocket::bind(crate::fec_carrier::knock_address(addr)).unwrap();
+        assert!(!port_free(Transport::FecUdp, addr.port()));
+        drop(main);
+        assert!(port_free(Transport::FecUdp, addr.port()));
     }
 
     #[test]

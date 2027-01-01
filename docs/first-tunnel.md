@@ -93,7 +93,7 @@ still permits everyone even after adding the narrow rule. Remove only that
 specific broad rule before relying on source restriction; preserve SSH and
 unrelated rules. Provider firewall controls remain separate.
 
-If your hosting provider has its own firewall panel, open the same ports there. For UDP carriers (`kcp`, `fec-udp`) open UDP instead of TCP, and for `fec-udp` also the knock port (tunnel port + 10000).
+If your hosting provider has its own firewall panel, open the same ports there. For UDP carriers (`kcp`, `fec-udp`) open UDP instead of TCP, and allow the tunnel port from your peer. For `fec-udp` with an older peer, also allow the secondary UDP port (tunnel port + 10000, or − 1000 above 55535).
 
 ## 6. Test
 

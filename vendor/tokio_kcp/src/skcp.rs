@@ -75,7 +75,15 @@ pub struct KcpSocket {
     pending_drainer:Option<Waker>,
     closed: bool,
     allow_recv_empty_packet: bool,
+    /// Recovery by evidence: acknowledgements are combined (see `send_acks`).
+    recovery: bool,
+    /// When acknowledgements last left in recovery mode.
+    acks_sent: Instant,
 }
+
+/// Recovery mode: this many acknowledgements leave at once, or fewer after `ACK_GAP`.
+const ACK_BATCH: usize = 16;
+const ACK_GAP: Duration = Duration::from_millis(5);
 
 impl KcpSocket {
     /// Local controller telemetry; no protocol change or peer authority implied.
@@ -155,6 +163,8 @@ impl KcpSocket {
             pending_drainer:None,
             closed: false,
             allow_recv_empty_packet: c.allow_recv_empty_packet,
+            recovery: c.recovery.is_some(),
+            acks_sent: Instant::now(),
         };
         created.send_batch();
         Ok(created)
@@ -182,7 +192,44 @@ impl KcpSocket {
         result
     }
 
+    /// Sends the acknowledgements that wait. In recovery mode one packet answers several: at
+    /// once when little arrives, else after `ACK_BATCH` packets or `ACK_GAP` (at the latest the
+    /// next update sends them). Then sends the data the received acknowledgements made room for.
+    fn send_acks(&mut self) -> KcpResult<()> {
+        if !self.recovery {
+            return if self.flush_ack_input { self.kcp.flush_ack() } else { Ok(()) };
+        }
+        if self.kcp.wants_flush() {
+            return self.flush_data();
+        }
+        self.flush_waiting_acks()
+    }
+
+    /// Recovery mode: sends the data there is room for, with the acknowledgements that wait. When
+    /// there is none to send, they leave by the rule of `send_acks`.
+    fn flush_data(&mut self) -> KcpResult<()> {
+        let waiting = self.kcp.pending_acks();
+        self.kcp.flush_written()?;
+        if waiting > 0 && self.kcp.pending_acks() == 0 {
+            self.acks_sent = Instant::now();
+        }
+        self.flush_waiting_acks()
+    }
+
+    fn flush_waiting_acks(&mut self) -> KcpResult<()> {
+        let waiting = self.kcp.pending_acks();
+        if self.flush_ack_input
+            && waiting > 0
+            && (waiting >= ACK_BATCH || self.acks_sent.elapsed() >= ACK_GAP)
+        {
+            self.acks_sent = Instant::now();
+            return self.kcp.flush_ack();
+        }
+        Ok(())
+    }
+
     fn input_inner(&mut self, buf: &[u8]) -> KcpResult<bool> {
+        self.kcp.set_clock(now_millis());
         match self.kcp.input(buf) {
             Ok(..) => {}
             Err(KcpError::ConvInconsistent(expected, actual)) => {
@@ -197,9 +244,7 @@ impl KcpSocket {
         }
         self.last_update = Instant::now();
 
-        if self.flush_ack_input {
-            self.kcp.flush_ack()?;
-        }
+        self.send_acks()?;
 
         Ok(self.try_wake_pending_waker())
     }
@@ -258,17 +303,18 @@ impl KcpSocket {
 
         let n = self.kcp.send(buf)?;
         self.sent_first = true;
+        self.kcp.set_clock(now_millis());
 
         if self.kcp.wait_snd() >= self.kcp.snd_wnd() as usize
             || self.kcp.wait_snd() >= self.kcp.rmt_wnd() as usize
         {
-            self.kcp.flush()?;
+            self.kcp.flush_written()?;
         }
 
         self.last_update = Instant::now();
 
         if self.flush_write {
-            self.kcp.flush()?;
+            self.kcp.flush_written()?;
         }
 
         Ok(n).into()
@@ -332,7 +378,8 @@ impl KcpSocket {
     }
 
     pub fn flush(&mut self) -> KcpResult<()> {
-        let result = self.kcp.flush();
+        self.kcp.set_clock(now_millis());
+        let result = if self.recovery { self.flush_data() } else { self.kcp.flush_written() };
         self.send_batch();
         result?;
         self.last_update = Instant::now();
@@ -407,6 +454,7 @@ impl KcpSocket {
     pub fn input_batch<'a>(&mut self, packets: impl IntoIterator<Item = &'a [u8]>) -> bool {
         let mut waked = false;
         let mut accepted = false;
+        self.kcp.set_clock(now_millis());
         for packet in packets {
             match self.kcp.input(packet) {
                 Ok(..) => accepted = true,
@@ -422,9 +470,7 @@ impl KcpSocket {
         }
         if accepted {
             self.last_update = Instant::now();
-            if self.flush_ack_input {
-                let _ = self.kcp.flush_ack();
-            }
+            let _ = self.send_acks();
             waked = self.try_wake_pending_waker();
         }
         self.send_batch();

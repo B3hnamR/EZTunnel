@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.svg?v=0.18.2" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
+  <img src="docs/assets/banner.svg?v=0.18.3" alt="EZTunnel: encrypted tunnels, made simple" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.18.2-00afff?style=for-the-badge" alt="Release v0.18.2"></a>
+  <a href="https://github.com/B3hnamR/EZTunnel/releases/latest"><img src="https://img.shields.io/badge/release-v0.18.3-00afff?style=for-the-badge" alt="Release v0.18.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-875fff?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/built_with-Rust-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-0087ff?style=for-the-badge&logo=linux&logoColor=white" alt="Linux x86_64 and ARM64">
@@ -78,7 +78,7 @@ never starts, stops or changes existing tunnels.
 curl -fsSLo install-eztunnel.sh https://raw.githubusercontent.com/B3hnamR/EZTunnel/main/scripts/install-latest.sh
 less install-eztunnel.sh
 sudo bash install-eztunnel.sh                      # latest release
-sudo bash install-eztunnel.sh --version v0.18.2    # a specific release
+sudo bash install-eztunnel.sh --version v0.18.3    # a specific release
 sudo bash install-eztunnel.sh --no-menu            # install only, do not open the manager
 ```
 
@@ -459,8 +459,9 @@ repair packet is sent, so many losses are repaired without waiting for a resend.
 
 **Use it when:** your link drops a lot of packets and TCP-based transports stall.
 
-**Set up:** pick **FEC-UDP**. Open the UDP tunnel port **and** its knock port (the
-tunnel port + 10000, or − 1000 if that would overflow). In JSON:
+**Set up:** pick **FEC-UDP**. Allow the peer to reach the UDP tunnel port.
+If either end still uses the older two-port startup, also allow the secondary
+UDP port (tunnel port + 10000, or − 1000 above 55535). In JSON:
 `"transport": "fec-udp"`. Tuning is explained in [FEC tuning](docs/fec-tuning.md).
 
 </details>

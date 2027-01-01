@@ -83,6 +83,20 @@ pub struct KcpConfig {
     pub max_sessions_per_ip: usize,
     /// Most segments resent in one flush because their timer expired (0 = no limit).
     pub resend_burst: u32,
+    /// Loss recovery by evidence, with combined acknowledgements (added by eztunnel). `None`
+    /// keeps the timer and duplicate-acknowledgement rules of KCP.
+    pub recovery: Option<KcpRecovery>,
+}
+
+/// See `Kcp::set_recovery`. Local behaviour only; the packets keep their format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KcpRecovery {
+    /// How many milliseconds an unfinished segment may wait for more data while many are in
+    /// flight (0 = never).
+    pub hold: u32,
+    /// The send window may grow to this many segments while the round-trip time stays near its
+    /// minimum (0 = fixed window).
+    pub max_window: u16,
 }
 
 impl Default for KcpConfig {
@@ -99,6 +113,7 @@ impl Default for KcpConfig {
             max_sessions: usize::MAX,
             max_sessions_per_ip: usize::MAX,
             resend_burst: 0,
+            recovery: None,
         }
     }
 }
@@ -118,5 +133,8 @@ impl KcpConfig {
 
         k.set_wndsize(self.wnd_size.0, self.wnd_size.1);
         k.set_resend_burst(self.resend_burst);
+        if let Some(recovery) = self.recovery {
+            k.set_recovery(recovery.hold, recovery.max_window);
+        }
     }
 }

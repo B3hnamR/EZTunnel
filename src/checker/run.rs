@@ -281,11 +281,20 @@ impl Inbox {
     }
 }
 
+impl Drop for Inbox {
+    fn drop(&mut self) { self._task.abort(); }
+}
+
 struct Peer {
+    path: control::Selected,
     sender: mpsc::Sender<Message>,
     inbox: Inbox,
     service_port: u16,
     _publisher: JoinHandle<()>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) { self._publisher.abort(); }
 }
 
 impl Peer {
@@ -303,16 +312,24 @@ async fn connect_peer(
     board: &Board,
     gate: &Gate,
     limit: Duration,
-    relay: Option<tokio::io::DuplexStream>,
+    mut relay: Option<tokio::io::DuplexStream>,
+    recovery: &mut control::Recovery,
 ) -> Result<Peer> {
     board.update(|view| view.connected = false);
-    let link = control::pair_with_relay(code, Side::Iran, limit, |status| board.step(status), relay).await?;
-    let (sender, mut inbox) = Inbox::new(link, gate.clone());
-    let service_port = loop {
-        match inbox.next(Duration::from_secs(30)).await? {
-            Message::Ready { service_port } => break service_port,
-            _ => continue,
+    let deadline = time::Instant::now() + limit;
+    let (sender, inbox, service_port, path) = loop {
+        let left = deadline.saturating_duration_since(time::Instant::now());
+        ensure!(!left.is_zero(), "the other server did not start its test service");
+        let link = control::pair_with_relay(code, Side::Iran, left, |status| board.step(status), relay.take(), recovery).await?;
+        let path = link.path;
+        let (sender, mut inbox) = Inbox::new(link, gate.clone());
+        let left = deadline.saturating_duration_since(time::Instant::now());
+        if let Ok(Message::Ready { service_port }) = inbox.next(left.min(Duration::from_secs(8))).await {
+            break (sender, inbox, service_port, path);
         }
+        ensure!(!gate.state().stop, "stopped while waiting for the test service");
+        recovery.failed(path);
+        board.step("control link opened but the test service did not answer, trying other routes");
     };
     board.update(|view| {
         view.connected = true;
@@ -338,6 +355,7 @@ async fn connect_peer(
         }
     });
     Ok(Peer {
+        path,
         sender,
         inbox,
         service_port,
@@ -379,8 +397,9 @@ async fn coordinate(
     }
     let started_at = now_unix();
     // Stop works while waiting for the other server too.
+    let mut recovery = control::Recovery::default();
     let mut peer = tokio::select! {
-        peer = connect_peer(&code, &board, &gate, PAIR_LIMIT, relay) => peer?,
+        peer = connect_peer(&code, &board, &gate, PAIR_LIMIT, relay, &mut recovery) => peer?,
         () = gate.stopped() => bail!("stopped before the other server joined"),
     };
     let mut baseline = None;
@@ -415,7 +434,15 @@ async fn coordinate(
                 logbuf::push(format!("control connection lost: {error:#}"));
                 board.row(spec.id, |row| *row = CaseResult::new(spec));
                 board.step("lost the connection to the other server; reconnecting");
-                match connect_peer(&code, &board, &gate, REPAIR_LIMIT, None).await {
+                recovery.failed(peer.path);
+                // Release the old listener and publisher before a repair.
+                peer._publisher.abort();
+                peer.inbox._task.abort();
+                let repaired = tokio::select! {
+                    result = connect_peer(&code, &board, &gate, REPAIR_LIMIT, None, &mut recovery) => result,
+                    () = gate.stopped() => Err(anyhow::anyhow!("stopped during reconnection")),
+                };
+                match repaired {
                     Ok(again) => peer = again,
                     Err(error) => {
                         stopped = Some(format!("lost the other server: {error:#}"));
@@ -577,7 +604,14 @@ fn combine_retry(first: CaseResult, first_verdict: Verdict, mut second: CaseResu
     let mut first = first;
     first.runs = 2;
     first.failed_runs = 2;
-    first.note = Some("failed 2 of 2 runs".into());
+    // Keep diagnostics, especially a missing peer confirmation, in the final report.
+    first.note = Some(match (first.note.take(), second.note) {
+        (Some(a), Some(b)) if a != b => format!("failed 2 of 2 runs (first: {a}, retry: {b})"),
+        (Some(a), Some(_)) => format!("failed 2 of 2 runs ({a})"),
+        (Some(a), None) => format!("failed 2 of 2 runs (first: {a})"),
+        (None, Some(b)) => format!("failed 2 of 2 runs (retry: {b})"),
+        (None, None) => "failed 2 of 2 runs".into(),
+    });
     Retry::Measured(first, first_verdict)
 }
 
@@ -684,7 +718,7 @@ async fn run_case(
     let iran_listens = setup.listens();
     let mut iran_tunnel = None;
     if iran_listens {
-        setup.port = match case::choose_port(&spec, options, Side::Iran) {
+        setup.port = match case::choose_available_port(&spec, options, Side::Iran).await {
             Ok(port) => port,
             Err(error) => return Ok(not_possible(result, format!("Iran server: {error:#}"))),
         };
@@ -693,6 +727,7 @@ async fn run_case(
             Err(error) => return Ok(not_possible(result, format!("Iran server: {error:#}"))),
         }
     }
+    let requested = Instant::now();
     peer.send(Message::Start {
         spec,
         port: iran_listens.then_some(setup.port),
@@ -705,7 +740,6 @@ async fn run_case(
         |m| matches!(m, Message::Started { id, .. } if *id == spec.id),
     )
     .await?;
-    let replied = Instant::now();
     let Message::Started {
         port,
         error,
@@ -716,18 +750,20 @@ async fn run_case(
         unreachable!("filtered above")
     };
     if let Some(error) = error {
+        if let Some(tunnel) = iran_tunnel {
+            tunnel.stop().await;
+        }
         stop_remote(peer, spec.id).await?;
         return Ok(not_possible(result, format!("foreign server: {error}")));
     }
     if !iran_listens {
         setup.port = port.context("the foreign server sent no port")?;
         // The foreign server chose the port; Game mode also needs the port after it here.
-        if spec.variant == super::Variant::Game && !case::game_port_free(setup.port, Side::Iran) {
+        if spec.variant == super::Variant::Game
+            && let Err(error) = case::check_game_port(setup.port, Side::Iran).await
+        {
             stop_remote(peer, spec.id).await?;
-            return Ok(not_possible(
-                result,
-                format!("Iran server: the Game mode port {} is in use", crate::manager::plan::game_port(setup.port)),
-            ));
+            return Ok(not_possible(result, format!("Iran server: {error:#}")));
         }
         match Running::start(&setup).await {
             Ok(running) => iran_tunnel = Some(running),
@@ -741,14 +777,14 @@ async fn run_case(
     result.port = Some(setup.port);
     board.row(spec.id, |row| row.port = Some(setup.port));
     let map = SocketAddr::from(([127, 0, 0, 1], map_port));
-    // The side that dials times its own handshake; the foreign server sends its time along when
-    // it already has it, otherwise it is taken here, counting the foreign start-up wait.
+    // Prefer the dialer's own timing. The live view can use the time from the
+    // start request to local confirmation while the other side is measuring.
     let clock = if spec.dialer == Some(Side::Iran) {
         Clock::Own
     } else {
         Clock::Remote {
             known: handshake_ms,
-            since: replied,
+            since: requested,
         }
     };
     let skips = gate.state().skips;
@@ -785,15 +821,15 @@ async fn run_case(
         ));
     }
     board.step(format!("{label} · removing the test tunnel"));
-    drop(tunnel);
-    let remote = stop_remote(peer, spec.id).await?;
+    let ((), remote) = tokio::join!(tunnel.stop(), stop_remote(peer, spec.id));
+    let remote = remote?;
     // The foreign server timed its own handshake when it dialed (for raw transports it is the
     // client inside); that beats the estimate.
     if spec.dialer != Some(Side::Iran)
         && result.handshake_ms.is_some()
         && let Some(ms) = remote
     {
-        result.handshake_ms = Some(ms);
+        result.handshake_ms = Some(ms.max(1));
     }
     Ok(result)
 }
@@ -854,8 +890,7 @@ async fn checkpoint(board: &Board, gate: &Gate) -> bool {
 enum Clock {
     /// This server dialed; its tunnel timed the handshake.
     Own,
-    /// The foreign server dialed (or raw packets): its time if it sent one, otherwise the time
-    /// since its reply plus its start-up wait.
+    /// The foreign side's time if available, otherwise measure from the start request.
     Remote { known: Option<u64>, since: Instant },
 }
 
@@ -873,31 +908,31 @@ async fn measure_case(
     let id = result.spec.id;
     board.step(format!("{label} · waiting for the handshake"));
     let started = Instant::now();
-    while tunnel.stats.sessions_total.load(Relaxed) == 0 {
+    let handshake = loop {
+        // A remote timestamp is useful only after this end has proof as well.
+        let measured = match clock {
+            Clock::Own => tunnel.handshake().map(|d| d.as_millis() as u64),
+            Clock::Remote { known, since } => tunnel.handshake_since(since)
+                .map(|d| known.unwrap_or(d.as_millis() as u64)),
+        };
+        if let Some(ms) = measured {
+            break ms.max(1);
+        }
         if started.elapsed() > HANDSHAKE_LIMIT || tunnel.finished() {
-            board.row(id, |row| row.note = Some("no handshake".into()));
+            let note = if tunnel.stats.sessions_total.load(Relaxed) > 0 {
+                "session started but no authenticated traffic arrived from the peer"
+            } else {
+                "no handshake"
+            };
+            result.note = Some(note.into());
+            board.row(id, |row| row.note = result.note.clone());
             return result;
         }
         time::sleep(Duration::from_millis(50)).await;
-    }
-    let handshake = match clock {
-        Clock::Own => loop {
-            // The tunnel's watcher notices within a few milliseconds.
-            if let Some(time) = tunnel.handshake() {
-                break time.as_millis() as u64;
-            }
-            time::sleep(Duration::from_millis(5)).await;
-        },
-        Clock::Remote {
-            known: Some(ms), ..
-        } => ms,
-        Clock::Remote { known: None, since } => {
-            since.elapsed().as_millis() as u64 + case::START_WAIT.as_millis() as u64
-        }
     };
     result.handshake_ms = Some(handshake);
     board.row(id, |row| row.handshake_ms = Some(handshake));
-    // Let the first session confirm itself before the first stream.
+    // Give the remote side a moment to finish admitting its session.
     time::sleep(Duration::from_millis(300)).await;
     let game = result.spec.variant == super::Variant::Game;
     if game {
@@ -1001,7 +1036,7 @@ async fn measure_case(
         while settle.elapsed() < SETTLE_LIMIT && measure::ping(map).await.is_err() {
             time::sleep(Duration::from_millis(50)).await;
         }
-        let before = tunnel.stats.sessions_total.load(Relaxed);
+        let before = tunnel.stats.confirmed_sessions.load(Relaxed);
         let mut hold = HoldStats {
             seconds: hold_sec,
             ..HoldStats::default()
@@ -1029,7 +1064,7 @@ async fn measure_case(
             }
             hold.reconnects = tunnel
                 .stats
-                .sessions_total
+                .confirmed_sessions
                 .load(Relaxed)
                 .saturating_sub(before);
             let snapshot = hold.clone();
@@ -1070,13 +1105,14 @@ async fn follow(
 ) -> Result<Report> {
     let service = Service::start().await?;
     let mut limit = PAIR_LIMIT;
+    let mut recovery = control::Recovery::default();
     loop {
         let pairing = control::pair_with_relay(&code, Side::Foreign, limit, |status| {
             view.send_modify(|v| {
                 v.step = status.to_string();
                 v.connected = false;
             })
-        }, relay.take());
+        }, relay.take(), &recovery);
         // Stop works while waiting for the other server too.
         let link = tokio::select! {
             link = pairing => link?,
@@ -1090,6 +1126,7 @@ async fn follow(
             } => bail!("stopped before the other server joined"),
         };
         view.send_modify(|v| v.connected = true);
+        let path = link.path;
         match serve(&code, &service, link, &view, &mut commands).await {
             Ok(report) => return Ok(report),
             Err(error) if error.is::<Finished>() => {
@@ -1101,6 +1138,7 @@ async fn follow(
                     v.step = "lost the connection to the other server; reconnecting".into();
                     v.connected = false;
                 });
+                recovery.failed(path);
                 limit = REPAIR_LIMIT;
             }
         }
@@ -1141,7 +1179,9 @@ async fn serve(
                 match message {
                     Message::Start { spec, port, map_port } => {
                         accepted_case(&code.options,&spec)?;
-                        current = None;
+                        if let Some((_, previous, _)) = current.take() {
+                            previous.stop().await;
+                        }
                         let (reply, running) = start_half(code, service, spec, port, map_port).await;
                         if let Some(running) = running {
                             current = Some((spec.id, running, spec.dialer != Some(Side::Iran)));
@@ -1150,13 +1190,13 @@ async fn serve(
                     }
                     Message::StopCase { id } => {
                         let mut handshake_ms = None;
-                        if let Some((running_id, running, dials)) = &current
-                            && *running_id == id
+                        if current.as_ref().is_some_and(|(running_id, _, _)| *running_id == id)
+                            && let Some((_, running, dials)) = current.take()
                         {
-                            if *dials {
-                                handshake_ms = running.handshake().map(|time| time.as_millis() as u64);
+                            if dials {
+                                handshake_ms = running.handshake().map(|time| (time.as_millis() as u64).max(1));
                             }
-                            current = None;
+                            running.stop().await;
                         }
                         link.send(Message::CaseStopped { id, handshake_ms }).await?;
                     }
@@ -1194,7 +1234,9 @@ async fn serve(
             }
         }
     };
-    drop(current);
+    if let Some((_, running, _)) = current {
+        running.stop().await;
+    }
     if let Some(task) = baseline {
         task.abort();
     }
@@ -1235,15 +1277,15 @@ async fn start_half(
     };
     setup.port = match port {
         // The Iran server chose the port; Game mode also needs the port after it here.
-        Some(port)
-            if spec.variant == super::Variant::Game
-                && !setup.own_is_loopback()
-                && !case::game_port_free(port, Side::Foreign) =>
-        {
-            return failed(format!("the Game mode port {} is in use", crate::manager::plan::game_port(port)));
+        Some(port) => {
+            if spec.variant == super::Variant::Game && !setup.own_is_loopback()
+                && let Err(error) = case::check_game_port(port, Side::Foreign).await
+            {
+                return failed(format!("{error:#}"));
+            }
+            port
         }
-        Some(port) => port,
-        None => match case::choose_port(&spec, &code.options, Side::Foreign) {
+        None => match case::choose_available_port(&spec, &code.options, Side::Foreign).await {
             Ok(port) => port,
             Err(error) => return failed(format!("{error:#}")),
         },
@@ -1329,6 +1371,24 @@ mod retry_tests {
         first.handshake_ms = Some(5);
         first.runs = 1;
         first
+    }
+
+    #[test]
+    fn repeated_failures_keep_the_peer_confirmation_diagnostic() {
+        let mut first = failed_first();
+        first.handshake_ms = None;
+        first.note = Some("no authenticated traffic from the peer".into());
+        let mut second = first.clone();
+        second.note = Some("no handshake".into());
+        let Retry::Measured(row, verdict) =
+            combine_retry(first, Verdict::NoHandshake, second, &Options::default())
+        else {
+            panic!("expected a measured failure");
+        };
+        assert_eq!(verdict, Verdict::NoHandshake);
+        assert!(row.handshake_ms.is_none());
+        let note = row.note.unwrap();
+        assert!(note.contains("no authenticated traffic") && note.contains("no handshake"));
     }
 
     /// C05: an explicit terminal retry is reported as itself with one counted failure.

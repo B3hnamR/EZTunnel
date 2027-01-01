@@ -2,9 +2,12 @@
 //! this server once and installs the `eztunnel-agent` service; `eztunnel agent run` (the service)
 //! keeps a link to the dashboard open: it sends a snapshot of this server every few seconds and
 //! does what the dashboard asks from a fixed list (list tunnels, start/stop/restart, read a log).
+mod terminal;
+pub use terminal::watch;
+use terminal::{Activity, Event};
 use super::{
     data::{LocalSource, Source},
-    link::{self, JoinCode, LinkReader, LinkWriter},
+    link::{self, JoinCode, LinkReader, LinkWriter, Reverse},
     ops::{self, LocalOps, Ops},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -37,6 +40,10 @@ const MAX_FOLLOWS: usize = 8;
 struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     carrier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverse: Option<Reverse>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    probe: bool,
     host: String,
     port: u16,
     hub_key: String,
@@ -62,6 +69,7 @@ pub enum Route {
     /// The link over KCP, on the same port number for UDP.
     Kcp,
     Alternate(crate::config::Transport),
+    Reverse,
 }
 
 impl Route {
@@ -69,6 +77,7 @@ impl Route {
 
     pub fn word(self) -> &'static str {
         match self {
+            Route::Reverse => "reverse",
             Route::Tls => "tls",
             Route::Tcp => "tcp",
             Route::Kcp => "kcp",
@@ -86,6 +95,7 @@ impl Route {
 
     pub fn describe(self) -> &'static str {
         match self {
+            Route::Reverse => "reverse TCP from dashboard",
             Route::Tls => "HTTPS (the normal way)",
             Route::Tcp => "plain TCP on the same port",
             Route::Kcp => "UDP (KCP) on the same port number",
@@ -110,6 +120,9 @@ impl Failure {
         let timed_out = self.error.contains("timed out");
         let refused = self.error.contains("refused");
         let what = match (self.route, self.stage.as_str()) {
+            (_, "probe") => "authentication succeeded but two-way validation failed".into(),
+            (Route::Reverse, "listen") => "cannot listen on the selected agent TCP port".into(),
+            (Route::Reverse, _) => "no authenticated connection from the dashboard. Check the agent TCP port and the route from the dashboard".into(),
             (Route::Kcp, _) => format!(
                 "no answer from {address} over UDP: the dashboard's firewall does not allow this UDP port, the route blocks it, or the dashboard is an older version"
             ),
@@ -134,6 +147,14 @@ impl Failure {
 /// The state of the link, kept in `link.json` beside the settings.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LinkState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at: Option<u64>,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
@@ -273,7 +294,7 @@ async fn open_tls(host: &str, port: u16) -> Result<Stream, Stopped> {
 /// Opens one way to the dashboard and runs the link's handshake over it.
 async fn open(route: Route, host: &str, port: u16, private: &[u8; 32], hub_key: &[u8; 32]) -> Result<Link, Stopped> {
     let stream: Stream = match route {
-        Route::Alternate(_) => return Err(stopped("route")(anyhow::anyhow!("missing carrier settings"))),
+        Route::Reverse | Route::Alternate(_) => return Err(stopped("route")(anyhow::anyhow!("missing carrier settings"))),
         Route::Tls => open_tls(host, port).await?,
         Route::Tcp => Box::new(tcp_to(host, port).await?),
         Route::Kcp => {
@@ -313,78 +334,172 @@ fn order(first: Option<Route>) -> Vec<Route> {
     order
 }
 
-/// Start the next route after a short head start, or immediately on failure. `failures` receives each way that did not work; `trying` hears about
-/// each attempt before it starts.
-async fn open_any(
-    host: &str,
-    port: u16,
-    private: &[u8; 32],
-    hub_key: &[u8; 32],
-    first: Option<Route>,
-    carrier: Option<&str>,
-    failures: &mut Vec<Failure>,
-    mut trying: impl FnMut(Route, Option<&Failure>),
-) -> Option<(Link, Route)> {
-    use futures_util::{stream::FuturesUnordered, StreamExt};
-    let key = carrier.and_then(|s| crate::tunnel_key::TunnelKey::parse(s).ok());
+/// Skip both completed dial failures and authenticated links that stalled.
+/// A dial canceled by a faster connection is still eligible in this round.
+fn candidates(first: Option<Route>, has_key: bool, stalled: &[Route], failures: &[Failure]) -> Vec<Route> {
     // Pre-upgrade registrations have no outer carrier key yet. They can still
     // use every carrier that needs only the existing authenticated agent link.
     let available = |t: crate::config::Transport| {
         use crate::config::Transport::*;
         crate::control_routes::ROUTES.contains(&t)
-            && (key.is_some() || matches!(t, Tcp | Ws | Http | Kcp | FecUdp))
+            && (has_key || matches!(t, Tcp | Ws | Http | Kcp | FecUdp))
     };
     let first = first.filter(|route| match route {
+        Route::Reverse => false,
         Route::Alternate(t) => available(*t),
         _ => true,
     });
     let mut choices = order(first);
     choices.extend(crate::control_routes::ROUTES.into_iter()
         .filter(|t| available(*t)).map(Route::Alternate).filter(|r| Some(*r) != first));
-    let key = key.as_ref();
-    let mut routes = choices.into_iter().peekable();
-    let mut attempts = FuturesUnordered::new();
-    let mut next = tokio::time::Instant::now();
+    choices.retain(|route| !stalled.contains(route) && !failures.iter().any(|f| f.route == *route));
+    choices
+}
+
+/// The agent still initiates the encrypted handshake on an inbound socket.
+async fn reverse_listener(r: Reverse) -> Result<tokio::net::TcpListener> {
+    let addr = r.check()?.endpoint;
+    let bind = if addr.ip().is_loopback() { addr.ip() }
+        else if addr.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() }
+        else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+    tokio::net::TcpListener::bind((bind, addr.port())).await
+        .with_context(|| format!("cannot listen on agent TCP port {}", addr.port()))
+}
+
+async fn incoming(
+    listener: &tokio::net::TcpListener, private: &[u8; 32], hub: &[u8; 32],
+    carrier: Option<&crate::tunnel_key::TunnelKey>,
+) -> Result<Link> {
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    // The agent accepts TLS, but still initiates the authenticated dashboard link.
+    let acceptor = carrier.map(|key| key.tls(None)?.server_config())
+        .transpose()?.map(tokio_rustls::TlsAcceptor::from);
+    let mut pending = FuturesUnordered::new();
     loop {
         tokio::select! {
-            biased;
-            Some((route, result)) = attempts.next(), if !attempts.is_empty() => match result {
-                // Cancel the other futures before any join token is sent.
-                Ok(link) => return Some((link, route)),
-                Err(stop) => {
-                    let stop: Stopped = stop;
-                    let failure = Failure { route, stage: stop.stage.to_string(), error: format!("{:#}", stop.error), at: super::now() };
-                    trying(route, Some(&failure));
-                    failures.push(failure);
-                    next = tokio::time::Instant::now();
-                }
-            },
-            _ = tokio::time::sleep_until(next), if routes.peek().is_some() && attempts.len() < 5 => {
-                let route = routes.next().unwrap();
-                trying(route, None);
-                attempts.push(async move {
-                    let attempt = async {
-                        if let Route::Alternate(t) = route {
-                            let port_number = crate::control_routes::port(port, t);
-                            let stream = crate::control_routes::connect(host, port, t, key).await
-                                .with_context(|| format!("alternate port {port_number}")).map_err(stopped("connect"))?;
-                            let io: Stream = Box::new(stream);
-                            link::connect(io, private, hub_key).await
-                                .with_context(|| format!("alternate port {port_number}")).map_err(stopped("handshake"))
-                        } else {
-                            open(route, host, port, private, hub_key).await
-                        }
+            socket = listener.accept(), if pending.len() < 4 => {
+                let (socket, _) = socket?;
+                let _ = socket.set_nodelay(true);
+                let tls = acceptor.clone();
+                pending.push(tokio::time::timeout(Duration::from_secs(5), async move {
+                    let io: Stream = match tls {
+                        Some(tls) => Box::new(tls.accept(socket).await?),
+                        None => Box::new(socket),
                     };
-                    let limit = if matches!(route, Route::Alternate(_)) { 8 } else { 18 };
-                    let result = tokio::time::timeout(Duration::from_secs(limit), attempt).await
-                        .unwrap_or_else(|_| Err(stopped("route")(anyhow::anyhow!("route timed out"))));
-                    (route, result)
-                });
-                next = tokio::time::Instant::now() + Duration::from_millis(900);
+                    link::connect(io, private, hub).await
+                }));
             }
-            else => return None,
+            Some(result) = pending.next(), if !pending.is_empty() => {
+                if let Ok(Ok(link)) = result { return Ok(link); }
+            }
         }
     }
+}
+
+/// A probe has no registration token and cannot run a management command.
+/// Older dashboards explicitly refuse an unregistered probe. In that case
+/// reconnect before sending the single-use token in the original protocol.
+async fn validate(link: &mut Link) -> Result<bool> {
+    for seq in 0..crate::control_routes::PROBES {
+        link.1.send(&json!({"type":"ping","seq":seq,"data":"v".repeat(1024)})).await?;
+        let answer = link.0.recv().await?;
+        if seq == 0 && (answer["type"] == "welcome" ||
+            (answer["type"] == "refused" && answer["code"] == "removed")) {
+            return Ok(false);
+        }
+        ensure!(answer["type"] == "ping" && answer["seq"] == seq
+            && answer["data"].as_str().is_some_and(|s| s.len() == 1024), "incomplete agent probe");
+    }
+    Ok(true)
+}
+
+#[derive(Default, Clone, Copy)]
+struct Search<'a> {
+    reverse: Option<Reverse>,
+    listener: Option<&'a tokio::net::TcpListener>,
+    probe: bool,
+}
+
+async fn open_any(
+    host: &str,
+    port: u16,
+    private: &[u8; 32],
+    hub_key: &[u8; 32],
+    first: Option<Route>,
+    stalled: &[Route],
+    carrier: Option<&str>,
+    search: Search<'_>,
+    failures: &mut Vec<Failure>,
+    report: impl Fn(Event) + Sync,
+) -> Option<(Link, Route)> {
+    use futures_util::StreamExt;
+    let key = carrier.and_then(|s| crate::tunnel_key::TunnelKey::parse(s).ok());
+    let mut choices = candidates(first, key.is_some(), stalled, failures);
+    if let Some(r) = search.reverse {
+        if r.only { choices.clear(); }
+        if !stalled.contains(&Route::Reverse) && !failures.iter().any(|f| f.route == Route::Reverse) {
+            let at = if first == Some(Route::Reverse) { 0 } else { choices.len().min(1) };
+            choices.insert(at, Route::Reverse);
+        }
+    }
+    let key = key.as_ref();
+    let report = &report;
+    let attempts = crate::control_routes::attempts(choices, |route| {
+        async move {
+            let number = match route {
+                Route::Alternate(t) => crate::control_routes::port(port, t),
+                Route::Reverse => search.reverse.unwrap().endpoint.port(),
+                _ => port,
+            };
+            report(Event::new(route, number, if route == Route::Reverse { "Waiting for dashboard" } else { "Connecting" }));
+            let connect = || async {
+                match route {
+                    Route::Reverse => {
+                        let listener = search.listener.context("agent port unavailable").map_err(stopped("listen"))?;
+                        incoming(listener, private, hub_key, key).await.map_err(stopped("reverse"))
+                    }
+                    Route::Alternate(t) => {
+                        let number = crate::control_routes::port(port, t);
+                        let stream = crate::control_routes::connect(host, port, t, key).await
+                            .with_context(|| format!("alternate port {number}")).map_err(stopped("connect"))?;
+                        let io: Stream = Box::new(stream);
+                        link::connect(io, private, hub_key).await
+                            .with_context(|| format!("alternate port {number}")).map_err(stopped("handshake"))
+                    }
+                    _ => open(route, host, port, private, hub_key).await,
+                }
+            };
+            let mut link = tokio::time::timeout(crate::control_routes::ATTEMPT, connect()).await
+                .map_err(|_| stopped("route")(anyhow::anyhow!("route timed out")))??;
+            if search.probe {
+                report(Event::new(route, number, "Verifying both directions"));
+                let supported = tokio::time::timeout(Duration::from_secs(4), validate(&mut link)).await
+                    .context("validation timed out").and_then(|v| v).map_err(stopped("probe"))?;
+                if !supported {
+                    report(Event::new(route, number, "Reconnecting to older dashboard"));
+                    drop(link);
+                    return tokio::time::timeout(crate::control_routes::ATTEMPT, connect()).await
+                        .map_err(|_| stopped("route")(anyhow::anyhow!("legacy connection timed out")))?;
+                }
+            }
+            Ok(link)
+        }
+    });
+    tokio::pin!(attempts);
+    while let Some((route, result)) = attempts.next().await {
+        match result {
+            Ok(link) => {
+                report(Event::update(route, "Authenticated"));
+                return Some((link, route));
+            }
+            Err(stop) => {
+                let failure = Failure { route, stage: stop.stage.to_string(), error: format!("{:#}", stop.error), at: super::now() };
+                report(Event::failed(&failure));
+                failures.push(failure);
+            }
+        }
+    }
+    None
 }
 
 fn shown(host: &str, port: u16) -> String {
@@ -444,7 +559,15 @@ pub fn link_state(dir: &Path) -> Option<LinkState> {
 }
 
 fn read_state(path: &Path) -> Option<LinkState> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let mut state: LinkState = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    #[cfg(target_os = "linux")]
+    if state.process.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+        state.connected = false;
+        state.activity = None;
+        state.retry_at = None;
+        state.ended = Some("the reporting agent process has stopped".into());
+    }
+    Some(state)
 }
 
 /// Extra dashboards (after the first, which stays in `agent.json`) live in this folder, one file
@@ -540,14 +663,23 @@ pub fn joined_lines(joined: &Joined) -> Vec<String> {
         return vec!["paused (eztunnel agent resume --id ".to_string() + &joined.id + " to connect again)"];
     }
     let Some(state) = &joined.state else { return Vec::new() };
+    if let Some(activity) = &state.activity {
+        return activity.lines(super::now().saturating_sub(state.since));
+    }
     let mut lines = Vec::new();
     match (state.connected, state.route) {
-        (true, Some(route)) => lines.push(format!("connected over {} since {}", route.describe(), super::acme::utc_text(state.since))),
+        (true, Some(route)) => {
+            let port = state.port.map(|n| format!(" on port {n}")).unwrap_or_default();
+            lines.push(format!("connected over {}{port} since {}", route.word().to_ascii_uppercase(), super::acme::utc_text(state.since)));
+        }
         _ => lines.push(format!(
             "not connected since {}{}",
             super::acme::utc_text(state.since),
             state.ended.as_ref().map(|why| format!(" ({why})")).unwrap_or_default()
         )),
+    }
+    if let Some(retry) = state.retry_at {
+        lines.push(format!("next round in {}s", retry.saturating_sub(super::now())));
     }
     lines.extend(state.failures.iter().map(|failure| format!("did not work: {}", failure.explain(&joined.address))));
     lines
@@ -635,6 +767,7 @@ pub fn joined(dir: &Path) -> Option<String> {
 fn hello(route: Route, failures: &[Failure], address: &str, dashboards: usize) -> Value {
     json!({
         "type": "hello",
+        "confirm": true,
         "version": env!("CARGO_PKG_VERSION"),
         "arch": std::env::consts::ARCH,
         "host": super::host::hostname(),
@@ -649,7 +782,14 @@ fn hello(route: Route, failures: &[Failure], address: &str, dashboards: usize) -
 pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
     ensure!(crate::manager::store::is_root(), "the agent manages system services; run it as root");
     let code = JoinCode::decode(code)?;
-    let added = add(&code, dir, |line| println!("{line}")).await?;
+    let added = terminal::pair(&code, dir).await?;
+    if let Some(port) = code.discover_port {
+        if let Some(endpoint) = added.reverse {
+            println!("Reverse fallback enabled on {}.", endpoint.endpoint);
+        } else {
+            println!("Outbound only. No usable agent address was detected or TCP port {port} is busy.");
+        }
+    }
     if added.others == 0 {
         println!("This server joined the dashboard (id {}).", added.id);
     } else {
@@ -661,16 +801,23 @@ pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
         if running_before {
             // A running agent picks the new dashboard up by itself within seconds; one from before
             // this version does not, and is restarted (its other links reconnect at once).
-            let picked_up = (0..30).any(|_| {
-                std::thread::sleep(Duration::from_millis(500));
-                added.state.exists()
-            });
+            let mut picked_up = false;
+            for tick in 0..30 {
+                if added.state.exists() { picked_up = true; break; }
+                if tick % 10 == 0 { println!("  Waiting for the running agent to load the new settings  ·  {}s", tick / 2); }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             if !picked_up {
-                let _ = std::process::Command::new("systemctl").args(["restart", UNIT]).status();
+                let result = std::process::Command::new("systemctl").args(["restart", UNIT]).status()?;
+                ensure!(result.success(), "the agent service could not restart, check systemctl status {UNIT}");
                 println!("The agent restarted to connect to the new dashboard.");
             }
         }
-        println!("The agent service runs and starts with the server ({UNIT}).");
+        if console::Term::stdout().is_term() {
+            terminal::wait_for_link(&added).await?;
+        } else {
+            println!("Agent service enabled. Check the live link with sudo eztunnel agent status --watch --id {}", added.id);
+        }
     } else {
         println!("Start it with: eztunnel agent run --config-dir {}", dir.display());
     }
@@ -681,6 +828,7 @@ pub async fn join(code: &str, dir: &Path, install_service: bool) -> Result<()> {
 #[derive(Debug)]
 struct Added {
     id: String,
+    reverse: Option<Reverse>,
     /// The new dashboard's connection-state file (written once the agent connects to it).
     state: std::path::PathBuf,
     /// Dashboards this server was already joined to.
@@ -689,12 +837,17 @@ struct Added {
 
 /// The join itself: checks the code against the dashboards already joined, admits this server
 /// with a key of its own for this dashboard, and saves it beside the others. `say` hears progress.
-async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added> {
+async fn add(code: &JoinCode, dir: &Path, say: impl Fn(Event) + Sync) -> Result<Added> {
     let existing = registrations(dir);
     let id = dashboard_id(&hex::encode(code.hub_key));
     let same = existing.iter().find(|r| r.id == id);
     // A dashboard that removed this server does not know its key any more: a new code starts over.
-    let replaced = same.filter(|r| read_state(&r.state).is_some_and(|s| s.removed));
+    let changing = same.filter(|r| (code.discover_port.is_some() || r.config.reverse != code.reverse) && !read_state(&r.state).is_some_and(|s| s.removed));
+    if let Some(old) = changing {
+        ensure!(old.config.hub_key == hex::encode(code.hub_key), "dashboard identity differs");
+        ensure!(!old.config.paused, "resume this dashboard before changing its connection mode");
+    }
+    let replaced = changing.or_else(|| same.filter(|r| read_state(&r.state).is_some_and(|s| s.removed)));
     if let Some(same) = same.filter(|_| replaced.is_none()) {
         bail!(
             "this server is already joined to this dashboard ({}, id {id}). To join it again, first run `eztunnel agent leave --id {id}`",
@@ -705,35 +858,59 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
         replaced.is_some() || existing.len() < MOST_DASHBOARDS,
         "this server is already joined to {MOST_DASHBOARDS} dashboards, the most it can be; leave one first (`eztunnel agent list`)"
     );
-    let (private, _) = link::generate_keypair()?;
-    let address = code.address();
-    say(format!("Connecting to the dashboard at {address} …"));
-    let mut failures = Vec::new();
-    let opened = open_any(&code.host, code.port, &private, &code.hub_key, None, code.carrier.as_deref(), &mut failures, |route, failed| match failed {
-        None if matches!(route, Route::Alternate(_)) => {
-            if let Route::Alternate(t) = route {
-                say(format!("Trying {} on port {} …", route.word(), crate::control_routes::port(code.port, t)));
+    // A new command can switch direction without losing the agent's identity,
+    // history or dashboard label. A removed registration gets a fresh key.
+    let private = match changing {
+        Some(old) => hex::decode(&old.config.private)?.try_into().map_err(|_| anyhow::anyhow!("invalid agent key"))?,
+        None => link::generate_keypair()?.0,
+    };
+    let reserved = |port| existing.iter().any(|other| other.id != id &&
+        other.config.reverse.is_some_and(|v| v.endpoint.port() == port));
+    let listener = if let Some(r) = code.reverse {
+        ensure!(!reserved(r.endpoint.port()), "another dashboard already uses this reverse agent port");
+        match reverse_listener(r).await {
+            Ok(listener) => Some(listener),
+            Err(e) if !r.only => {
+                eprintln!("Agent listener unavailable ({e:#}). Trying outbound routes.");
+                None
             }
+            Err(e) => return Err(e),
         }
-        None if route != Route::Tls => say(format!("Trying {} …", route.describe())),
-        Some(failure) => say(format!("  {}", failure.explain(&address))),
-        None => {}
-    })
-    .await;
+    } else { None };
+    let address = code.address();
+    let mut failures = Vec::new();
+    let opened = open_any(&code.host, code.port, &private, &code.hub_key, None, &[], code.carrier.as_deref(),
+        Search { reverse: code.reverse, listener: listener.as_ref(), probe: true },
+        &mut failures, &say).await;
     let Some(((mut reader, mut writer), route)) = opened else {
+        if let Some(r) = code.reverse.filter(|r| r.only) {
+            bail!("no authenticated connection from dashboard {address} on agent TCP port {}. Check that the dashboard can reach the agent address and port, or try Auto", r.endpoint.port());
+        }
         let stages = failures.iter().map(|f| format!("{} ({})", f.route.word(), f.stage)).collect::<Vec<_>>().join(", ");
         bail!(
             "no authenticated route to {address} worked. Failed stages: {stages}. Check the dashboard and alternate TCP/UDP ports, then \
              verify the dashboard address and use a current join code"
         );
     };
-    if route != Route::Tls {
-        say(format!("Connected over {}.", route.describe()));
-    }
+    say(Event::update(route, "Registering with dashboard"));
     let others = existing.len() - usize::from(replaced.is_some());
     let name = super::host::hostname();
+    // Do not ask the dashboard to dial a busy service. Check availability
+    // without listening, then release the port for the running agent.
+    let discover = code.discover_port.is_some_and(|port| {
+        let host = code.host.trim_matches(['[', ']']);
+        let ip = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        };
+        let socket = if ip.is_ipv6() { tokio::net::TcpSocket::new_v6() } else { tokio::net::TcpSocket::new_v4() };
+        !reserved(port) && socket.and_then(|socket| {
+            socket.bind(std::net::SocketAddr::new(ip, port))
+        }).is_ok()
+    });
     let answer = tokio::time::timeout(Duration::from_secs(15), async {
-        writer.send(&json!({"type": "join", "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address, others + 1)})).await?;
+        writer.send(&json!({"type": "join", "discover": discover, "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address, others + 1)})).await?;
         reader.recv().await.context("the dashboard closed the connection")
     }).await.context("dashboard authenticated but its join response timed out; check the dashboard's server list before using another code")??;
     match answer["type"].as_str() {
@@ -742,7 +919,15 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
         _ => bail!("the dashboard sent an unexpected answer"),
     }
     super::create_private_dir(dir)?;
+    let reverse = if let Some(port) = code.discover_port {
+        let detected = serde_json::from_value::<Reverse>(answer["reverse"].clone()).ok()
+            .filter(|r| !r.only && r.endpoint.port() == port && Reverse::observed(r.endpoint.ip(), port) == Some(*r));
+
+        detected
+    } else { code.reverse };
     let config = AgentConfig {
+        reverse,
+        probe: answer["probe"] == true,
         carrier: answer["carrier"].as_str().map(str::to_owned).or_else(|| code.carrier.clone()),
         host: code.host.clone(),
         port: code.port,
@@ -754,8 +939,6 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
     };
     // The first dashboard goes where every version reads it; the others beside it.
     let (path, state) = if let Some(old) = replaced {
-        // The old state goes first: the new one shows that the agent picked this join up.
-        let _ = std::fs::remove_file(&old.state);
         (old.path.clone(), old.state.clone())
     } else if existing.is_empty() {
         (config_path(dir), dir.join(LINK_FILE))
@@ -765,7 +948,11 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
         (path.clone(), path.with_extension("link.json"))
     };
     super::write_private(&path, &serde_json::to_vec_pretty(&config)?)?;
-    Ok(Added { id, state, others })
+    if replaced.is_some() {
+        let _ = std::fs::remove_file(&state);
+    }
+    say(Event::update(route, "Registered"));
+    Ok(Added { id, state, others, reverse })
 }
 
 fn install(dir: &Path) -> Result<()> {
@@ -893,6 +1080,7 @@ fn mark_paused(dir: &Path, id: &str, paused: bool) -> Result<()> {
 struct Snapshots {
     latest: tokio::sync::watch::Receiver<Option<Arc<Value>>>,
     connected: Arc<std::sync::atomic::AtomicUsize>,
+    wake: Arc<tokio::sync::Notify>,
     /// How many dashboards this server is joined to now (a link tells its dashboard when it changes).
     dashboards: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -900,8 +1088,12 @@ struct Snapshots {
 /// Counts one connected link while it lives.
 struct Connected(Arc<std::sync::atomic::AtomicUsize>);
 impl Connected {
-    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>, wake: &tokio::sync::Notify) -> Self {
+        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            // The first heartbeat depends on this snapshot. Don't wait for
+            // the next regular sample when returning from an idle period.
+            wake.notify_one();
+        }
         Self(count.clone())
     }
 }
@@ -915,6 +1107,8 @@ fn sample_for_all<S: Source + 'static>(make: fn() -> Result<S>) -> Snapshots {
     let (sender, latest) = tokio::sync::watch::channel::<Option<Arc<Value>>>(None);
     let connected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let links = connected.clone();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let started = wake.clone();
     tokio::spawn(async move {
         let mut source: Option<S> = None;
         loop {
@@ -941,10 +1135,14 @@ fn sample_for_all<S: Source + 'static>(make: fn() -> Result<S>) -> Snapshots {
                 // Old by the time a dashboard is back: its link waits for the next one.
                 sender.send_replace(None);
             }
-            tokio::time::sleep(SNAPSHOT_EVERY).await;
+            tokio::select! {
+                _ = sender.closed() => return,
+                _ = started.notified() => {}
+                _ = tokio::time::sleep(SNAPSHOT_EVERY) => {}
+            }
         }
     });
-    Snapshots { latest, connected, dashboards: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+    Snapshots { latest, connected, wake, dashboards: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
 }
 
 /// The agent service: keeps a link open to every dashboard this server is joined to, each on
@@ -971,7 +1169,8 @@ async fn run_with<S: Source + 'static>(dir: &Path, make: fn() -> Result<S>) -> R
         let mut wanted: std::collections::HashMap<String, (String, Registration)> = Default::default();
         for registration in registrations.into_iter().filter(|r| !r.config.paused) {
             // Not the file's place: it moves when the first dashboard is left, and the link stays.
-            let key = format!("{}|{}|{}|{}", registration.config.host, registration.config.port, registration.config.hub_key, registration.config.private);
+            let key = format!("{}|{}|{}|{}|{:?}", registration.config.host, registration.config.port,
+                registration.config.hub_key, registration.config.private, registration.config.reverse);
             wanted.insert(registration.id.clone(), (key, registration));
         }
         links.retain(|id, (key, task, _)| {
@@ -1002,16 +1201,30 @@ async fn run_with<S: Source + 'static>(dir: &Path, make: fn() -> Result<S>) -> R
 /// Where a link writes its state: it changes when its dashboard becomes the first one.
 type StatePath = Arc<std::sync::Mutex<std::path::PathBuf>>;
 
-/// One dashboard's link, reconnecting with a growing wait (1 s to 60 s). Every reconnect tries
-/// the way that worked last time first and then the others, so a route that a filter starts
-/// blocking moves to another way by itself. A dashboard that removed this server is asked again
-/// only every 30 minutes.
+/// One dashboard's link. Try the remembered route first, then finish the round
+/// before retrying failed routes. Back off between rounds (1 s to 60 s).
+/// A dashboard that removed this server is asked again only every 30 minutes.
 async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Files>, snapshots: Snapshots) {
     let Registration { id, config, path, state, .. } = registration;
-    let before = read_state(&state).unwrap_or_default();
+    // The previous service process normally exits on upgrades. Keep its last
+    // successful choice even though it no longer counts as online in status.
+    let before: LinkState = std::fs::read(&state).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
     // Settings written by a version that kept the way there still say it.
     let mut way = before.way.or(config.route);
+    // Each dashboard has its own recovery round. On a service restart remember
+    // the most recent drop, but never permanently blacklist a recovered route.
+    let mut stalled = Vec::new();
+    if !before.connected && !before.removed && before.ended.is_some()
+        && let Some(route) = before.route
+    {
+        stalled.push(route);
+    }
     let mut removed = before.removed;
+    if before.connected {
+        files.put(place.lock().unwrap().clone(), &LinkState {
+            since: super::now(), way, ..LinkState::default()
+        });
+    }
     let tell = |state: LinkState| files.put(place.lock().unwrap().clone(), &state);
     let keys = (|| -> Result<([u8; 32], [u8; 32])> {
         let private: [u8; 32] = hex::decode(&config.private)?.try_into().map_err(|_| anyhow::anyhow!("key size"))?;
@@ -1028,28 +1241,52 @@ async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Fi
     let mut carrier = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<String>(&b).ok())
         .filter(|s| crate::tunnel_key::TunnelKey::parse(s).is_ok()).or(config.carrier.clone());
     let address = shown(&config.host, config.port);
+    let mut probe = config.probe;
     let mut wait = Duration::from_secs(1);
+    let mut failures = Vec::new();
     loop {
-        let started = std::time::Instant::now();
-        let mut failures = Vec::new();
-        let opened = open_any(&config.host, config.port, &private, &hub_key, way, carrier.as_deref(), &mut failures, |_, failed| {
-            if let Some(failure) = failed {
-                eprintln!("agent: {}", failure.explain(&address));
+        let previous = failures.len();
+        let listener = if let Some(r) = config.reverse {
+            match reverse_listener(r).await {
+                Ok(l) => Some(l),
+                Err(e) => { eprintln!("agent: {e:#}"); None }
             }
-        })
-        .await;
+        } else { None };
+        let activity = std::sync::Mutex::new(Activity::default());
+        let since = super::now();
+        let show = |event| {
+            let mut activity = activity.lock().unwrap();
+            activity.record(event);
+            tell(LinkState { activity: Some(activity.clone()), process: Some(std::process::id()),
+                since, way, removed, ..Default::default() });
+        };
+        let opened = open_any(&config.host, config.port, &private, &hub_key, way, &stalled, carrier.as_deref(),
+            Search { reverse: config.reverse, listener: listener.as_ref(), probe }, &mut failures, &show).await;
+        drop(listener);
+        for failure in &failures[previous..] { eprintln!("agent: {}", failure.explain(&address)); }
         match opened {
             Some(((reader, writer), route)) => {
-                way = Some(route);
+                show(Event::update(route, "Waiting for heartbeat"));
+                let mut confirmed = None;
+                eprintln!("agent: verifying {} to {address} after handshake", route.describe());
                 let dashboards = snapshots.dashboards.load(std::sync::atomic::Ordering::Relaxed).max(1);
-                let ended = serve(reader, writer, hello(route, &failures, &address, dashboards), snapshots.clone(), |settings| {
+                let ended = serve(reader, writer, hello(route, &failures[previous..], &address, dashboards), snapshots.clone(), |settings, supported| {
+                    probe = supported;
                     if let Some(key) = settings && carrier.as_deref() != Some(key) && crate::tunnel_key::TunnelKey::parse(key).is_ok() {
                         carrier = Some(key.to_owned());
                         files.put(cache.clone(), &carrier);
                     }
+                }, || {
+                    confirmed = Some(tokio::time::Instant::now());
+                    way = Some(route);
                     removed = false;
                     eprintln!("agent: connected to {address} over {}", route.describe());
-                    tell(LinkState { connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None, way, removed });
+                    let port = match route {
+                        Route::Reverse => config.reverse.map(|r| r.endpoint.port()),
+                        Route::Alternate(t) => Some(crate::control_routes::port(config.port, t)),
+                        _ => Some(config.port),
+                    };
+                    tell(LinkState { activity: None, retry_at: None, port, process: Some(std::process::id()), connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None, way, removed });
                 }).await;
                 let why = match ended {
                     Ok(()) => "closed".to_string(),
@@ -1060,27 +1297,42 @@ async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Fi
                     Err(error) => format!("{error:#}"),
                 };
                 eprintln!("agent link to {address} ended: {why}");
-                // A route that authenticates but then stalls must not win every reconnect.
-                if !removed && started.elapsed() < Duration::from_secs(60) {
-                    way = Some(match route {
-                        Route::Tls => Route::Kcp,
-                        Route::Kcp => Route::Tcp,
-                        Route::Tcp | Route::Alternate(_) => Route::Tls,
-                    });
+                if !removed {
+                    // Time spent dialing, waiting for welcome or waiting for the
+                    // first heartbeat is not evidence that a link worked.
+                    if confirmed.is_some_and(|at| at.elapsed() >= Duration::from_secs(60)) {
+                        stalled.clear();
+                        failures.clear();
+                        wait = Duration::from_secs(1);
+                    }
+                    stalled.push(route);
+                    way = candidates(None, carrier.is_some(), &stalled, &failures).first().copied();
                 }
-                tell(LinkState { connected: false, route: Some(route), since: super::now(), failures, ended: Some(why), way, removed });
+                tell(LinkState { activity: None, retry_at: None, port: None, process: Some(std::process::id()), connected: false, route: Some(route), since: super::now(), failures: failures.clone(), ended: Some(why), way, removed });
+                if removed {
+                    stalled.clear();
+                    failures.clear();
+                    tokio::time::sleep(Duration::from_secs(1800)).await;
+                } else {
+                    // Continue the same round promptly, even after several bad links.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
-            None => tell(LinkState { connected: false, route: None, since: super::now(), failures, ended: None, way, removed }),
+            None => {
+                // All remaining candidates failed. Back off only between rounds.
+                let ended = (!stalled.is_empty()).then(|| format!(
+                    "no usable agent link, stalled on {}",
+                    stalled.iter().map(|route| route.word()).collect::<Vec<_>>().join(", ")
+                ));
+                stalled.clear();
+                let delay = if removed { Duration::from_secs(1800) } else { wait };
+                tell(LinkState { activity: None, retry_at: Some(super::now() + delay.as_secs()), port: None, process: Some(std::process::id()), connected: false, route: None, since: super::now(), failures: std::mem::take(&mut failures), ended, way, removed });
+                tokio::time::sleep(delay).await;
+                // A dashboard cannot dial back during sleep.
+                let cap = if config.reverse.is_some() { 4 } else { 60 };
+                wait = (wait * 2).min(Duration::from_secs(cap));
+            }
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            wait = Duration::from_secs(1);
-        }
-        if removed {
-            tokio::time::sleep(Duration::from_secs(1800)).await;
-            continue;
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(Duration::from_secs(60));
     }
 }
 
@@ -1107,7 +1359,14 @@ impl std::fmt::Display for Removed {
 }
 impl std::error::Error for Removed {}
 
-async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, hello: Value, snapshots: Snapshots, connected: impl FnOnce(Option<&str>)) -> Result<()> {
+async fn serve(
+    mut reader: LinkReader<Stream>,
+    mut writer: LinkWriter<Stream>,
+    hello: Value,
+    snapshots: Snapshots,
+    settings: impl FnOnce(Option<&str>, bool),
+    connected: impl FnOnce(),
+) -> Result<()> {
     let welcome = tokio::time::timeout(Duration::from_secs(15), async {
         writer.send(&hello).await?;
         reader.recv().await
@@ -1116,10 +1375,23 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
         return Err(Removed.into());
     }
     ensure!(welcome["type"] == "welcome", "the dashboard did not accept this server: {}", welcome["reason"]);
-    connected(welcome["carrier"].as_str());
+    settings(welcome["carrier"].as_str(), welcome["probe"] == true);
     // A dashboard that promises a heartbeat is silent only when the route stopped carrying the
     // link: end it after three missed ones so the next search can find another way.
-    let quiet = welcome["heartbeat"].as_u64().map(|every| Duration::from_secs(every.clamp(5, 300) * 3 + 5));
+    let heartbeat = welcome["heartbeat"].as_u64().map(|every| every.clamp(5, 300));
+    let quiet = heartbeat.map(|every| Duration::from_secs(every * 3 + 5));
+    let mut deadline = heartbeat.map(|every| Duration::from_secs(
+        if welcome["probe"] == true { 6 } else { every + 5 }
+    ));
+    // A welcome alone can get through a stalled route. New dashboards
+    // acknowledge the first snapshot promptly. Older dashboards either ping
+    // periodically or have no heartbeat contract at all.
+    let mut notify = if heartbeat.is_some() {
+        Some(connected)
+    } else {
+        connected();
+        None
+    };
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(32);
     let mut writing = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
@@ -1133,10 +1405,10 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
         let out = out_tx.clone();
         // The snapshots sampled for every dashboard: the newest one goes out, an older one that a
         // slow link did not take yet is skipped.
-        let Snapshots { mut latest, connected, dashboards } = snapshots;
+        let Snapshots { mut latest, connected, wake, dashboards } = snapshots;
         let mut told = hello.clone();
         tokio::spawn(async move {
-            let _counted = Connected::new(&connected);
+            let _counted = Connected::new(&connected, &wake);
             loop {
                 // Joined to more or fewer dashboards since this link said hello: say it again
                 // (a dashboard keeps the newest hello it heard).
@@ -1164,7 +1436,7 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
     let result = loop {
         let incoming = tokio::select! {
             incoming = async {
-                match quiet {
+                match deadline {
                     Some(quiet) => tokio::time::timeout(quiet, reader.recv())
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("nothing came from the dashboard for {} s", quiet.as_secs()))),
@@ -1177,6 +1449,16 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
             Ok(request) => request,
             Err(error) => break Err(error),
         };
+        if request["type"] == "ping" && welcome["confirm"] == true {
+            // A full outgoing queue is itself evidence of a stalled link.
+            if out_tx.try_send(json!({"type":"ping"})).is_err() {
+                break Err(anyhow::anyhow!("could not acknowledge the dashboard heartbeat"));
+            }
+        }
+        if let Some(ready) = notify.take() {
+            deadline = quiet;
+            ready();
+        }
         if request["type"] != "request" {
             continue;
         }
@@ -1255,6 +1537,101 @@ mod tests {
         assert_eq!(order(None), [Route::Tls, Route::Tcp, Route::Kcp]);
         assert_eq!(order(Some(Route::Kcp)), [Route::Kcp, Route::Tls, Route::Tcp]);
         assert_eq!(order(Some(Route::Tls)), [Route::Tls, Route::Tcp, Route::Kcp]);
+    }
+
+    #[test]
+    fn recovery_visits_every_eligible_route_before_reusing_stalled_links() {
+        for has_key in [false, true] {
+            let all = candidates(None, has_key, &[], &[]);
+            assert_eq!(all.len(), if has_key { 15 } else { 8 });
+            for &first in &all {
+                let mut stalled = Vec::new();
+                let mut failed = Vec::new();
+                for left in (1..=all.len()).rev() {
+                    let choices = candidates(Some(first), has_key, &stalled, &failed);
+                    assert_eq!(choices.len(), left);
+                    if left == all.len() {
+                        assert_eq!(choices[0], first);
+                    }
+                    assert!(choices.iter().all(|route| !stalled.contains(route) && !failed.iter().any(|f| f.route == *route)));
+                    if left % 2 == 0 {
+                        stalled.push(choices[0]);
+                    } else {
+                        failed.push(Failure { route: choices[0], stage: "connect".into(), error: "timed out".into(), at: 0 });
+                    }
+                }
+                assert!(candidates(Some(first), has_key, &stalled, &failed).is_empty());
+                assert_eq!(candidates(Some(first), has_key, &[], &[])[0], first);
+            }
+        }
+    }
+
+    /// The fastest listener authenticates and welcomes the agent, but no
+    /// further messages come back. A working alternate must get its turn.
+    #[tokio::test]
+    async fn a_silent_winner_cannot_starve_the_working_alternate() -> Result<()> {
+        use crate::config::Transport;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir()?;
+        let (hub, public) = link::generate_keypair()?;
+        let (private, _) = link::generate_keypair()?;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = tcp.local_addr()?;
+        let _udp = tokio::net::UdpSocket::bind(addr).await?;
+        let key = crate::tunnel_key::TunnelKey::generate()?;
+        let mut alternatives = crate::control_routes::Listeners::start(
+            addr, key.clone(), &[Transport::Wss], Duration::ZERO,
+        );
+        let config = AgentConfig {
+            probe: false, reverse: None,
+            host: addr.ip().to_string(), port: addr.port(), private: hex::encode(private),
+            hub_key: hex::encode(public), route: Some(Route::Tcp), carrier: Some(key.display()),
+            name: "test".into(), paused: false,
+        };
+        super::super::write_private(&config_path(dir.path()), &serde_json::to_vec(&config)?)?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let welcomes = count.clone();
+        let silent = tokio::spawn(async move {
+            while let Ok((socket, _)) = tcp.accept().await {
+                let welcomes = welcomes.clone();
+                tokio::spawn(async move {
+                    let mut first = [0; 1];
+                    if socket.peek(&mut first).await.ok() != Some(1) || first[0] == 22 {
+                        return;
+                    }
+                    let Ok((mut reader, mut writer, _)) = link::accept(socket, &hub).await else { return };
+                    if reader.recv().await.is_err() { return; }
+                    welcomes.fetch_add(1, Ordering::Relaxed);
+                    let _ = writer.send(&json!({"type":"welcome","heartbeat":5})).await;
+                    while reader.recv().await.is_ok() {}
+                });
+            }
+        });
+        let path = dir.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            run_with(&path, || Ok(super::super::data::DemoSource::new())).await
+        });
+        until("first welcome", || count.load(Ordering::Relaxed) == 1).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!link_state(dir.path()).is_some_and(|s| s.connected));
+        let (stream, _, _) = tokio::time::timeout(Duration::from_secs(30), alternatives.accept())
+            .await?.context("no alternate listener")?;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (mut reader, mut writer, _) = link::accept(stream, &hub).await?;
+            assert_eq!(reader.recv().await?["route"], "wss");
+            writer.send(&json!({"type":"welcome","heartbeat":5})).await?;
+            for _ in 0..3 {
+                assert_eq!(reader.recv().await?["type"], "snapshot");
+                writer.send(&json!({"type":"ping"})).await?;
+            }
+            assert!(link_state(dir.path()).is_some_and(|s| s.connected
+                && s.route == Some(Route::Alternate(Transport::Wss))));
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            anyhow::Ok(())
+        }).await??;
+        agent.abort();
+        silent.abort();
+        Ok(())
     }
 
     #[test]
@@ -1352,7 +1729,7 @@ mod tests {
         });
         let mut failures = Vec::new();
         let ((_, mut writer), route) = tokio::time::timeout(Duration::from_secs(6),
-            open_any("127.0.0.1", address.port(), &private, &hub_public, None, None, &mut failures, |_,_| {})
+            open_any("127.0.0.1", address.port(), &private, &hub_public, None, &[], None, Search::default(), &mut failures, |_| {})
         ).await.unwrap().unwrap();
         assert_eq!(route, Route::Kcp);
         writer.send(&json!({"test":true})).await.unwrap();
@@ -1415,6 +1792,7 @@ mod tests {
             connected: true,
             route: Some(Route::Tcp),
             since: 1_700_000_000,
+            activity: None, process: None, port: None, retry_at: None,
             failures: vec![Failure { route: Route::Tls, stage: "tls".into(), error: "Connection reset by peer".into(), at: 1_700_000_000 }],
             ended: None,
             way: Some(Route::Tcp),
@@ -1433,6 +1811,7 @@ mod tests {
 
     fn joined_config(dir: &Path, hub: u8, first: bool) -> String {
         let config = AgentConfig {
+            probe: false, reverse: None,
             carrier: None,
             host: format!("198.51.100.{hub}"),
             port: 40_000,
@@ -1536,6 +1915,193 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn first_link_wakes_an_idle_sampler_without_waiting_for_its_interval() -> Result<()> {
+        let mut snapshots = sample_for_all(|| Ok(super::super::data::DemoSource::new()));
+        tokio::task::yield_now().await;
+        assert!(snapshots.latest.borrow().is_none());
+        let _first = Connected::new(&snapshots.connected, &snapshots.wake);
+        tokio::time::timeout(Duration::from_secs(1), snapshots.latest.changed()).await??;
+        assert!(snapshots.latest.borrow().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reverse_join_survives_a_dashboard_restart_and_preserves_identity() -> Result<()> {
+        for only in [true, false] {
+            let home = tempfile::tempdir()?;
+            let dir = tempfile::tempdir()?;
+            let fleet = super::super::fleet::Fleet::open(home.path())?;
+            let _key = fleet.enable_carriers()?;
+            let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+            let settings = Reverse { endpoint, only };
+            let (text, _) = fleet.join_with("127.0.0.1", stalled.local_addr()?.port(), Some(settings))?;
+            let code = JoinCode::decode(&text)?;
+            assert_eq!(code.reverse, Some(settings));
+            let dashboard = tokio::spawn(fleet.clone().reverse_loop(|_,_,_| {}));
+            tokio::time::timeout(Duration::from_secs(5), add(&code, dir.path(), |_| {})).await??;
+            assert!(fleet.code_used(&text));
+            let path = dir.path().to_path_buf();
+            let running = tokio::spawn(async move { run_with(&path, || Ok(super::super::data::DemoSource::new())).await });
+            until("reverse link", || online(&fleet)).await;
+            let id = fleet.servers()[0]["id"].as_str().unwrap().to_string();
+            assert_eq!(fleet.servers()[0]["hello"]["route"], "reverse");
+            if only {
+                assert!(tokio::time::timeout(Duration::from_millis(100), stalled.accept()).await.is_err());
+            }
+            dashboard.abort();
+            let _ = dashboard.await;
+            drop(fleet);
+            let restored = super::super::fleet::Fleet::open(home.path())?;
+            restored.enable_carriers()?;
+            let dashboard = tokio::spawn(restored.clone().reverse_loop(|_,_,_| {}));
+            until("reverse recovery", || online(&restored)).await;
+            assert_eq!(restored.servers().len(), 1);
+            restored.request(&id, json!({"op":"names"}), Duration::from_secs(3)).await?;
+            running.abort();
+            dashboard.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_an_existing_agent_to_reverse_keeps_the_id_and_label() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let (hub, port) = dashboard_at(home.path()).await;
+        let original = JoinCode::decode(&hub.join_code("127.0.0.1", port)?.0)?;
+        add(&original, dir.path(), |_| {}).await?;
+        let id = hub.servers()[0]["id"].as_str().unwrap().to_owned();
+        hub.rename(&id, Some("kept".into()))?;
+        let worker_dir = dir.path().to_path_buf();
+        let worker = tokio::spawn(async move { run_with(&worker_dir, || Ok(super::super::data::DemoSource::new())).await });
+        until("outbound", || online(&hub)).await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let r = Reverse { endpoint, only: true };
+        let text = hub.join_with("127.0.0.1", port, Some(r))?.0;
+        let dialer = tokio::spawn(hub.clone().reverse_loop(|_, _, _| {}));
+        add(&JoinCode::decode(&text)?, dir.path(), |_| {}).await?;
+        until("migrated", || online(&hub) && hub.servers()[0]["hello"]["route"] == "reverse").await;
+        assert_eq!(hub.servers().len(), 1);
+        assert_eq!(hub.servers()[0]["name"], "kept");
+        assert_eq!(hub.servers()[0]["id"], id);
+        let code = JoinCode::decode(&hub.join_code("127.0.0.1", port)?.0)?;
+        add(&code, dir.path(), |_| {}).await?;
+        until("back to normal", || online(&hub) && hub.servers()[0]["hello"]["route"] == "tcp").await;
+        assert_eq!(hub.servers()[0]["id"], id);
+        worker.abort();
+        dialer.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_reverse_uses_authenticated_socket_and_keeps_outbound_usable() -> Result<()> {
+        for observed in [Some("203.0.113.20"), Some("2001:db8::7"), Some("127.0.0.1"), None] {
+            let home = tempfile::tempdir()?;
+            let dir = tempfile::tempdir()?;
+            let hub = super::super::fleet::Fleet::open(home.path())?;
+            hub.enable_carriers()?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let agent_port = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+            let text = hub.make_code("127.0.0.1", port, None, Some(agent_port))?.0;
+            let code = JoinCode::decode(&text)?;
+            let ip = observed.map(|s| s.parse().unwrap());
+            let accepting = hub.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let hub = accepting.clone();
+                    tokio::spawn(async move { let _ = hub.serve_at(stream, ip, |_, _| {}).await; });
+                }
+            });
+            add(&code, dir.path(), |_| {}).await?;
+            assert!(hub.code_used(&text));
+            let expected = ip.filter(|i| !i.is_loopback()).map(|i| Reverse {
+                endpoint: std::net::SocketAddr::new(i, agent_port), only: false,
+            });
+            assert_eq!(registrations(dir.path())[0].config.reverse, expected);
+            assert_eq!(hub.servers()[0]["agent_endpoint"], json!(expected.map(|r| r.endpoint.to_string())));
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_detection_never_uses_a_busy_service_port() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let hub = super::super::fleet::Fleet::open(home.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let busy = listener.local_addr()?.port();
+        let code = hub.make_code("127.0.0.1", busy, None, Some(busy))?.0;
+        let h = hub.clone();
+        let worker = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = h.clone();
+                tokio::spawn(async move {
+                    let _ = h.serve_at(stream, Some("203.0.113.9".parse().unwrap()), |_, _| {}).await;
+                });
+            }
+        });
+        let added = add(&JoinCode::decode(&code)?, dir.path(), |_| {}).await?;
+        assert!(added.reverse.is_none());
+        assert_eq!(hub.servers()[0]["direction"], "normal");
+        worker.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_occupied_reverse_port_does_not_consume_the_join_code() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let fleet = super::super::fleet::Fleet::open(home.path())?;
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let settings = Reverse { endpoint: busy.local_addr()?, only: true };
+        let (text, _) = fleet.join_with("127.0.0.1", 41000, Some(settings))?;
+        let error = add(&JoinCode::decode(&text)?, dir.path(), |_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("cannot listen"));
+        assert!(!fleet.code_used(&text));
+        assert!(registrations(dir.path()).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_without_probe_reply_never_receives_the_one_time_token() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let fleet = super::super::fleet::Fleet::open(home.path())?;
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = primary.local_addr()?;
+        let _udp = tokio::net::UdpSocket::bind(addr).await?;
+        let key = fleet.enable_carriers()?;
+        let mut routes = crate::control_routes::Listeners::start(addr, key, &[crate::config::Transport::Wss], Duration::ZERO);
+        let text = fleet.join_code("127.0.0.1", addr.port())?.0;
+        let code = JoinCode::decode(&text)?;
+        let hub = fleet.clone();
+        let working = tokio::spawn(async move {
+            let (io, _, _) = routes.accept().await.unwrap();
+            hub.serve(io, |_,_| {}).await
+        });
+        let private = serde_json::from_slice::<Value>(&std::fs::read(home.path().join("agent-key.json"))?)?;
+        let private = hex::decode(private["private"].as_str().unwrap())?.try_into().unwrap();
+        let silent = tokio::spawn(async move {
+            let (_tls, _) = primary.accept().await.unwrap();
+            let (tcp, _) = primary.accept().await.unwrap();
+            let (mut reader, _writer, _) = link::accept(tcp, &private).await.unwrap();
+            let first = reader.recv().await.unwrap();
+            assert_eq!(first["type"], "ping");
+            assert!(first.get("token").is_none());
+            assert!(reader.recv().await.is_err());
+        });
+        tokio::time::timeout(Duration::from_secs(5), add(&code, dir.path(), |_| {})).await??;
+        silent.await?;
+        working.await??;
+        assert!(fleet.code_used(&text));
+        assert_eq!(fleet.servers().len(), 1);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2,10 +2,8 @@
 //! and carries the live view. It uses a dedicated Noise prologue (keys from the check key)
 //! over TCP, pinned TLS, KCP, or a dashboard channel.
 //!
-//! One direction may be filtered, so both servers listen on the control port and both dial the
-//! other: the foreign server at once, the Iran server after a few seconds. Every connection that
-//! authenticates exchanges a hello; then each side picks one (the one the foreign server dialed
-//! when both made it) and the two confirm their choice on it. A mismatch starts over.
+//! Both ends listen and dial. After two ping exchanges, Iran selects one
+//! validated stream. Only that stream can advance on the foreign server.
 use super::{CaseSpec, Report, Side, View};
 use crate::config::Mode;
 use crate::transport::{self, SecureReader, SecureWriter};
@@ -22,7 +20,7 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time};
 /// A link that sends nothing for this long is gone (each side sends a ping every 5 s).
 pub const SILENCE: Duration = Duration::from_secs(20);
 const PING_EVERY: Duration = Duration::from_secs(5);
-const HANDSHAKE: Duration = Duration::from_secs(8);
+const HANDSHAKE: Duration = crate::control_routes::ATTEMPT;
 
 /// What a key pressed on either server asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +39,8 @@ pub enum Message {
         side: Side,
         dialed_by: Side,
         version: String,
+        #[serde(default)]
+        validate: bool,
     },
     Chosen,
     Ping,
@@ -97,6 +97,7 @@ pub struct Link {
     _udp: Option<UdpListener>,
     _routes: Option<crate::control_routes::Listeners>,
     pub dialed_by: Side,
+    pub(super) path: Selected,
 }
 
 impl Link {
@@ -142,6 +143,7 @@ impl Link {
             _udp: None,
             _routes: None,
             dialed_by,
+            path: Selected(dialed_by, Path::Tcp),
         }
     }
 }
@@ -236,6 +238,7 @@ async fn hello(
             side: me,
             dialed_by,
             version: mine.into(),
+            validate: true,
         },
     )
     .await?;
@@ -247,12 +250,29 @@ async fn hello(
             side,
             dialed_by: theirs,
             version,
+            validate,
         } => {
             ensure!(side == me.other(), "both servers chose the same side");
             ensure!(
                 theirs == dialed_by,
                 "the servers disagree on the connection"
             );
+            // Leave version mismatch reporting compatible with older peers.
+            if version == mine {
+                ensure!(validate, "update both servers to the same checker build");
+                time::timeout(HANDSHAKE, async {
+                    for _ in 0..crate::control_routes::PROBES {
+                        write_message(&mut writer, &Message::Ping).await?;
+                        ensure!(matches!(read_message(&mut reader).await?, Message::Ping), "control probe failed");
+                    }
+                    // Other attempts keep running. Waiting here prevents two
+                    // independent elections when packets arrive out of order.
+                    if me == Side::Foreign {
+                        ensure!(matches!(read_message(&mut reader).await?, Message::Chosen), "missing selection");
+                    }
+                    anyhow::Ok(())
+                }).await.context("control validation timed out")??;
+            }
             Ok((reader, writer, dialed_by, version))
         }
         _ => bail!("unexpected first control message"),
@@ -309,23 +329,41 @@ async fn authenticate(stream: crate::carrier::BoxIo, keys: &Keys, me: Side, dial
     }).await.context("checker handshake timed out")?
 }
 
-pub(crate) async fn pair_with_relay(
+pub(super) async fn pair_with_relay(
     code: &super::code::CheckCode, me: Side, limit: Duration, status: impl Fn(&str),
-    relay: Option<tokio::io::DuplexStream>,
+    relay: Option<tokio::io::DuplexStream>, recovery: &Recovery,
 ) -> Result<Link> {
-    let Some(stream) = relay else { return pair(code, me, limit, status).await };
-    status("connecting through the dashboard agent");
-    let mine = env!("CARGO_PKG_VERSION");
-    let keys = keys(&code.key)?;
-    let start = time::Instant::now();
-    if let Ok((reader, writer, dialer, theirs)) = authenticate(Box::new(stream), &keys, me, Side::Foreign, mine).await {
-        same_version(mine, &theirs)?;
-        status("connected through the dashboard agent");
-        return Ok(Link::start(reader, writer, dialer));
-    }
-    status("dashboard link unavailable; trying TCP, TLS and KCP");
-    pair(code, me, limit.saturating_sub(start.elapsed()), status).await
+    pair_using(code, me, limit, status, env!("CARGO_PKG_VERSION"), relay, recovery).await
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Path {
+    Tcp, Tls, Kcp, Forward(SocketAddr), Alternate(crate::config::Transport), Dashboard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Selected(Side, Path);
+
+/// A recently broken route yields to alternatives, including the same
+/// carrier in the other direction. State belongs to this check only.
+#[derive(Clone, Default)]
+pub(super) struct Recovery(Vec<(Selected, time::Instant)>);
+
+impl Recovery {
+    pub fn failed(&mut self, path: Selected) {
+        let now = time::Instant::now();
+        self.0.retain(|(old, expires)| *old != path && *expires > now);
+        self.0.push((path, now + Duration::from_secs(12)));
+    }
+
+    fn eligible(&self, path: Selected) -> bool {
+        !self.0.iter().any(|(old, expires)| *old == path && *expires > time::Instant::now())
+    }
+}
+
+// Only an ordering hint. Never retain credentials or reuse an authenticated
+// stream across jobs. A fresh CLI invocation starts with the normal order.
+static LAST: std::sync::Mutex<Option<(SocketAddr, Path)>> = std::sync::Mutex::new(None);
 
 /// Connects to the other server: listens and dials until a link is agreed on or `limit` passes.
 /// `status` is told what is happening (for the waiting screen).
@@ -356,6 +394,13 @@ async fn pair_as(
     status: impl Fn(&str),
     mine: &str,
 ) -> Result<Link> {
+    pair_using(code, me, limit, status, mine, None, &Recovery::default()).await
+}
+
+async fn pair_using(
+    code: &super::code::CheckCode, me: Side, limit: Duration, status: impl Fn(&str),
+    mine: &str, relay: Option<tokio::io::DuplexStream>, recovery: &Recovery,
+) -> Result<Link> {
     let mine = mine.to_string();
     let Keys {
         server_private,
@@ -374,30 +419,20 @@ async fn pair_as(
         Err(_) => None,
     };
     let deadline = time::Instant::now() + limit;
-    let (found, mut links) = mpsc::channel::<(Accepted, Option<crate::config::Transport>)>(8);
+    let (found, mut links) = mpsc::channel::<(Accepted, Path)>(16);
     let mut tasks = JoinSet::new();
     // A check has its own short-lived key. Reuse the pinned TLS implementation and
     // keep the authenticated checker handshake inside every carrier.
     let tls = TunnelKey::parse(&code.key)?.tls(None)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls.server_config()?);
-    {
+    let connector = tokio_rustls::TlsConnector::from(tls.client_config()?);
+    if let Some(stream) = relay {
         let found = found.clone();
         let mine = mine.clone();
         let credentials = keys(&code.key)?;
-        let connector = tokio_rustls::TlsConnector::from(tls.client_config()?);
         tasks.spawn(async move {
-            time::sleep(Duration::from_millis(if me == Side::Foreign { 1200 } else { 5200 })).await;
-            loop {
-                let connect = async {
-                    let socket = tokio::net::TcpStream::connect((other_ip, port)).await?;
-                    socket.set_nodelay(true)?;
-                    let name = rustls::pki_types::ServerName::IpAddress(other_ip.into());
-                    let stream = connector.connect(name, socket).await?;
-                    authenticate(Box::new(stream), &credentials, me, me, &mine).await
-                };
-                if let Ok(Ok(link)) = time::timeout(HANDSHAKE, connect).await
-                    && found.send((link, None)).await.is_err() { return; }
-                time::sleep(Duration::from_secs(2)).await;
+            if let Ok(link) = authenticate(Box::new(stream), &credentials, me, Side::Foreign, &mine).await {
+                let _ = found.send((link, Path::Dashboard)).await;
             }
         });
     }
@@ -416,28 +451,12 @@ async fn pair_as(
                         let (found, mine, credentials) = (found.clone(), mine.clone(), credentials.clone());
                         pending.spawn(async move {
                             if let Ok(link) = authenticate(Box::new(stream), &credentials, me, me.other(), &mine).await {
-                                let _ = found.send((link, None)).await;
+                                let _ = found.send((link, Path::Kcp)).await;
                             }
                         });
                     }
                     Some(_) = pending.join_next(), if !pending.is_empty() => {}
                 }
-            }
-        });
-    }
-    {
-        let found = found.clone();
-        let mine = mine.clone();
-        let credentials = keys(&code.key)?;
-        tasks.spawn(async move {
-            // Give TCP a head start, but do not wait for a stalled TCP handshake.
-            time::sleep(Duration::from_millis(if me == Side::Foreign { 2700 } else { 6700 })).await;
-            let target = SocketAddr::new(other_ip, port).to_string();
-            loop {
-                if let Ok(stream) = crate::kcp_carrier::connect(&target, &control_kcp(), None).await
-                    && let Ok(link) = authenticate(Box::new(stream), &credentials, me, me, &mine).await
-                    && found.send((link, None)).await.is_err() { return; }
-                time::sleep(Duration::from_secs(2)).await;
             }
         });
     }
@@ -467,14 +486,14 @@ async fn pair_as(
                                 if first[0] == 22 {
                                     stream.set_nodelay(true)?;
                                     let tls = acceptor.accept(stream).await?;
-                                    transport::respond_checker(Box::new(tls), &server_private, &[client_public]).await
+                                    Ok((transport::respond_checker(Box::new(tls), &server_private, &[client_public]).await?, Path::Tls))
                                 } else {
-                                    transport::accept_checker(stream, &server_private, &[client_public], HANDSHAKE).await
+                                    anyhow::Ok((transport::accept_checker(stream, &server_private, &[client_public], HANDSHAKE).await?, Path::Tcp))
                                 }
                             };
-                            let Ok(Ok(connection)) = time::timeout(HANDSHAKE, accept).await else { return };
+                            let Ok(Ok((connection, path))) = time::timeout(HANDSHAKE, accept).await else { return };
                             if let Ok(link) = hello(connection, me, me.other(), &mine).await {
-                                let _ = found.send((link, None)).await;
+                                let _ = found.send((link, path)).await;
                             }
                         });
                     }
@@ -483,39 +502,9 @@ async fn pair_as(
             }
         });
     }
-    // Dial the other server directly and, when a forward is given, through it too: whichever
-    // connects first wins, so the forward never makes a reachable pair slower.
-    let mut targets = vec![SocketAddr::new(other_ip, port).to_string()];
-    if let Some(via) = control_via() {
-        targets.push(via.to_string());
-    }
-    for target in targets {
-        let found = found.clone();
-        let mine = mine.clone();
-        let client_private = client_private.clone();
-        let server_public = server_public.clone();
-        tasks.spawn(async move {
-            // The foreign server dials first; the Iran server joins in when that does not work.
-            if me == Side::Iran {
-                time::sleep(Duration::from_secs(4)).await;
-            }
-            loop {
-                if let Ok(connection) =
-                    transport::connect_checker(&target, &client_private, &server_public, HANDSHAKE)
-                        .await
-                    && let Ok(link) = hello(connection, me, me, &mine).await
-                {
-                    let _ = found.send((link, None)).await;
-                }
-                time::sleep(Duration::from_secs(2)).await;
-            }
-        });
-    }
-    // The usual paths get a head start. Busy control sockets must not
-    // prevent us from reaching the peer over a negotiated alternate path.
     use crate::control_routes::{self, ROUTES};
     let mut alternates = control_routes::Listeners::start(
-        address, TunnelKey::parse(&code.key)?, &ROUTES, Duration::from_millis(3300),
+        address, TunnelKey::parse(&code.key)?, &ROUTES, Duration::ZERO,
     );
     let mut incoming = alternates.take_incoming();
     {
@@ -532,7 +521,7 @@ async fn pair_as(
                         let (found, mine, credentials) = (found.clone(), mine.clone(), credentials.clone());
                         pending.spawn(async move {
                             if let Ok(link) = authenticate(stream, &credentials, me, me.other(), &mine).await {
-                                let _ = found.send((link, Some(route))).await;
+                                let _ = found.send((link, Path::Alternate(route))).await;
                             }
                         });
                     }
@@ -541,38 +530,59 @@ async fn pair_as(
             }
         });
     }
+    let peer = SocketAddr::new(other_ip, port);
     {
+        use futures_util::StreamExt;
         let found = found.clone();
         let mine = mine.clone();
-        let credentials = std::sync::Arc::new(keys(&code.key)?);
-        let key = std::sync::Arc::new(TunnelKey::parse(&code.key)?);
+        let credentials = keys(&code.key)?;
+        let key = TunnelKey::parse(&code.key)?;
         let host = other_ip.to_string();
+        let mut paths = vec![Path::Tcp, Path::Tls, Path::Kcp];
+        if let Some(via) = control_via() { paths.push(Path::Forward(via)); }
+        paths.extend(ROUTES.into_iter().map(Path::Alternate));
+        if let Some((addr, last)) = *LAST.lock().unwrap()
+            && addr == peer && let Some(n) = paths.iter().position(|&p| p == last)
+        {
+            paths[..=n].rotate_right(1);
+        }
+        let cooldown = recovery.clone();
         tasks.spawn(async move {
-            time::sleep(Duration::from_millis(if me == Side::Foreign { 3700 } else { 7600 })).await;
-            let mut pending = JoinSet::new();
+            if me == Side::Iran { time::sleep(Duration::from_millis(120)).await; }
             loop {
-                for route in ROUTES {
-                    while pending.try_join_next().is_some() {}
-                    if pending.len() >= 5 { pending.join_next().await; }
-                    let (found, mine, credentials) = (found.clone(), mine.clone(), credentials.clone());
-                    let (host, key) = (host.clone(), key.clone());
-                    pending.spawn(async move {
-                        let dial = async {
-                            let stream = control_routes::connect(&host, port, route, Some(&key)).await?;
-                            authenticate(stream, &credentials, me, me, &mine).await
-                        };
-                        if let Ok(Ok(link)) = time::timeout(HANDSHAKE, dial).await {
-                            let _ = found.send((link, Some(route))).await;
+                let (client_private, server_public, mine, connector, host, key, credentials) =
+                    (&client_private, &server_public, &mine, &connector, &host, &key, &credentials);
+                let dial = |path| time::timeout(HANDSHAKE, async move {
+                    let stream: crate::carrier::BoxIo = match path {
+                        Path::Tcp | Path::Forward(_) => {
+                            let target = if let Path::Forward(via) = path { via } else { peer };
+                            let conn = transport::connect_checker(&target.to_string(), client_private, server_public, HANDSHAKE).await?;
+                            return hello(conn, me, me, mine).await;
                         }
-                    });
-                    time::sleep(Duration::from_millis(650)).await;
+                        Path::Tls => {
+                            let socket = tokio::net::TcpStream::connect(peer).await?;
+                            socket.set_nodelay(true)?;
+                            let name = rustls::pki_types::ServerName::IpAddress(other_ip.into());
+                            Box::new(connector.connect(name, socket).await?)
+                        }
+                        Path::Kcp => Box::new(crate::kcp_carrier::connect(&peer.to_string(), &control_kcp(), None).await?),
+                        Path::Alternate(route) => control_routes::connect(host, port, route, Some(key)).await?,
+                        Path::Dashboard => unreachable!(),
+                    };
+                    authenticate(stream, credentials, me, me, mine).await
+                });
+                let routes = paths.iter().copied().filter(|&p| cooldown.eligible(Selected(me, p))).collect();
+                let attempts = control_routes::attempts(routes, dial);
+                tokio::pin!(attempts);
+                while let Some((path, result)) = attempts.next().await {
+                    if let Ok(Ok(link)) = result && found.send((link, path)).await.is_err() { return; }
                 }
-                while pending.join_next().await.is_some() {}
-                time::sleep(Duration::from_secs(3)).await;
+                time::sleep(Duration::from_millis(600)).await;
             }
         });
     }
     drop(found);
+    let mut cooldown = recovery.clone();
     status(&format!(
         "waiting for the other server ({}, control port {port} and alternate carriers)",
         match control_via() {
@@ -589,33 +599,23 @@ async fn pair_as(
                 )
             })?
             .context("pairing stopped")?;
-        // A second link may finish at the same moment; prefer the one the foreign server dialed,
-        // as the other side does.
-        let mut candidates = vec![first];
-        let settle = time::sleep(Duration::from_millis(600));
-        tokio::pin!(settle);
-        loop {
-            tokio::select! {
-                _ = &mut settle => break,
-                Some(more) = links.recv() => candidates.push(more),
+        let ((mut reader, mut writer, dialed_by, theirs), path) = first;
+        let selected = Selected(dialed_by, path);
+        if !cooldown.eligible(selected) { continue; }
+        let agree = async {
+            write_message(&mut writer, &Message::Chosen).await?;
+            // Foreign already received Chosen inside hello. Wait for the
+            // coordinator's acknowledgement before starting a test.
+            if me == Side::Foreign && mine == theirs {
+                ensure!(matches!(read_message(&mut reader).await?, Message::Ping), "selection unconfirmed");
+            } else {
+                ensure!(matches!(read_message(&mut reader).await?, Message::Chosen), "selection refused");
+                if mine == theirs { write_message(&mut writer, &Message::Ping).await?; }
             }
-        }
-        let pick = candidates
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, ((_, _, side, _), route))| {
-                (*side != Side::Foreign, route.and_then(|r| ROUTES.iter().position(|v| *v == r)).map_or(0, |n| n + 1))
-            })
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        let ((mut reader, mut writer, dialed_by, theirs), route) = candidates.swap_remove(pick);
-        drop(candidates);
-        if write_message(&mut writer, &Message::Chosen).await.is_ok()
-            && matches!(
-                time::timeout(Duration::from_secs(4), read_message(&mut reader)).await,
-                Ok(Ok(Message::Chosen))
-            )
-        {
+            anyhow::Ok(())
+        };
+        let until = deadline.min(time::Instant::now() + Duration::from_secs(3));
+        if let Ok(Ok(())) = time::timeout_at(until, agree).await {
             tasks.abort_all();
             if let Err(error) = same_version(&mine, &theirs) {
                 // Agreed on the link first: an older version (0.8.0 to 0.8.3) only checks the
@@ -624,20 +624,29 @@ async fn pair_as(
                 let _ = write_message(&mut writer, &Message::Bye).await;
                 return Err(error);
             }
-            status("connected to the other server");
             let mut link = Link::start(reader, writer, dialed_by);
-            if let Some(route) = route {
-                status(&format!("connected via {route:?} on port {}", control_routes::port(port, route)));
-                if dialed_by != me {
-                    alternates.retain(route);
-                    link._routes = Some(alternates);
+            link.path = selected;
+            if path != Path::Dashboard && me == dialed_by {
+                *LAST.lock().unwrap() = Some((peer, path));
+            }
+            match path {
+                Path::Dashboard => status("connected through the dashboard agent"),
+                Path::Alternate(route) => {
+                    status(&format!("connected via {route:?} on port {}", control_routes::port(port, route)));
+                    if dialed_by != me {
+                        alternates.retain(route);
+                        link._routes = Some(alternates);
+                    }
                 }
-            } else {
-                link._udp = udp;
+                _ => {
+                    status(&format!("connected via {path:?}"));
+                    if path == Path::Kcp && dialed_by != me { link._udp = udp; }
+                }
             }
             return Ok(link);
         }
-        status("the servers chose different connections; trying again");
+        cooldown.failed(selected);
+        status("control connection stopped responding during confirmation, trying the next route");
         ensure!(
             time::Instant::now() < deadline,
             "could not agree on a connection with the other server"
@@ -698,6 +707,57 @@ mod tests {
         hello(connection, Side::Foreign, Side::Foreign, version).await
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_is_per_check_per_direction_and_expires() {
+        let mut recovery = Recovery::default();
+        let failed = Selected(Side::Foreign, Path::Tcp);
+        recovery.failed(failed);
+        assert!(!recovery.eligible(failed));
+        assert!(recovery.eligible(Selected(Side::Iran, Path::Tcp)));
+        assert!(recovery.eligible(Selected(Side::Foreign, Path::Tls)));
+        assert!(Recovery::default().eligible(failed));
+        time::advance(Duration::from_secs(13)).await;
+        assert!(recovery.eligible(failed));
+    }
+
+    #[tokio::test]
+    async fn stalled_dashboard_channel_does_not_delay_direct_pairing() -> Result<()> {
+        let code = local_code()?;
+        let (left, _idle) = tokio::io::duplex(8192);
+        let (right, _idle2) = tokio::io::duplex(8192);
+        let recovery = Recovery::default();
+        let limit = Duration::from_secs(4);
+        let (a, mut b) = time::timeout(limit, async {
+            tokio::try_join!(
+                pair_with_relay(&code, Side::Iran, limit, |_| {}, Some(left), &recovery),
+                pair_with_relay(&code, Side::Foreign, limit, |_| {}, Some(right), &recovery)
+            )
+        }).await??;
+        assert_eq!(a.dialed_by, b.dialed_by);
+        assert_ne!(a.path.1, Path::Dashboard);
+        a.send(Message::Ready { service_port: 44 }).await?;
+        assert!(matches!(time::timeout(limit, b.recv()).await??, Message::Ready { service_port: 44 }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_broken_winner_cannot_win_the_next_repair() -> Result<()> {
+        let code = local_code()?;
+        let limit = Duration::from_secs(6);
+        let (a, b) = tokio::try_join!(pair(&code, Side::Iran, limit, |_| {}), pair(&code, Side::Foreign, limit, |_| {}))?;
+        let failed = a.path;
+        drop((a,b));
+        let mut recovery = Recovery::default();
+        recovery.failed(failed);
+        let (a, b) = tokio::try_join!(
+            pair_with_relay(&code, Side::Iran, limit, |_| {}, None, &recovery),
+            pair_with_relay(&code, Side::Foreign, limit, |_| {}, None, &recovery)
+        )?;
+        assert_ne!(a.path, failed);
+        assert_eq!(a.dialed_by, b.dialed_by);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn tls_pairs_when_plain_tcp_stalls_and_udp_is_unavailable() -> Result<()> {
         let code = local_code()?;
@@ -713,6 +773,7 @@ mod tests {
                 Side::Iran, Side::Foreign, env!("CARGO_PKG_VERSION")).await?;
             write_message(&mut writer, &Message::Chosen).await?;
             ensure!(matches!(read_message(&mut reader).await?, Message::Chosen));
+            write_message(&mut writer, &Message::Ping).await?;
             Ok::<_, anyhow::Error>(Link::start(reader, writer, Side::Foreign))
         };
         let limit = Duration::from_secs(8);
@@ -771,7 +832,7 @@ mod tests {
         let (mut reader, mut writer, _, _) =
             foreign_dials(&code, env!("CARGO_PKG_VERSION")).await?;
         write_message(&mut writer, &Message::Chosen).await?;
-        assert!(matches!(read_message(&mut reader).await?, Message::Chosen));
+        assert!(matches!(read_message(&mut reader).await?, Message::Ping));
         let mut foreign = Link::start(reader, writer, Side::Foreign);
         let mut iran = iran.await??;
         assert_eq!(iran.dialed_by, Side::Foreign);

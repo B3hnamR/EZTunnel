@@ -14,6 +14,13 @@
   let left = $state(0);
   let making = $state(false);
   let ticker;
+  let direction = $state("auto");
+  let allowReverse = $state(false);
+  let agentIp = $state("");
+  let agentPort = $state();
+  const reverse = $derived(direction === "reverse" || (direction === "auto" && allowReverse));
+  const invalidPort = $derived(agentPort != null && (!Number.isInteger(agentPort) || agentPort < 1024 || agentPort > 65535));
+  const incomplete = $derived(reverse && (invalidPort || (direction === "reverse" && !agentIp.trim())));
 
   function tick() {
     left = join ? Math.max(0, join.expires - Math.floor(Date.now() / 1000)) : 0;
@@ -22,7 +29,10 @@
   async function makeCommand() {
     making = true;
     try {
-      const { status, data } = await createJoinCode();
+      const { status, data } = await createJoinCode(reverse
+        ? { direction, agent_ip: agentIp.trim(), agent_port: agentPort ?? undefined, discover: direction === "auto" && !agentIp.trim() }
+        : { direction });
+      if (status === 400) return say(t("badAgentEndpoint"), true);
       if (status !== 200) return say(data?.detail ?? t("joinFail"), true);
       join = data;
       tick();
@@ -99,7 +109,7 @@
   /** This server and every joined one, in the shape a card reads. */
   const places = $derived([
     ...(live.snapshot ? [{ id: LOCAL, name: localName(live.snapshot.host?.hostname), own: fleet.localName ? live.snapshot.host?.hostname ?? "" : "", online: true, host: live.snapshot.host, version: live.snapshot.version, tunnels: live.snapshot.tunnels ?? [], address: fleet.localAddress }] : []),
-    ...fleet.list.map((s) => ({ id: s.id, name: s.name, own: s.joined_name && s.joined_name !== s.name ? s.joined_name : "", online: s.online, host: s.snapshot?.host, version: s.hello?.version, arch: s.hello?.arch, tunnels: s.snapshot?.tunnels ?? [], hello: s.hello, lastSeen: s.last_seen })),
+    ...fleet.list.map((s) => ({ id: s.id, name: s.name, own: s.joined_name && s.joined_name !== s.name ? s.joined_name : "", online: s.online, host: s.snapshot?.host, version: s.hello?.version, arch: s.hello?.arch, tunnels: s.snapshot?.tunnels ?? [], endpoint: s.agent_endpoint, hello: s.hello, lastSeen: s.last_seen })),
   ]);
 
   const mmss = (s) => `${num(Math.floor(s / 60))}:${num(s % 60).padStart(2, num(0))}`;
@@ -109,13 +119,26 @@
   onDestroy(() => clearInterval(ticker));
 </script>
 
+{#snippet agentAddressField()}
+  <label class="flabel" for="agent-ip">{t("agentAddress")}</label>
+  <input id="agent-ip" class="input ltr" bind:value={agentIp} disabled={making} maxlength="45" autocomplete="off"
+    required={direction === "reverse"} placeholder={direction === "auto" ? t("pairAutomatic") : ""} />
+{/snippet}
+
+{#snippet agentPortField()}
+  <label class="flabel" for="agent-port">{t("agentPort")}</label>
+  <input id="agent-port" class="input ltr" type="number" min="1024" max="65535" step="1" bind:value={agentPort}
+    disabled={making} placeholder={t("pairAutomatic")} aria-invalid={invalidPort} />
+{/snippet}
+
 <div class="sc-grid">
   {#each places as p (p.id)}
     <ServerCard place={p} editing={naming === p.id} onrename={() => startRename(p.id, p.name)} onremove={p.id === LOCAL ? null : () => askRemove(p)}>
       {#snippet form()}{@render nameForm(p.id, p.own || p.name)}{/snippet}
       {#snippet notes()}
+        {#if p.endpoint}<p class="muted small m0">{t("pairEndpoint")} <bdi dir="ltr">{p.endpoint}</bdi></p>{/if}
         {#if p.hello?.dashboards > 1 && p.online}<div class="note info" role="note"><Icon name="servers" /><span>{t("alsoManaged", p.hello.dashboards - 1)}</span></div>{/if}
-        {#if p.online && p.hello?.route && p.hello.route !== "tls"}<div class="note warn" role="note"><Icon name="route" /><span>{t("routeVia", t("routeName")[p.hello.route] ?? p.hello.route)}{#each p.hello.route_failed ?? [] as failed}<br /><span class="ltr small">{failed.why}</span>{/each}</span></div>{/if}
+        {#if p.online && p.hello?.route && p.hello.route !== "tls"}<div class="note info" role="note"><Icon name="route" /><span>{t("routeVia", t("routeName")[p.hello.route] ?? p.hello.route)}{#each p.hello.route_failed ?? [] as failed}<br /><span class="ltr small">{failed.why}</span>{/each}</span></div>{/if}
         {#if !p.online}<div class="note warn" role="note"><Icon name="warn" /><span>{p.lastSeen ? t("lastSeen", clock(p.lastSeen * 1000)) : t("neverSeen")} {t("offlineWhy")}</span></div>{/if}
       {/snippet}
     </ServerCard>
@@ -137,6 +160,9 @@
   </div>
   <div class="connect-card">
     {#if join && left > 0}
+      {#if join.agent_port}
+        <p class="muted small m0">{t("pairPortChosen", join.agent_port)}</p>
+      {/if}
       <div class="flabel">{t("joinCmd")}</div>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <pre class="cmdline ltr" bind:this={cmdBox} tabindex="0">{join.command}</pre>
@@ -153,10 +179,34 @@
       </details>
     {:else}
       {#if join}<div class="note warn" role="note"><Icon name="warn" /><span>{t("joinExpired")}</span></div>{/if}
-      <button class="btn primary" onclick={makeCommand} disabled={making} aria-busy={making}>
+      <label class="flabel" for="direction">{t("directionLabel")}</label>
+      <select class="input" id="direction" bind:value={direction} disabled={making}>
+        <option value="auto">{t("dirAuto")}</option>
+        <option value="normal">{t("dirNormal")}</option>
+        <option value="reverse">{t("pairReverse")}</option>
+      </select>
+      {#if direction === "auto"}
+        <label class="row-flex small"><input type="checkbox" bind:checked={allowReverse} disabled={making} />{t("reverseAlso")}</label>
+      {/if}
+      {#if reverse}
+        {#if direction === "reverse"}
+          {@render agentAddressField()}
+          {@render agentPortField()}
+          <p class="muted small m0">{t("reverseNote")}</p>
+        {:else}
+          <p class="muted small m0">{t(agentIp.trim() ? "reverseNote" : "pairDetectNote")}</p>
+          <details class="small">
+            <summary>{t("pairOverride")}</summary>
+            {@render agentAddressField()}
+            {@render agentPortField()}
+          </details>
+        {/if}
+        {#if invalidPort}<p class="small m0" role="alert">{t("badAgentEndpoint")}</p>{/if}
+      {/if}
+      <button class="btn primary" onclick={makeCommand} disabled={making || incomplete} aria-busy={making}>
         <Icon name="servers" />{join ? t("joinNew") : t("joinMake")}
       </button>
-      <p class="muted small m0">{t("joinNote")}</p>
+      {#if !reverse}<p class="muted small m0">{t("joinNote")}</p>{/if}
     {/if}
   </div>
 </section>

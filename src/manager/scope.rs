@@ -133,6 +133,7 @@ pub fn applies(setting: &Setting, scope: &Scope) -> bool {
             // The knock exists only on FEC-UDP, and only while it is on.
             "fec.knock_ttl_sec" => scope.transport == Transport::FecUdp && scope.knock,
             // Packet lanes are TCP: no UDP buffers, and every session has its own address.
+            "fec.parity_span" | "fec.smart_resend" | "fec.max_window" => scope.transport == Transport::FecUdp,
             "fec.socket_buf_bytes" | "fec.max_peers_per_ip" => scope.fec(),
             _ => scope.fec() || scope.packet_lanes(),
         },
@@ -350,6 +351,10 @@ mod tests {
         assert!(!names(&listening).iter().any(|n| n.starts_with("tls_fragment.")));
         let udp = Scope::new(Mode::Server, Transport::FecUdp, false);
         assert!(names(&udp).contains(&"fec.knock_ttl_sec"));
+        for name in ["fec.parity_span", "fec.smart_resend", "fec.max_window"] {
+            assert!(names(&udp).contains(&name), "{name}");
+            assert!(!names(&Scope::new(Mode::Server, Transport::FecRaw, false)).contains(&name), "{name}");
+        }
         assert!(!names(&Scope { knock: false, ..udp }).contains(&"fec.knock_ttl_sec"));
         assert!(!names(&Scope::new(Mode::Server, Transport::FecRaw, false)).contains(&"fec.knock_ttl_sec"));
         assert!(names(&tcp).contains(&"retry_interval"));

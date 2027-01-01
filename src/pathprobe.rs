@@ -101,7 +101,7 @@ impl Path {
         let control = self.tcp.iter().find(|(p, _)| *p == control_port).map(|(_, r)| *r);
         match control {
             Some(Tcp::Timeout) => format!(
-                "{} answers, but the check's control port {control_port} gets no answer: check TCP and UDP {control_port} on both servers",
+                "{} answers, but TCP on control port {control_port} timed out. This probe does not test UDP or the alternate routes.",
                 self.peer
             ),
             Some(Tcp::Open) => format!("{} is reachable on TCP {control_port}, but the checker handshake is incomplete. Data may be dropped after TCP connects. Check both versions and the check code.", self.peer),
@@ -136,5 +136,6 @@ mod tests {
         assert!(silent.hint(47100).starts_with("no path to 192.0.2.1"));
         let control = Path { peer: "192.0.2.1".parse().unwrap(), ping: Some(true), tcp: vec![(22, Tcp::Open), (47100, Tcp::Timeout)] };
         assert!(control.hint(47100).contains("control port 47100"));
+        assert!(control.hint(47100).contains("does not test UDP"));
     }
 }

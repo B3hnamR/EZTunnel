@@ -40,9 +40,9 @@ sudo eztunnel dashboard status
 
 ## Add your other servers
 
-Each other server runs a small agent that connects out to the dashboard over its HTTPS port, so
-nothing has to be opened on the other server. There are two ways to add one, both on the
-dashboard's **Servers** page:
+Each managed server runs an agent with a persistent encrypted connection to the
+dashboard. The default setup needs no inbound port on the agent. On the dashboard's
+**Servers** page, choose how to add a server.
 
 - **Join command.** Create a join command and run it on the other server as root. It installs
   EZTunnel from the official release if the server does not have a version that can join, then
@@ -55,29 +55,60 @@ dashboard's **Servers** page:
 On the other server, **Tools → Web dashboard → Join this server to a dashboard on another server**
 does the same with a join code, and **Leave the dashboard** ends it. Leaving never stops a tunnel.
 
+### Connection direction
+
+In **Servers → Easy connect**, select a direction before creating the command.
+
+- **Auto** starts with outbound connections. Turn on **Also try connecting from the
+  dashboard** for reverse fallback. The dashboard learns the source IP from the first
+  authenticated join. If the agent cannot reach the dashboard, or the observed IP is
+  a proxy or a NAT gateway, choose **Set IP or port manually** and enter the reachable
+  agent address so both directions can be tried from the start. If a usable IP is
+  unavailable or the automatically selected port is busy, the outbound link still works.
+- **Normal** uses only agent-to-dashboard connections.
+- **Reverse** uses a dashboard-to-agent TCP connection. When the dashboard's carrier
+  key is available, it verifies the agent's TLS certificate against that key before
+  starting the authenticated management link. Use it when the agent cannot dial the
+  dashboard. The agent must already have a compatible build if it cannot download the
+  installer. Use the short join command in that case.
+
+Reverse-only connections need the agent IP before the first dial. Leave the port
+empty to pick a random TCP port from 32768 through 49151. The command page shows the
+chosen port. To use a specific port, enter a number from 1024 through 65535.
+Use a different agent port for each dashboard. Allow that TCP
+port from the dashboard's address in the agent firewall. The agent listens on the chosen
+address family while searching. No firewall rules or forwarding settings are changed.
+The dashboard starts dialing when the command is generated and stops trying unused codes
+after ten minutes. Registered endpoints survive dashboard restarts. The agent still verifies
+the dashboard key, and the dashboard verifies the registered agent key. A reverse link
+carries management traffic only. An existing outbound registration stays outbound after
+an upgrade. To change direction later, generate a fresh command for the same
+dashboard and run it on the agent. Its identity, display name and history stay
+the same. If the old listener still occupies a port, choose another free port.
+
 ### When the route blocks the connection
 
-Some routes let a connection to the dashboard open and then cut HTTPS on it. The agent therefore
-starts with these methods when joining or reconnecting:
+The agent tries its remembered route first. The primary options are HTTPS, encrypted
+agent traffic over TCP and KCP over UDP on the dashboard port. Alternate ports are
+listed below. Up to five attempts run concurrently with a short stagger. Updated peers
+exchange two encrypted probes on each candidate before selecting a link. Only the
+selected connection receives the single-use join token. If registration times out,
+check the server list before generating a new command.
 
-1. HTTPS on the dashboard's port (the normal way).
-2. The agent link alone over plain TCP, on the same port. Nothing extra has to be opened.
-3. The agent link over UDP (KCP), on the same port number. Allow the dashboard's port for UDP in
-   the firewall of the dashboard's server for this one.
+Pairing and live connectivity are separate. The agent waits for a heartbeat or request
+from a dashboard that supports heartbeats. Updated peers also acknowledge heartbeats
+before the dashboard shows the agent online. A silent direction expires after about
+20 seconds. Older registrations learn probe support during reconnection.
 
-4. If the primary port is unavailable, the agent continues through the alternate ports below.
+A route that fails to connect or stalls after authentication sits out the rest of the round. Each
+dashboard has its own search. The agent continues through the remaining compatible
+routes and ports until one carries traffic. If all fail, the agent waits briefly and
+starts a fresh round. A working connection stays in use without periodic switching.
 
-The agent gives each route a 900 ms head start. If one fails, the next starts immediately.
-The first authenticated route wins. Only that route receives the join request. An accepted TCP
-connection can stall before TLS, the HTTP upgrade or the agent handshake completes. The join
-output reports the stage of each failure. If the join response times out, check the server list
-before generating another code.
-
-The agent remembers the working route and tries another first if the link repeatedly closes
-within a minute. Dashboard transport checks can use these connections to coordinate even when
-the direct checker control port is unavailable. Test traffic still goes between the endpoints. Every carrier uses the same encrypted agent handshake. Update the dashboard and agents
-to 0.18.2 for the complete search. A join tries the list once. A registered agent repeats
-the search with a delay between rounds.
+The web transport checker checks agent responsiveness before starting either side. It can
+coordinate over the agent connection. The terminal checker
+establishes its own control connection. Both measure test traffic directly between the
+two servers. Update both the dashboard and the agent for two-way health checks.
 
 `sudo eztunnel agent status` on the other server shows whether it is connected, over which way, and
 for each way that failed where it stopped and what that usually means (the port is closed, the
@@ -85,6 +116,14 @@ route blocks HTTPS, the dashboard is an older version). The join command prints 
 while it tries, and the dashboard's **Servers** page says when a server is connected over a way
 other than HTTPS. If the join command itself cannot download the script, run the second command
 the page shows (`sudo eztunnel agent join CODE`) on a server that already has EZTunnel.
+
+### Watch the agent
+
+Run `sudo eztunnel agent status --watch` or choose **Tools → Web dashboard → Watch live
+dashboard connections**. Add `--id ID` to focus on a single dashboard. The terminal shows
+individual ports, connection stages, elapsed time and the selected route. Ctrl+C leaves
+the viewer without stopping the agent. Use `sudo eztunnel agent status` for the detailed
+failure list and `sudo eztunnel agent list` for dashboard IDs.
 
 ### Alternate ports
 
@@ -133,7 +172,7 @@ the server is also joined to others. The server's figures are collected once and
 | Command (on that server) | What it does |
 |---|---|
 | `sudo eztunnel agent list` | The dashboards, each with its id, address and connection. |
-| `sudo eztunnel agent status [--id ID]` | How each dashboard (or one) is reached, and why a way did not work. |
+| `sudo eztunnel agent status [--watch] [--id ID]` | How each dashboard (or one) is reached, and why a way did not work. |
 | `sudo eztunnel agent leave --id ID` | Leaves one dashboard; the others stay. With only one, `--id` is not needed; `--all` leaves every one and stops the agent. |
 | `sudo eztunnel agent pause --id ID` / `resume --id ID` | Stops connecting to one dashboard for now, and starts again. |
 

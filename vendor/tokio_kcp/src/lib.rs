@@ -1,7 +1,7 @@
 //! Library of KCP on Tokio
 
 pub use self::{
-    config::{KcpConfig, KcpNoDelayConfig},
+    config::{KcpConfig, KcpNoDelayConfig, KcpRecovery},
     listener::KcpListener,
     session::KcpSession,
     sink::{PacketSink, UdpSink},

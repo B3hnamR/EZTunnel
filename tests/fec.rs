@@ -300,6 +300,101 @@ async fn fec_udp_knock_connects_and_listener_drop_releases_both_ports() -> Resul
     Ok(())
 }
 
+async fn knock_pair() -> Result<(UdpSocket, UdpSocket)> {
+    for _ in 0..32 {
+        let data = UdpSocket::bind("127.0.0.1:0").await?;
+        let secondary = fec_carrier::knock_address(data.local_addr()?);
+        if let Ok(legacy) = UdpSocket::bind(secondary).await {
+            return Ok((data, legacy));
+        }
+    }
+    anyhow::bail!("no free UDP port pair")
+}
+
+#[tokio::test]
+async fn fec_udp_knock_transfers_with_an_unavailable_secondary_port() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let (data, _silent_secondary) = knock_pair().await?;
+        let address = data.local_addr()?;
+        drop(data);
+        let mut server = FecListener::bind(&listener(&address.to_string(), true)?).await?;
+        let mut client = fec_carrier::connect(&path(address, true)?).await?;
+        client.write_all(b"ping").await?;
+        client.flush().await?;
+        let mut stream = server.accept().await?;
+        let mut buf = [0; 4];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"ping");
+        stream.write_all(b"pong").await?;
+        stream.flush().await?;
+        client.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"pong");
+        anyhow::Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn fec_udp_knock_reaches_a_secondary_only_listener() -> Result<()> {
+    let (main, legacy) = knock_pair().await?;
+    let mut settings = path(main.local_addr()?, true)?;
+    settings.fec.mtu_discovery = false;
+    timeout(Duration::from_secs(5), async {
+        let respond = async {
+            let mut buf = [0; 8];
+            let (n, from) = legacy.recv_from(&mut buf).await?;
+            assert_eq!(&buf[..n], b"P");
+            legacy.send_to(b"A", from).await?;
+            anyhow::Ok(())
+        };
+        let (_client, ()) = tokio::try_join!(fec_carrier::connect(&settings), respond)?;
+        anyhow::Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn fec_udp_knock_never_admits_on_timeout_or_a_malformed_answer() -> Result<()> {
+    let (main, _silent_secondary) = knock_pair().await?;
+    let mut settings = path(main.local_addr()?, true)?;
+    settings.fec.knock_timeout_ms = 500;
+    let invalid = async {
+        let mut buf = [0; 8];
+        for _ in 0..3 {
+            let (_, from) = main.recv_from(&mut buf).await?;
+            main.send_to(b"A!", from).await?;
+        }
+        std::future::pending::<anyhow::Result<()>>().await
+    };
+    tokio::select! {
+        result = fec_carrier::connect(&settings) => {
+            let error = result.err().context("unexpected knock success")?;
+            ensure!(error.to_string().contains("knock failed"), "{error}");
+        }
+        result = invalid => result?,
+        _ = tokio::time::sleep(Duration::from_secs(5)) => anyhow::bail!("knock retries never finished"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fec_udp_main_port_only_answers_exact_knocks_when_enabled() -> Result<()> {
+    for enabled in [true, false] {
+        let server = FecListener::bind(&listener("127.0.0.1:0", enabled)?).await?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(server.local_addr()).await?;
+        let mut response = [0; 8];
+        socket.send(b"P!").await?;
+        assert!(timeout(Duration::from_millis(100), socket.recv(&mut response)).await.is_err());
+        socket.send(b"P").await?;
+        if enabled {
+            let n = timeout(Duration::from_secs(2), socket.recv(&mut response)).await??;
+            assert_eq!(&response[..n], b"A");
+        } else {
+            assert!(timeout(Duration::from_millis(100), socket.recv(&mut response)).await.is_err());
+        }
+    }
+    Ok(())
+}
+
 /// The knock table is bounded. When it is full the oldest entry goes, so knocks from spoofed
 /// addresses cannot keep a real client from getting its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

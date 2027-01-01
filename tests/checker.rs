@@ -353,3 +353,32 @@ async fn the_game_mode_variant_carries_the_udp_measurement() -> Result<()> {
     ensure!(moved >= 300, "only {moved} datagrams on the game path");
     Ok(())
 }
+
+/// Reuse one explicit UDP port for plain, SRTP and DTLS, switching listener every case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn checker_reuses_one_udp_port_across_both_directions_and_variants() -> Result<()> {
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+    let options = Options {
+        transports: vec![Transport::FecUdp],
+        port,
+        control_port: free_port()?,
+        pings: 2,
+        udp: false,
+        ..Options::preset(eztunnel::checker::Preset::Quick)
+    };
+    let code = code(options)?;
+    let iran = run::spawn(code.clone(), Side::Iran);
+    let foreign = run::spawn(code, Side::Foreign);
+    let limit = Duration::from_secs(90);
+    let (a, b) = tokio::join!(finish(iran, limit), finish(foreign, limit));
+    for report in [a?, b?] {
+        ensure!(report.stopped.is_none(), "{:?}", report.stopped);
+        ensure!(report.cases.len() == 6);
+        for case in &report.cases {
+            ensure!(case.port == Some(port) && case.verdict.is_some_and(|v| v.usable()),
+                "{}", report.text());
+            ensure!(case.handshake_ms.is_some_and(|ms| ms > 0));
+        }
+    }
+    Ok(())
+}

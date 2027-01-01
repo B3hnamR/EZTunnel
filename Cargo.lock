@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "eztunnel"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "argon2",

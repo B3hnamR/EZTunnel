@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.18.3 (2027-01-01)
+
+### Dashboard connections
+
+- Agents try several routes in parallel and check that data flows both ways before reporting a connection. They remember the last working route and move on when a connection stalls.
+- Added reverse pairing over TLS. The dashboard can connect to an agent, either as a fallback in Auto mode or as the only direction in Reverse mode.
+- Auto can learn the agent IP during the first outbound join. The dashboard chooses a high TCP port unless you specify one. Reverse-only pairing requires the agent IP up front.
+- The terminal shows connection attempts, ports, failures and live status with `eztunnel agent status --watch`.
+- Fixed the English and Persian connection direction labels and improved checks for compatible agents during setup.
+
+### Transport Check
+
+- The terminal and web checkers try multiple control routes in both directions and verify replies before selecting one. The web checker can also coordinate through the dashboard agents.
+- Improved recovery after a stalled control connection and fixed misleading port diagnostics. Fixed-port tests briefly retry busy ports and identify local port conflicts separately from network failures.
+- A session counts as connected once it receives authenticated data from the peer.
+
+### FEC-UDP and KCP
+
+- FEC-UDP can start using only the tunnel port when both ends are updated. The secondary UDP port remains available for compatibility.
+- Added FEC-UDP settings for repair packet frequency, retransmission and automatic send-window growth.
+- Improved loss recovery and handling of short outages in the KCP stream used by FEC-UDP. The packet format is unchanged.
+- Fixed an overflow when the KCP clock wraps in builds with overflow checks enabled.
+
 ## 0.18.2 (2027-01-01)
 
 ### Dashboard pairing and reconnection

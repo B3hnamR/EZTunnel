@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -28,7 +28,7 @@ use tokio::{
     time::{Instant, Sleep, timeout},
 };
 use tokio_kcp::{
-    KcpConfig, KcpNoDelayConfig, KcpSession, KcpSocket, KcpStream, PacketSink,
+    KcpConfig, KcpNoDelayConfig, KcpRecovery, KcpSession, KcpSocket, KcpStream, PacketSink,
     batch::{Incoming, Outgoing},
 };
 
@@ -54,6 +54,19 @@ const KIND_EXTRA: u8 = 0xf4;
 /// 0.15.0 ignore it, and a sender that never hears one never sends extra parity.
 const KIND_REPORT: u8 = 0xf5;
 const REPORT_VERSION: u8 = 1;
+/// In the first spare byte of a loss report: this end repairs with wide parities, so the other may
+/// send them. Versions before that leave the byte zero and do not look at it.
+const FEATURE_WIDE: u8 = 1;
+/// Data of a group that has no parity of its own (while hardly anything is lost). Sent only to a
+/// peer that reported `FEATURE_WIDE`.
+const TYPE_DATA_BARE: u16 = 0x01f1;
+/// The parity of several whole groups together: the plain sum of all their data shards, which
+/// repairs one lost packet among them. The low byte is the kind, the high byte how many groups
+/// (the one it is numbered in is the last). Sent only to a peer that reported `FEATURE_WIDE`.
+const KIND_WIDE: u8 = 0xf7;
+/// Most groups a wide parity covers. Below `MAX_GROUPS`, so the receiver
+/// still has them all.
+const WIDE_GROUPS: usize = 4;
 /// Sequence number, kind, two spare bytes, conversation, groups and five loss counts.
 const REPORT_LEN: usize = 4 + 2 + 2 + 4 + 4 + 5 * 4;
 /// Most extra parity rows a group can have.
@@ -121,6 +134,17 @@ pub struct FecOptions {
     /// the peer reports losses that one parity cannot repair, and removed again once the losses
     /// stop. Both ends need 0.15.0 or later for any extra parity to be sent; 1 = never.
     pub parity_max: u8,
+    /// FEC-UDP: while the peer reports (almost) no losses, one repair packet covers this many
+    /// groups of 10 (1..=4); back to one per group with the first report of real losses. 1 = always
+    /// one per group. Needs a peer that knows it; not with `parity_max` 1 or the gaming profile.
+    pub parity_span: u8,
+    /// FEC-UDP: resends a packet when packets sent after it arrived, instead of by timers and
+    /// repeated acknowledgements; a gap no longer stops the sender, and one packet acknowledges
+    /// several. Not with `congestion_control`. The other end may be any version. 1 = on, 0 = off.
+    pub smart_resend: u8,
+    /// FEC-UDP with `smart_resend`: `sndwnd` may grow by itself up to this many packets while the
+    /// round-trip time stays near its minimum (0 = `sndwnd` stays as it is).
+    pub max_window: u16,
     /// Most packets resent at once (per interval) because their retransmission timer expired
     /// (0 = no limit). Without a limit a timeout resends the whole window in one burst.
     pub resend_burst: u32,
@@ -158,6 +182,10 @@ pub struct FecOptions {
     pub lane_silence: Option<Duration>,
     #[serde(skip)]
     pub packet_hopping_enabled: bool,
+    /// Set by the carrier: this is FEC-UDP itself (not raw, lanes or plain KCP), where
+    /// `parity_span` and `smart_resend` apply.
+    #[serde(skip)]
+    pub over_udp: bool,
 }
 impl Default for FecOptions {
     fn default() -> Self {
@@ -184,6 +212,9 @@ impl Default for FecOptions {
             session_expire_sec: 60,
             partial_flush_ms: 10,
             parity_max: 4,
+            parity_span: 4,
+            smart_resend: 1,
+            max_window: 4096,
             resend_burst: 128,
             pacer: false,
             adaptive: crate::adaptive::AdaptiveOptions::default(),
@@ -197,6 +228,7 @@ impl Default for FecOptions {
             parallax_lanes_key: None,
             lane_silence: None,
             packet_hopping_enabled: false,
+            over_udp: false,
         }
     }
 }
@@ -259,6 +291,12 @@ impl FecOptions {
             "fec parity_max must be 1..4"
         );
         ensure!(
+            (1..=WIDE_GROUPS as u8).contains(&self.parity_span),
+            "fec parity_span must be 1..4"
+        );
+        ensure!(self.smart_resend <= 1, "fec smart_resend must be 0 or 1");
+        ensure!(self.max_window <= 8192, "fec max_window must be 0..8192");
+        ensure!(
             self.resend_burst <= 8192,
             "fec resend_burst must be 0..8192"
         );
@@ -283,9 +321,30 @@ impl FecOptions {
         let window = if self.tuner.mode == FecTunerMode::Auto {
             self.tuner.max_window_bytes / segment
         } else {
-            usize::from(self.sndwnd)
+            usize::from(self.sndwnd.max(self.window_ceiling()))
         };
         (2 * window).clamp(256, DELAYED_PACKETS)
+    }
+    /// Whether KCP resends by evidence on this carrier (`smart_resend`).
+    fn resends_smartly(&self) -> bool {
+        self.smart_resend == 1 && self.over_udp && self.plain.is_none() && self.congestion_control != Some(true)
+    }
+    /// How far the send window may grow by itself (0 = not at all). The controllers set windows
+    /// of their own.
+    fn window_ceiling(&self) -> u16 {
+        if self.resends_smartly() && !self.adaptive.enabled && self.tuner.mode == FecTunerMode::Off {
+            self.max_window
+        } else {
+            0
+        }
+    }
+    /// How many groups may share a repair packet while nothing is lost (1 = never).
+    fn shared_groups(&self) -> usize {
+        if self.over_udp && self.plain.is_none() && self.parity_max > 1 && self.profile != FecProfile::Gaming {
+            usize::from(self.parity_span)
+        } else {
+            1
+        }
     }
     fn partial_flush(&self) -> Option<Duration> {
         (self.partial_flush_ms > 0).then(|| Duration::from_millis(self.partial_flush_ms))
@@ -345,6 +404,13 @@ impl FecOptions {
         } else {
             (self.sndwnd.min(cap), self.rcvwnd.min(cap))
         };
+        // With smart resends the window counts packets in flight, and the receiver keeps what
+        // arrives behind a missing packet: it needs room for more than one window of it.
+        let wnd_size = if self.resends_smartly() && self.tuner.mode != FecTunerMode::Auto {
+            (wnd_size.0, wnd_size.1.saturating_mul(8).min(8192))
+        } else {
+            wnd_size
+        };
         let wnd_size = if self.adaptive.enabled { (self.adaptive.min_window, self.adaptive.max_window.max(1024)) } else { wnd_size };
         // KCP's nodelay timer resends a packet one round trip plus 10 ms after it was sent, which
         // on a steady link is before its acknowledgement can arrive. Measured on FEC-UDP over an
@@ -366,9 +432,14 @@ impl FecOptions {
                 nc: !self.congestion_control.unwrap_or(false),
             },
             session_expire: Duration::from_secs(self.session_expire_sec),
-            flush_write: !self.write_delay.unwrap_or(raw && !gaming),
+            // The tunnel flushes after every record, so smart resends need no flush per write.
+            flush_write: !self.write_delay.unwrap_or(raw && !gaming || self.resends_smartly()),
             flush_acks_input: self.ack_no_delay.unwrap_or(!raw),
             resend_burst: self.resend_burst,
+            recovery: self.resends_smartly().then(|| KcpRecovery {
+                hold: if gaming { 0 } else { 3 },
+                max_window: self.window_ceiling(),
+            }),
             ..KcpConfig::default()
         }
     }
@@ -600,16 +671,67 @@ struct FecEncoder {
     shards: Vec<Vec<u8>>,
     /// Extra parity rows to add to each group from now on (0..=3; adaptive FEC sets it).
     extra: usize,
+    /// New groups get no parity of their own, only a share of a wide one (`parity_span`).
+    /// How many such groups share it; 0 = every group has its own.
+    saving: usize,
+    /// The same for the open group, decided at its first packet.
+    bare: bool,
+    /// The open group holds something besides bare acknowledgements.
+    worth_repair: bool,
+    /// Sum of the data shards of the bare groups that wait for their wide parity, how many groups
+    /// those are, and the sequence number of the last one's parity.
+    wide: Vec<u8>,
+    wide_groups: usize,
+    wide_at: u32,
+    wide_conversation: Vec<u8>,
+}
+/// Whether a KCP packet holds nothing but acknowledgements. The next one says the same again, so
+/// losing one is no harm.
+fn only_acknowledges(packet: &[u8]) -> bool {
+    const HEADER: usize = 24;
+    const ACK: u8 = 82;
+    !packet.is_empty() && packet.len().is_multiple_of(HEADER) && packet.chunks(HEADER).all(|segment| segment[4] == ACK)
 }
 impl FecEncoder {
     fn encode(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut output = Vec::with_capacity(2);
+        if self.shards.is_empty() {
+            self.bare = self.saving > 0;
+            self.worth_repair = false;
+            if !self.bare {
+                output.extend(self.take_wide());
+            }
+        }
+        self.worth_repair |= !only_acknowledges(data);
         let size = (data.len() + 2) as u16;
         let mut shard = Vec::with_capacity(data.len() + 2);
         shard.extend(size.to_le_bytes());
         shard.extend_from_slice(data);
-        let mut output = vec![self.envelope(TYPE_DATA, &shard)];
+        output.push(self.envelope(if self.bare { TYPE_DATA_BARE } else { TYPE_DATA }, &shard));
         self.shards.push(shard);
-        if self.shards.len() == DATA {
+        if self.shards.len() == DATA && self.bare {
+            for shard in &self.shards {
+                if self.wide.len() < shard.len() {
+                    self.wide.resize(shard.len(), 0);
+                }
+                for (sum, byte) in self.wide.iter_mut().zip(shard) {
+                    *sum ^= byte;
+                }
+            }
+            self.wide_groups += 1;
+            self.wide_conversation = self.shards[0].get(2..6).unwrap_or_default().to_vec();
+            // The parity's own number stays unused unless the wide parity takes it.
+            self.wide_at = self.next;
+            self.next += 1;
+            if self.next == PAWS {
+                self.next = 0;
+            }
+            // The numbers of the covered groups must follow each other.
+            if self.wide_groups >= self.saving.clamp(1, WIDE_GROUPS) || self.next == 0 {
+                output.extend(self.take_wide());
+            }
+            self.shards.clear();
+        } else if self.shards.len() == DATA {
             let base = self.next - DATA as u32;
             let extra = self.extra_parities(base);
             output.push(self.envelope(TYPE_PARITY, &self.parity(0)));
@@ -617,6 +739,28 @@ impl FecEncoder {
             self.shards.clear();
         }
         output
+    }
+    /// The wide parity of the bare groups that wait for one.
+    fn take_wide(&mut self) -> Option<Vec<u8>> {
+        if self.wide_groups == 0 {
+            return None;
+        }
+        let mut sum = std::mem::take(&mut self.wide);
+        let groups = std::mem::take(&mut self.wide_groups);
+        if self.wide_conversation.len() != 4 || sum.len() < 6 {
+            return None;
+        }
+        // The conversation where a data shard has it, as in a partial parity.
+        sum[2..6].copy_from_slice(&self.wide_conversation);
+        let mut packet = Vec::with_capacity(sum.len() + 6);
+        packet.extend(self.wide_at.to_le_bytes());
+        packet.extend([KIND_WIDE, groups as u8]);
+        packet.extend_from_slice(&sum);
+        Some(packet)
+    }
+    /// Whether packets wait that a parity should cover once nothing more follows.
+    fn unprotected(&self) -> bool {
+        self.wide_groups > 0 || !self.shards.is_empty() && self.worth_repair
     }
     /// The parity of the group's shards for parity row `row`.
     fn parity(&self, row: usize) -> Vec<u8> {
@@ -652,10 +796,12 @@ impl FecEncoder {
     /// parities), or nothing when there are none. The next data packet starts a new group (the
     /// unused slots are skipped).
     fn flush(&mut self) -> Vec<Vec<u8>> {
+        let wide = self.take_wide();
         let count = self.shards.len();
         // Every KCP packet has its 24-byte header; the conversation is at shard bytes 2..6.
-        if count == 0 || self.shards[0].len() < 6 {
-            return Vec::new();
+        // Lone acknowledgements wait for company: the group stays open.
+        if count == 0 || self.shards[0].len() < 6 || !self.worth_repair {
+            return wide.into_iter().collect();
         }
         let mut parity = self.parity(0);
         // A full row of coefficients sums to one, so a full group's parity carries the
@@ -668,7 +814,8 @@ impl FecEncoder {
         packet.extend((base + DATA as u32).to_le_bytes());
         packet.extend([KIND_PARTIAL, count as u8]);
         packet.extend_from_slice(&parity);
-        let mut output = vec![packet];
+        let mut output: Vec<Vec<u8>> = wide.into_iter().collect();
+        output.push(packet);
         output.extend(self.extra_parities(base));
         // A group never crosses PAWS (a multiple of SHARDS), so `base + SHARDS` is at most PAWS.
         self.next = base + SHARDS;
@@ -702,6 +849,10 @@ struct FecGroup {
     /// How many data shards the parities cover: 10, or fewer for a partial group; `None` until
     /// a parity said so.
     covered: Option<usize>,
+    /// The sender gave this group no parity of its own.
+    bare: bool,
+    /// The wide parity numbered in this group: how many groups it covers, and its bytes.
+    wide: Option<(usize, Vec<u8>)>,
 }
 impl FecGroup {
     fn new(id: u32) -> Self {
@@ -712,6 +863,8 @@ impl FecGroup {
             delivered: [false; 10],
             arrived: 0,
             covered: None,
+            bare: false,
+            wide: None,
         }
     }
     /// How many of this group's data shards and own parity were lost on the way, as far as the
@@ -722,13 +875,17 @@ impl FecGroup {
             (0..DATA).rev().find(|&slot| self.arrived & 1 << slot != 0).map_or(0, |slot| slot + 1)
         });
         let data = (0..covered).filter(|&slot| self.arrived & 1 << slot == 0).count();
-        data + usize::from(self.arrived & 1 << DATA == 0)
+        data + usize::from(!self.bare && self.arrived & 1 << DATA == 0)
     }
 }
 /// What an envelope is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Envelope {
     Data,
+    /// Data of a group without a parity of its own.
+    Bare,
+    /// The parity of this many whole groups, the last of them the one it is numbered in.
+    Wide(usize),
     /// The group's own parity, covering its first `n` data shards.
     Parity(usize),
     /// Extra parity row `row` (1..=3), covering the first `covered` data shards.
@@ -745,6 +902,10 @@ fn envelope_kind(seq: u32, kind: u16) -> Option<Envelope> {
         None
     } else if slot < DATA && kind == TYPE_DATA {
         Some(Envelope::Data)
+    } else if slot < DATA && kind == TYPE_DATA_BARE {
+        Some(Envelope::Bare)
+    } else if slot == DATA && low == KIND_WIDE && (1..=WIDE_GROUPS).contains(&usize::from(high)) {
+        Some(Envelope::Wide(usize::from(high)))
     } else if slot == DATA && kind == TYPE_PARITY {
         Some(Envelope::Parity(DATA))
     } else if slot == DATA && low == KIND_PARTIAL && (1..DATA).contains(&usize::from(high)) {
@@ -776,7 +937,7 @@ impl LossCounts {
 fn report_packet(conversation: u32, counts: &LossCounts) -> Vec<u8> {
     let mut packet = Vec::with_capacity(REPORT_LEN);
     packet.extend(0u32.to_le_bytes());
-    packet.extend([KIND_REPORT, REPORT_VERSION, 0, 0]);
+    packet.extend([KIND_REPORT, REPORT_VERSION, FEATURE_WIDE, 0]);
     packet.extend(conversation.to_le_bytes());
     packet.extend(counts.groups().to_le_bytes());
     for count in counts.0 {
@@ -785,14 +946,15 @@ fn report_packet(conversation: u32, counts: &LossCounts) -> Vec<u8> {
     packet
 }
 
-/// The loss counts in a report packet (already matched to its conversation).
-fn read_report(packet: &[u8]) -> Option<LossCounts> {
+/// The loss counts in a report packet (already matched to its conversation), and whether its sender
+/// repairs with wide parities.
+fn read_report(packet: &[u8]) -> Option<(LossCounts, bool)> {
     if packet.len() < REPORT_LEN {
         return None;
     }
     let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
     let counts = LossCounts(std::array::from_fn(|index| word(16 + 4 * index)));
-    (counts.groups() == word(12)).then_some(counts)
+    (counts.groups() == word(12)).then_some((counts, packet[6] & FEATURE_WIDE != 0))
 }
 
 #[derive(Default)]
@@ -822,9 +984,9 @@ impl FecDecoder {
         };
         match envelope {
             Envelope::Report => return vec![],
-            Envelope::Data if shard_payload(&packet[6..]).is_none() => return vec![],
+            Envelope::Data | Envelope::Bare if shard_payload(&packet[6..]).is_none() => return vec![],
             Envelope::Parity(covered) if covered < DATA && packet.len() < 12 => return vec![],
-            Envelope::Extra { .. } if packet.len() < 12 => return vec![],
+            Envelope::Extra { .. } | Envelope::Wide(_) if packet.len() < 12 => return vec![],
             _ => {}
         }
         let id = seq / SHARDS;
@@ -839,6 +1001,22 @@ impl FecDecoder {
             self.groups.push_back(FecGroup::new(id));
             self.groups.len() - 1
         };
+        if let Envelope::Wide(groups) = envelope {
+            if self.groups[index].wide.is_some() {
+                return vec![];
+            }
+            self.groups[index].wide = Some((groups, packet[6..].to_vec()));
+            // Whole groups, whatever of them arrived.
+            for group in &mut self.groups {
+                if group.id <= id && id - group.id < groups as u32 {
+                    group.bare = true;
+                    group.covered = Some(DATA);
+                }
+            }
+            let mut output = Vec::new();
+            self.repair_wide(id, &mut output);
+            return output;
+        }
         let group = &mut self.groups[index];
         let place = match envelope {
             Envelope::Extra { row, .. } => &mut group.extra[row - 1],
@@ -866,7 +1044,8 @@ impl FecDecoder {
             group.arrived |= 1 << slot;
         }
         let mut output = Vec::new();
-        if slot < DATA && envelope == Envelope::Data {
+        if matches!(envelope, Envelope::Data | Envelope::Bare) {
+            group.bare = envelope == Envelope::Bare;
             output.push(
                 shard_payload(group.shards[slot].as_ref().unwrap())
                     .unwrap()
@@ -875,7 +1054,51 @@ impl FecDecoder {
             group.delivered[slot] = true;
         }
         repair(group, &mut output);
+        if group.bare {
+            // A packet that arrives after its wide parity may leave just one missing.
+            for last in id..id + WIDE_GROUPS as u32 {
+                self.repair_wide(last, &mut output);
+            }
+        }
         output
+    }
+    /// Repairs the one data shard missing among the groups of the wide parity numbered in group
+    /// `last`, if there is such a parity and just one is missing.
+    fn repair_wide(&mut self, last: u32, output: &mut Vec<Vec<u8>>) {
+        let Some((count, parity)) = self.groups.iter().find(|group| group.id == last).and_then(|group| group.wide.as_ref()) else {
+            return;
+        };
+        let covered = |id: u32| id <= last && last - id < *count as u32;
+        let (mut present, mut missing) = (0, None);
+        for (index, group) in self.groups.iter().enumerate().filter(|(_, group)| covered(group.id)) {
+            present += 1;
+            for slot in (0..DATA).filter(|&slot| group.shards[slot].is_none()) {
+                if missing.replace((index, slot)).is_some() {
+                    return;
+                }
+            }
+        }
+        // A group nothing arrived of is not here at all.
+        let (true, Some((index, slot))) = (present == *count, missing) else {
+            return;
+        };
+        let mut recovered = parity.clone();
+        for shard in self.groups.iter().filter(|group| covered(group.id)).flat_map(|group| group.shards[..DATA].iter().flatten()) {
+            if shard.len() > recovered.len() {
+                return;
+            }
+            for (sum, byte) in recovered.iter_mut().zip(shard) {
+                *sum ^= byte;
+            }
+        }
+        // Every shard of a session has the same conversation there, and so has the parity.
+        recovered[2..6].copy_from_slice(&parity[2..6]);
+        if let Some(payload) = shard_payload(&recovered) {
+            output.push(payload.to_vec());
+            let group = &mut self.groups[index];
+            group.delivered[slot] = true;
+            group.shards[slot] = Some(recovered);
+        }
     }
     /// The losses counted since the last call, and starts counting again.
     fn take_losses(&mut self) -> LossCounts {
@@ -993,12 +1216,12 @@ fn fec_conversation(packet: &[u8], mtu: usize) -> Option<u32> {
     let seq = u32::from_le_bytes(packet[..4].try_into().ok()?);
     let kind = u16::from_le_bytes(packet[4..6].try_into().ok()?);
     let envelope = envelope_kind(seq, kind)?;
-    if envelope == Envelope::Data && shard_payload(&packet[6..])?.len() < 24 {
+    if matches!(envelope, Envelope::Data | Envelope::Bare) && shard_payload(&packet[6..])?.len() < 24 {
         return None;
     }
     // All KCP packets in a FEC group share a conversation. The parity row
     // sums to one in GF(256), so these four bytes are preserved in parity;
-    // a partial or extra parity and a report carry them as they are.
+    // a partial, extra or wide parity and a report carry them as they are.
     let conversation = u32::from_le_bytes(packet[8..12].try_into().ok()?);
     (conversation != 0).then_some(conversation)
 }
@@ -1175,9 +1398,14 @@ struct ParityControl {
     state: Mutex<ParityState>,
     /// The extra parity rows in use now, for the encoder.
     extra: AtomicUsize,
+    /// Whether this end may save parity (`FecOptions::shared_groups`: how many groups share), and whether it does now.
+    may_save: usize,
+    saving: AtomicBool,
 }
 #[derive(Default)]
 struct ParityState {
+    /// Reports in a row without real losses.
+    clean: u32,
     /// Recent reports, each older one counting a fifth less.
     recent: [f64; 5],
     /// Reports in a row that would take fewer extra parities than are in use.
@@ -1197,12 +1425,52 @@ const CALM_REPORTS: u32 = 10;
 /// losses come in bursts (3.8% of groups lost three or more), aiming to repair nearly every group
 /// took three extra parities: 26% more packets for no more speed.
 const WORTH_A_PARITY: f64 = 0.03;
+/// `parity_span` starts after this many reports in a row with at most `CLEAN_LOSS` of the packets
+/// lost, and ends with the first report above `REAL_LOSS`. At 0.3% one group of forty in 150 loses
+/// two packets, which a wide parity cannot repair.
+const CLEAN_REPORTS: u32 = 5;
+const CLEAN_LOSS: f64 = 0.001;
+const REAL_LOSS: f64 = 0.003;
+/// The share of packets lost in groups with these loss counts.
+fn lost_share(counts: &[f64; 5]) -> f64 {
+    let groups: f64 = counts.iter().sum();
+    let lost: f64 = counts.iter().enumerate().map(|(losses, groups)| losses as f64 * groups).sum();
+    if groups > 0.0 { lost / (groups * f64::from(SHARDS)) } else { 0.0 }
+}
 impl ParityControl {
-    fn new(parity_max: u8) -> Self {
+    fn new(parity_max: u8, may_save: usize) -> Self {
         Self {
             most: usize::from(parity_max.saturating_sub(1)).min(MAX_EXTRA),
             state: Mutex::new(ParityState::default()),
             extra: AtomicUsize::new(0),
+            may_save,
+            saving: AtomicBool::new(false),
+        }
+    }
+    /// How many new groups share a parity (0 = each has its own): only while reports keep coming.
+    fn saving(&self) -> usize {
+        if !self.saving.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.heard.is_some_and(|heard| heard.elapsed() <= REPORT_SILENCE) { self.may_save } else { 0 }
+    }
+    /// Starts or ends saving parity. `wide`: the peer repairs with wide parities.
+    fn judge_saving(&self, state: &mut ParityState, counts: &LossCounts, wide: bool) {
+        let now = lost_share(&counts.0.map(f64::from));
+        let recent = lost_share(&state.recent);
+        // One lost packet in a second of light traffic is a large share and says little.
+        let real = recent > REAL_LOSS || now > REAL_LOSS && counts.groups() >= 40;
+        state.clean = if real || recent > CLEAN_LOSS { 0 } else { state.clean.saturating_add(1) };
+        let saving = self.saving.load(Ordering::Relaxed);
+        let next = self.may_save > 1 && wide && !real && (saving || state.clean >= CLEAN_REPORTS);
+        if next != saving {
+            self.saving.store(next, Ordering::Relaxed);
+            tracing::info!(
+                lost = format!("{:.2}%", 100.0 * recent.max(now)),
+                "fec: {}",
+                if next { "nothing is being lost; fewer repair packets from now on" } else { "losses reported; one repair packet per 10 again" }
+            );
         }
     }
     /// Extra parity rows for the next group: none until a report was heard recently.
@@ -1213,17 +1481,18 @@ impl ParityControl {
         }
         self.extra.load(Ordering::Relaxed)
     }
-    fn on_report(&self, counts: &LossCounts) {
+    fn on_report(&self, counts: &LossCounts, wide: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.heard = Some(Instant::now());
-        if counts.groups() == 0 || self.most == 0 {
+        if counts.groups() == 0 {
             return;
         }
         for (recent, &count) in state.recent.iter_mut().zip(&counts.0) {
             *recent = *recent * 0.8 + f64::from(count);
         }
+        self.judge_saving(&mut state, counts, wide);
         let total: f64 = state.recent.iter().sum();
-        if total < 20.0 {
+        if total < 20.0 || self.most == 0 {
             return;
         }
         // One parity at a time, while the next one would repair enough groups: going from `n` to
@@ -1291,7 +1560,7 @@ pub fn set_udp_buffers(socket: &UdpSocket, bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Where a fec-udp listener at `address` listens for knocks.
+/// The secondary knock address used by older FEC-UDP peers.
 pub fn knock_address(address: SocketAddr) -> SocketAddr {
     let port = if address.port() <= 55_535 {
         address.port() + 10_000
@@ -1307,15 +1576,11 @@ async fn resolve(addr: &str) -> Result<SocketAddr> {
         .next()
         .context("fec peer has no address")
 }
-async fn knock(peer: SocketAddr, total: Duration, local: Option<&str>) -> Result<()> {
-    let socket = crate::carrier::udp_for_peer(peer, local).await?;
-    socket.connect(knock_address(peer)).await?;
-    let attempt = (total / 3).clamp(Duration::from_millis(500), Duration::from_secs(3));
+async fn knock_on(socket: &UdpSocket, attempt: Duration) -> Result<()> {
     for index in 0..3 {
         socket.send(b"P").await?;
         let mut response = [0; 32];
-        if let Ok(Ok(size)) = timeout(attempt, socket.recv(&mut response)).await
-            && size > 0
+        if let Ok(Ok(1)) = timeout(attempt, socket.recv(&mut response)).await
             && response[0] == b'A'
         {
             return Ok(());
@@ -1324,7 +1589,39 @@ async fn knock(peer: SocketAddr, total: Duration, local: Option<&str>) -> Result
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    anyhow::bail!("fec-udp knock timed out")
+    anyhow::bail!("no knock acknowledgement")
+}
+
+async fn knock(data: &UdpSocket, peer: SocketAddr, total: Duration, local: Option<&str>) -> Result<()> {
+    let attempt = (total / 3).clamp(Duration::from_millis(500), Duration::from_secs(3));
+    // Use the actual data socket so the knock follows the same NAT mapping.
+    // Older servers only answer on the secondary port. Overlap the retries
+    // and let either succeed even if the other receives an ICMP error.
+    let secondary = knock_address(peer);
+    let legacy = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let socket = crate::carrier::udp_for_peer(secondary, local).await?;
+        socket.connect(secondary).await?;
+        knock_on(&socket, attempt).await
+    };
+    tokio::select! {
+        Ok(()) = knock_on(data, attempt) => Ok(()),
+        Ok(()) = legacy => Ok(()),
+        else => anyhow::bail!(
+            "fec-udp knock failed on UDP ports {} and {}. Check the tunnel port and update both peers if the secondary port is blocked",
+            peer.port(), secondary.port()
+        ),
+    }
+}
+
+fn admit_knock(knocks: &mut HashMap<IpAddr, Instant>, ip: IpAddr, limit: usize) {
+    // Keep a full table from locking out new clients.
+    if knocks.len() >= limit && !knocks.contains_key(&ip)
+        && let Some(oldest) = knocks.iter().min_by_key(|(_, time)| **time).map(|(ip, _)| *ip)
+    {
+        knocks.remove(&oldest);
+    }
+    knocks.insert(ip, Instant::now());
 }
 
 struct TaskGuard(JoinHandle<()>);
@@ -1657,11 +1954,12 @@ async fn flush_partial_groups(
             tokio::time::sleep(delay).await;
             let parities = {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.batches != seen && !state.encoder.shards.is_empty() {
+                if state.batches != seen && state.encoder.unprotected() {
                     // Still sending: the group may fill up by itself.
                     continue;
                 }
                 state.encoder.extra = control.extra();
+                state.encoder.saving = control.saving();
                 state.encoder.flush()
             };
             for parity in parities {
@@ -1683,6 +1981,7 @@ impl PacketSink for FecSink {
         } = &mut *state;
         *batches += 1;
         encoder.extra = self.control.extra();
+        encoder.saving = self.control.saving();
         let now = Instant::now();
         for packet in packets.iter() {
             let packet = &packet[..packet.len().min(self.mtu)];
@@ -1701,7 +2000,7 @@ impl PacketSink for FecSink {
             }
         }
         if let Some(partial) = &self.partial
-            && !encoder.shards.is_empty()
+            && encoder.unprotected()
         {
             partial.notify_one();
         }
@@ -1772,6 +2071,7 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
         options.profile = FecProfile::Gaming;
     }
     let lanes = path.transport == Transport::Parallax;
+    options.over_udp = !raw && !lanes;
     let hopping = !raw && !lanes && options.hopping.enabled;
     let look = if raw || lanes { crate::udp_look::Look::None } else { options.lookalike };
     if lanes || hopping || !look.is_none() {
@@ -1788,14 +2088,6 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
     } else {
         resolve(&path.addr).await?
     };
-    if !raw && options.knock {
-        knock(
-            peer,
-            Duration::from_millis(options.knock_timeout_ms),
-            path.local_address.as_deref(),
-        )
-        .await?;
-    }
     let mut mtu = options.envelope_mtu(raw);
     let (network, peer) = if raw {
         (raw_network(path.raw.as_ref(), false, mtu, options.initial_buffer()).await?, peer)
@@ -1818,6 +2110,10 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
     } else {
         let socket = crate::carrier::udp_for_peer(peer, path.local_address.as_deref()).await?;
         socket.connect(peer).await?;
+        if options.knock {
+            knock(&socket, peer, Duration::from_millis(options.knock_timeout_ms),
+                path.local_address.as_deref()).await?;
+        }
         if look.is_none() {
             (NetworkSocket::Udp(socket), peer)
         } else {
@@ -1847,7 +2143,7 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
             .unwrap_or_else(|e| e.into_inner())
             .insert(0, stats.clone());
     }
-    let control = Arc::new(ParityControl::new(options.parity_max));
+    let control = Arc::new(ParityControl::new(options.parity_max, options.shared_groups()));
     let mut sink = FecSink::new(
         outside.clone(),
         peer,
@@ -1931,8 +2227,8 @@ async fn connect_with(path: &ClientPath, mut options: FecOptions) -> Result<BoxI
                     continue;
                 }
                 if is_report(packet) {
-                    if let Some(counts) = read_report(packet) {
-                        control.on_report(&counts);
+                    if let Some((counts, wide)) = read_report(packet) {
+                        control.on_report(&counts, wide);
                     }
                     continue;
                 }
@@ -2022,6 +2318,7 @@ impl FecListener {
             options.profile = FecProfile::Gaming;
         }
         let lanes = settings.transport == Transport::Parallax;
+        options.over_udp = !raw && !lanes;
         let hopping = !raw && !lanes && options.hopping.enabled;
         let look = if raw || lanes { crate::udp_look::Look::None } else { options.lookalike };
         if raw || lanes || hopping || !look.is_none() {
@@ -2072,11 +2369,15 @@ impl FecListener {
         outside.set_socket_buffer_bytes(options.initial_buffer())?;
         let address = outside.local_addr()?;
         let knock_socket = if options.knock {
-            Some(
-                UdpSocket::bind(knock_address(address))
-                    .await
-                    .context("bind fec-udp knock listener")?,
-            )
+            let secondary = knock_address(address);
+            match UdpSocket::bind(secondary).await {
+                Ok(socket) => Some(socket),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    tracing::warn!(%secondary, "secondary FEC-UDP port busy, only peers supporting a knock on the tunnel port can connect");
+                    None
+                }
+                Err(error) => return Err(error).context("bind fec-udp knock listener"),
+            }
         } else {
             None
         };
@@ -2113,6 +2414,13 @@ impl FecListener {
                         for index in 0..count? {
                             let (packet,source)=received.packet(index);
                             let Some(remote)=source else {continue;};
+                            if options.knock && packet == b"P" {
+                                admit_knock(&mut knocks, remote.ip(), options.max_peers);
+                                if let Err(error) = outside.send_to(b"A", remote).await {
+                                    tracing::debug!(%error, "fec-udp knock answer not sent");
+                                }
+                                continue;
+                            }
                             if let Some((id,kind,size))=read_probe(packet) {
                                 if options.knock && !knocks.contains_key(&remote.ip()) { continue; }
                                 if kind==PROBE_ASK && packet.len()<=mtu {
@@ -2135,7 +2443,7 @@ impl FecListener {
                             let key=(remote,conversation);
                             if is_report(packet) {
                                 // Adaptive FEC: how the peer received what this server sent.
-                                if let (Some(peer),Some(counts))=(peers.get(&key),read_report(packet)) { peer.control.on_report(&counts); }
+                                if let (Some(peer),Some((counts,wide)))=(peers.get(&key),read_report(packet)) { peer.control.on_report(&counts,wide); }
                                 continue;
                             }
                             if !peers.contains_key(&key) {
@@ -2151,7 +2459,7 @@ impl FecListener {
                                 let id=next_id; next_id+=1;
                                 let measurements=tuning::Measurements::shared(&options);
                                 let activity=Arc::new(Activity::default());
-                                let control=Arc::new(ParityControl::new(options.parity_max));
+                                let control=Arc::new(ParityControl::new(options.parity_max, options.shared_groups()));
                                 // MTU discovery: send no larger than this client settled on.
                                 let peer_mtu=settled.get(&remote.ip()).filter(|(_,when)|when.elapsed()<PROBE_KEEP).map_or(mtu,|(size,_)|(*size).min(mtu));
                                 let mut peer_kcp=kcp;
@@ -2204,14 +2512,7 @@ impl FecListener {
                         None=>std::future::pending().await } }=>async {
                         let (size,remote)=read?;
                         if size==1 && knock_buffer[0]==b'P' {
-                            // A full table drops its oldest entry instead of refusing: a flood of
-                            // knocks from spoofed addresses must not lock real clients out.
-                            if knocks.len()>=options.max_peers && !knocks.contains_key(&remote.ip())
-                                && let Some(oldest)=knocks.iter().min_by_key(|(_,time)|**time).map(|(ip,_)|*ip)
-                            {
-                                knocks.remove(&oldest);
-                            }
-                            knocks.insert(remote.ip(),Instant::now());
+                            admit_knock(&mut knocks, remote.ip(), options.max_peers);
                             if let Some(socket)=&knock_socket { socket.send_to(b"A",remote).await?; }
                         }
                         Ok(())
@@ -2510,7 +2811,7 @@ mod tests {
             Arc::new(Activity::default()),
             Some(Duration::from_millis(10)),
             256,
-            Arc::new(ParityControl::new(1)),
+            Arc::new(ParityControl::new(1, 1)),
         );
         let mut batch = Outgoing::default();
         for index in 0..3 {
@@ -2546,7 +2847,7 @@ mod tests {
             Arc::new(Activity::default()),
             None,
             8,
-            Arc::new(ParityControl::new(1)),
+            Arc::new(ParityControl::new(1, 1)),
         );
         assert!(!sink.congested(), "an empty queue is not congested");
         // Fill the delayed queue directly (as a packet the socket would not take right away
@@ -2828,6 +3129,184 @@ mod adaptive_fec_tests {
         assert_eq!(fec_conversation(&misplaced, 1500), None, "not in the parity slot");
     }
 
+    /// `count` packets through a saving encoder, then the end of the burst.
+    fn saved(count: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut encoder = FecEncoder { saving: WIDE_GROUPS, ..FecEncoder::default() };
+        let sent: Vec<Vec<u8>> = (0..count).map(|index| kcp_packet(0x0403_0201, index)).collect();
+        let mut packets: Vec<Vec<u8>> = sent.iter().flat_map(|packet| encoder.encode(packet)).collect();
+        packets.extend(encoder.flush());
+        (sent, packets)
+    }
+
+    #[test]
+    fn a_wide_parity_repairs_any_single_loss_of_its_groups() {
+        // Whole spans, spans cut short, and a partial group behind one.
+        for count in [10, 20, 30, 40, 47, 80, 93] {
+            let (sent, packets) = saved(count);
+            for lost in 0..packets.len() {
+                for late in [false, true] {
+                    let mut decoder = FecDecoder::default();
+                    let mut received = Vec::new();
+                    for (index, packet) in packets.iter().enumerate() {
+                        assert_eq!(fec_conversation(packet, 1500), Some(0x0403_0201));
+                        if index != lost {
+                            received.extend(decoder.decode(packet, 1500));
+                        }
+                    }
+                    // Later than the decoder remembers, KCP drops the copy.
+                    if late && packets.len() - lost < (MAX_GROUPS - 1) * SHARDS as usize {
+                        received.extend(decoder.decode(&packets[lost], 1500));
+                    }
+                    received.sort();
+                    let mut wanted = sent.clone();
+                    wanted.sort();
+                    assert_eq!(received, wanted, "count {count}, lost {lost}, late {late}: each packet once");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_parity_before_the_data_still_repairs() {
+        let (sent, packets) = saved(40);
+        assert_eq!(packets.len(), 41, "one repair packet per forty");
+        let mut decoder = FecDecoder::default();
+        let mut received = decoder.decode(&packets[40], 1500);
+        for (index, packet) in packets[..40].iter().enumerate().rev() {
+            if index != 23 {
+                received.extend(decoder.decode(packet, 1500));
+            }
+        }
+        received.sort();
+        let mut wanted = sent;
+        wanted.sort();
+        assert_eq!(received, wanted);
+    }
+
+    #[test]
+    fn a_wide_parity_never_invents_a_packet() {
+        let (sent, packets) = saved(40);
+        for (first, second) in [(0, 1), (3, 17), (9, 10), (0, 39)] {
+            let mut decoder = FecDecoder::default();
+            let received: Vec<Vec<u8>> =
+                packets.iter().enumerate().filter(|(index, _)| ![first, second].contains(index)).flat_map(|(_, packet)| decoder.decode(packet, 1500)).collect();
+            assert_eq!(received.len(), 38);
+            assert!(received.iter().all(|packet| sent.contains(packet)));
+        }
+        // A whole group is gone: the receiver has never heard of it.
+        let mut decoder = FecDecoder::default();
+        let received = packets.iter().enumerate().filter(|(index, _)| !(10..20).contains(index)).flat_map(|(_, packet)| decoder.decode(packet, 1500)).count();
+        assert_eq!(received, 30);
+    }
+
+    #[test]
+    fn saving_parity_starts_and_ends_between_groups() {
+        let mut encoder = FecEncoder::default();
+        let mut decoder = FecDecoder::default();
+        let mut received = 0;
+        for index in 0..400 {
+            encoder.saving = [0, 4, 2][(index / 7) % 3];
+            for (position, packet) in encoder.encode(&kcp_packet(5, index)).iter().enumerate() {
+                // One loss in every 97 packets: always repaired.
+                if index % 97 == 50 && position == 0 {
+                    continue;
+                }
+                received += decoder.decode(packet, 1500).len();
+            }
+        }
+        for packet in encoder.flush() {
+            received += decoder.decode(&packet, 1500).len();
+        }
+        assert_eq!(received, 400);
+        // Bare groups are not counted as if their parity had been lost.
+        let counts = decoder.take_losses();
+        assert!(counts.0[1] <= 5 && counts.0[2..] == [0, 0, 0], "{counts:?}");
+    }
+
+    #[test]
+    fn the_numbers_of_a_wide_parity_survive_the_wrap() {
+        let mut encoder = FecEncoder { saving: WIDE_GROUPS, next: PAWS - 2 * SHARDS, ..FecEncoder::default() };
+        let mut decoder = FecDecoder::default();
+        let mut received = 0;
+        for index in 0..60 {
+            for (position, packet) in encoder.encode(&kcp_packet(5, index)).iter().enumerate() {
+                if [13, 33].contains(&index) && position == 0 {
+                    continue;
+                }
+                assert!(u32::from_le_bytes(packet[..4].try_into().unwrap()) < PAWS);
+                received += decoder.decode(packet, 1500).len();
+            }
+        }
+        assert_eq!(received, 60);
+    }
+
+    #[test]
+    fn wide_parities_with_wrong_numbers_are_ignored() {
+        let (_, packets) = saved(40);
+        let wide = packets.last().unwrap();
+        for high in [0, WIDE_GROUPS as u8 + 1, 0xff] {
+            let mut bad = wide.clone();
+            bad[5] = high;
+            assert_eq!(fec_conversation(&bad, 1500), None);
+            assert!(FecDecoder::default().decode(&bad, 1500).is_empty());
+        }
+        // Shorter than the shards it claims to cover: no repair, no panic.
+        let mut decoder = FecDecoder::default();
+        for packet in &packets[1..40] {
+            decoder.decode(packet, 1500);
+        }
+        assert!(decoder.decode(&wide[..14], 1500).is_empty());
+    }
+
+    #[test]
+    fn lone_acknowledgements_get_no_parity() {
+        let mut ack = vec![0u8; 48];
+        for segment in ack.chunks_mut(24) {
+            segment[..4].copy_from_slice(&7u32.to_le_bytes());
+            segment[4] = 82;
+        }
+        assert!(only_acknowledges(&ack));
+        assert!(!only_acknowledges(&kcp_packet(7, 3)));
+        let mut encoder = FecEncoder::default();
+        assert_eq!(encoder.encode(&ack).len(), 1);
+        assert!(!encoder.unprotected());
+        assert!(encoder.flush().is_empty());
+        // Data that joins them is protected, and the acknowledgements with it.
+        encoder.encode(&kcp_packet(7, 1));
+        assert!(encoder.unprotected());
+        assert_eq!(encoder.flush().len(), 1);
+    }
+
+    #[test]
+    fn parity_is_saved_only_while_nothing_is_lost() {
+        let clean = LossCounts([100, 0, 0, 0, 0]);
+        let control = ParityControl::new(4, 4);
+        for _ in 0..CLEAN_REPORTS * 3 {
+            control.on_report(&clean, false);
+        }
+        assert_eq!(control.saving(), 0, "the peer does not know wide parities");
+        for _ in 0..CLEAN_REPORTS {
+            control.on_report(&clean, true);
+        }
+        assert_eq!(control.saving(), 4);
+        // A single lost packet in light traffic changes nothing; real losses do at once.
+        control.on_report(&LossCounts([4, 1, 0, 0, 0]), true);
+        assert_eq!(control.saving(), 4);
+        control.on_report(&LossCounts([80, 20, 0, 0, 0]), true);
+        assert_eq!(control.saving(), 0);
+        control.on_report(&clean, true);
+        assert_eq!(control.saving(), 0, "not back after one good second");
+        for _ in 0..60 {
+            control.on_report(&clean, true);
+        }
+        assert_eq!(control.saving(), 4);
+        let never = ParityControl::new(4, 1);
+        for _ in 0..60 {
+            never.on_report(&clean, true);
+        }
+        assert_eq!(never.saving(), 0);
+    }
+
     #[test]
     fn a_report_carries_the_loss_counts_and_its_conversation() {
         let counts = LossCounts([90, 6, 3, 1, 0]);
@@ -2835,7 +3314,10 @@ mod adaptive_fec_tests {
         assert_eq!(packet.len(), REPORT_LEN);
         assert!(is_report(&packet));
         assert_eq!(fec_conversation(&packet, 1500), Some(0x1234_5678));
-        assert_eq!(read_report(&packet), Some(counts));
+        assert_eq!(read_report(&packet), Some((counts, true)));
+        let mut older = packet.clone();
+        older[6] = 0;
+        assert_eq!(read_report(&older), Some((counts, false)), "a version without wide parities");
         assert!(FecDecoder::default().decode(&packet, 1500).is_empty(), "never handed to KCP");
         let mut wrong = packet.clone();
         wrong[12] ^= 1;
@@ -2874,34 +3356,34 @@ mod adaptive_fec_tests {
 
     #[test]
     fn extra_parity_follows_the_reports() {
-        let control = ParityControl::new(4);
+        let control = ParityControl::new(4, 1);
         assert_eq!(control.extra(), 0, "nothing before the peer reports");
         let clean = LossCounts([100, 0, 0, 0, 0]);
-        control.on_report(&clean);
+        control.on_report(&clean, false);
         assert_eq!(control.extra(), 0, "a clean link needs none");
         // A tenth of the groups lose two shards: one extra parity repairs them.
-        control.on_report(&LossCounts([80, 10, 10, 0, 0]));
+        control.on_report(&LossCounts([80, 10, 10, 0, 0]), false);
         assert_eq!(control.extra(), 1);
         // Losses of three in a group too: two.
-        control.on_report(&LossCounts([60, 20, 10, 10, 0]));
+        control.on_report(&LossCounts([60, 20, 10, 10, 0]), false);
         assert_eq!(control.extra(), 2);
         // Clean again: one less only after ten calm reports in a row.
         for _ in 0..CALM_REPORTS * 3 {
-            control.on_report(&clean);
+            control.on_report(&clean, false);
         }
         assert!(control.extra() < 2);
         for _ in 0..CALM_REPORTS * 20 {
-            control.on_report(&clean);
+            control.on_report(&clean, false);
         }
         assert_eq!(control.extra(), 0);
         // Never more than parity_max allows.
-        let limited = ParityControl::new(2);
+        let limited = ParityControl::new(2, 1);
         for _ in 0..5 {
-            limited.on_report(&LossCounts([10, 10, 30, 30, 30]));
+            limited.on_report(&LossCounts([10, 10, 30, 30, 30]), false);
         }
         assert_eq!(limited.extra(), 1);
-        let off = ParityControl::new(1);
-        off.on_report(&LossCounts([10, 10, 30, 30, 30]));
+        let off = ParityControl::new(1, 1);
+        off.on_report(&LossCounts([10, 10, 30, 30, 30]), false);
         assert_eq!(off.extra(), 0);
     }
 
@@ -2916,8 +3398,8 @@ mod adaptive_fec_tests {
             state ^= state << 17;
             state % 1000 < 30
         };
-        let control = ParityControl::new(4);
-        control.on_report(&LossCounts::default());
+        let control = ParityControl::new(4, 1);
+        control.on_report(&LossCounts::default(), false);
         let mut encoder = FecEncoder::default();
         let mut decoder = FecDecoder::default();
         let mut histogram = LossCounts::default();
@@ -2934,7 +3416,7 @@ mod adaptive_fec_tests {
             for (total, count) in histogram.0.iter_mut().zip(counts.0) {
                 *total += count;
             }
-            control.on_report(&counts);
+            control.on_report(&counts, false);
             let _ = round;
         }
         let groups = f64::from(histogram.groups());
@@ -2946,9 +3428,9 @@ mod adaptive_fec_tests {
 
     #[tokio::test(start_paused = true)]
     async fn extra_parity_stops_when_reports_stop() {
-        let control = ParityControl::new(4);
+        let control = ParityControl::new(4, 1);
         for _ in 0..3 {
-            control.on_report(&LossCounts([50, 25, 25, 0, 0]));
+            control.on_report(&LossCounts([50, 25, 25, 0, 0]), false);
         }
         assert_eq!(control.extra(), 1);
         tokio::time::advance(REPORT_SILENCE + Duration::from_secs(1)).await;

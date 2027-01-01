@@ -21,22 +21,22 @@ say which version each one runs (the command line exits with code 1). Servers be
 note the difference in their log and stop when the newer side leaves.
 
 The code holds a key made for this check only; it is not a tunnel key and is thrown away at the end.
-The terminal checker tries TCP first. If the handshake stalls, it also tries TLS over TCP
-with a certificate pinned to this check, then KCP over UDP on the same **control port** (47100 by default). Both servers listen and dial, so a connection
-in either direction is sufficient. An open TCP port alone does not prove that the encrypted
-handshake can finish.
+Both servers listen and dial. The terminal and dashboard checkers race TCP, pinned
+TLS and KCP on the **control port** (47100 by default) with the
+[alternate ports](dashboard.md#alternate-ports). Each server runs up to five outgoing
+attempts at a time. The dashboard checker also tries the existing agent channel after
+both agents receive their start commands. The terminal checker runs independently.
 
-If those methods stall or the primary port is busy, the checker starts temporary
-listeners on the [alternate ports](dashboard.md#alternate-ports) and tries each carrier
-in both directions. Each attempt still has to authenticate. The initial search lasts up to
-ten minutes. A lost connection gets up to one minute to reconnect. The selected test
-transports, directions and measurement ports are independent of this search.
+After authentication and version checks, the peers exchange two encrypted pings
+in each direction. The Iran side selects a validated connection and the foreign side
+confirms that same connection. A broken path is skipped for 12 seconds during repair.
+The opposite direction remains eligible. A process remembers its last direct dialing
+choice for the same peer and port. A new terminal process starts with the default order.
 
-Dashboard checks first coordinate over the existing agent connections. This works even if neither
-server can reach the other's control port. The check key and version are still verified between
-the two endpoints. Only control messages and results travel through the dashboard. Measurements
-always use a direct test tunnel. If the dashboard channel fails, the checker tries the direct
-control methods. Update the dashboard and both agents to use this feature.
+The initial wait for a peer lasts up to ten minutes. A lost connection gets up to one
+minute to reconnect. The dashboard carries only coordination and results. Measurements
+always use direct temporary tunnels on the selected test ports. A control failure before
+testing provides no verdict about those transports.
 
 ### Find and tune
 
@@ -122,7 +122,9 @@ starts. Custom lets you choose:
   and 2095: the ports Cloudflare proxies, which filters treat as ordinary web traffic. The others
   use a free random port per case. Some filters block by port, so you can enter the port you plan
   to use instead. The port each case used is shown next to its transport. The control port is also
-  yours to choose.
+  yours to choose. When you select a fixed port, the checker waits for the previous test
+  to release it and briefly retries a busy port. If the port stays busy, the result is
+  **not possible here**. The note identifies the server and the affected port.
 - **Slow below**: a working transport under this many Mbit/s (the slower direction) is called slow.
 - **What matters most** (ranking): stability, speed, hiding (looks like ordinary web traffic), or a
   lossy path (error correction first). Ranking by speed turns the download and upload tests on when
@@ -152,7 +154,7 @@ an IPv6 result makes it on the IPv6 address.
 
 ## When the servers cannot reach each other
 
-The two servers coordinate a check over a control connection (TCP port 47100 by default) before
+The two servers coordinate a check over a control connection before
 any test tunnel starts. While one waits for the other, it looks at the path every 45 seconds (ping
 and TCP on 22, 80, 443, 8443 and the control port) and says why the other server has not joined:
 no path at all, a control port that gets no answer, or simply that the other side has not joined yet.
@@ -212,7 +214,7 @@ both remove the running case and reconnect for up to a minute, then run that cas
 | bulk blocked | small requests pass, transfers stall or reset |
 | download only / upload only | one direction of bulk data gets through |
 | blocked after handshake | the handshake passes, then nothing does |
-| no handshake | nothing gets through |
+| no handshake | the checker received no authenticated session traffic before the deadline |
 | not possible here | the case cannot run on these servers (the note says why: root, port in use, IPv6) |
 
 The results screen lists the best three transports for your priority (one line per transport, its
@@ -240,8 +242,10 @@ measured loss first (whole percents). The measurement adds about 3 seconds per c
 with the *UDP loss and delay* row of the measurements list, or `--no-udp` on the command line.
 
 Speeds are measured where the data arrives (download on the Iran server, upload on the foreign
-server), so data still queued on the way does not count. The handshake time is measured by the side
-that dials.
+server), so data still queued on the way does not count. The checker waits for an authenticated
+message from the peer before showing a handshake time. A local session that never receives
+one is reported as **no handshake**. The final report uses the dialing side's timing when
+available. Stability measurements count reconnects only after the new session is confirmed.
 
 Reports are saved as JSON and text in `/var/lib/eztunnel/checks/` (the newest 20) and listed under
 **Transport checker → Past checks**.

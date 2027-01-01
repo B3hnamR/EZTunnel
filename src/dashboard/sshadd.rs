@@ -51,7 +51,8 @@ pub fn user_ok(user: &str) -> bool {
 
 pub(super) const INSTALLED_JOIN: &str = concat!(
     r#"if [ "$(/usr/local/bin/eztunnel --version 2>/dev/null)" = "eztunnel "#,
-    env!("CARGO_PKG_VERSION"), r#"" ]; then"#,
+    env!("CARGO_PKG_VERSION"),
+    r#"" ] && /usr/local/bin/eztunnel agent status --help 2>&1 | grep -q -- '--watch'; then"#,
 );
 
 /// Logs in and runs the join command (with sudo when the user is not root). Returns the last

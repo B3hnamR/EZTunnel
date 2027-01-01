@@ -12,6 +12,26 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
 
+/// Keep the fast path cheap while ensuring a silent socket cannot serialize
+/// discovery. Dropping this stream cancels all unfinished attempts.
+pub(crate) const PROBES: usize = 2;
+pub(crate) const ATTEMPT: Duration = Duration::from_secs(8);
+pub(crate) fn attempts<R: Copy, T, F: FnMut(R) -> Fut, Fut: std::future::Future<Output = T>>(
+    routes: Vec<R>, mut dial: F,
+) -> impl futures_util::Stream<Item = (R, T)> {
+    use futures_util::{stream, StreamExt};
+    let start = tokio::time::Instant::now();
+    stream::iter(routes.into_iter().enumerate()).map(move |(index, route)| {
+        let attempt = dial(route);
+        async move {
+            if index != 0 {
+                tokio::time::sleep_until(start + Duration::from_millis(100 * index as u64)).await;
+            }
+            (route, attempt.await)
+        }
+    }).buffer_unordered(5)
+}
+
 pub(crate) const ROUTES: [Transport; 12] = [
     Transport::Wss,
     Transport::Kcp,
