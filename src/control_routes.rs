@@ -89,7 +89,7 @@ pub(crate) type Incoming = (BoxIo, Option<IpAddr>, Transport);
 pub(crate) struct Listeners {
     _tasks: JoinSet<()>,
     handles: Vec<(Transport, tokio::task::AbortHandle)>,
-    pub(crate) incoming: mpsc::Receiver<Incoming>,
+    incoming: mpsc::Receiver<Incoming>,
 }
 
 impl Listeners {
@@ -122,6 +122,16 @@ impl Listeners {
             incoming,
         }
     }
+    // Borrow the owner so a spawned accept loop also captures the listener tasks.
+    pub(crate) async fn accept(&mut self) -> Option<Incoming> {
+        self.incoming.recv().await
+    }
+
+    // The checker keeps the tasks in the selected link after pairing.
+    pub(crate) fn take_incoming(&mut self) -> mpsc::Receiver<Incoming> {
+        std::mem::replace(&mut self.incoming, mpsc::channel(1).1)
+    }
+
     pub(crate) fn retain(&mut self, selected: Transport) {
         for (r, handle) in &self.handles {
             if *r != selected {
@@ -226,7 +236,7 @@ mod tests {
                 let mut client = connect("127.0.0.1", base, route, Some(&key)).await?;
                 client.write_all(b"ping").await?;
                 client.flush().await?;
-                let (mut server, _, accepted) = listeners.incoming.recv().await.unwrap();
+                let (mut server, _, accepted) = listeners.accept().await.unwrap();
                 assert_eq!(route, accepted);
                 let mut buf = [0; 4];
                 server.read_exact(&mut buf).await?;

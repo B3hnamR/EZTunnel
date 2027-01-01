@@ -2733,7 +2733,7 @@ pub async fn serve(
                 );
                 let state = state.clone();
                 extra.spawn(async move {
-                    while let Some((stream, ip, _)) = listeners.incoming.recv().await {
+                    while let Some((stream, ip, _)) = listeners.accept().await {
                         let Ok(slot) = state.agent_slots.clone().try_acquire_owned() else {continue};
                         let state = state.clone();
                         tokio::spawn(async move {

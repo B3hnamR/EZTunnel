@@ -76,7 +76,7 @@ before generating another code.
 The agent remembers the working route and tries another first if the link repeatedly closes
 within a minute. Dashboard transport checks can use these connections to coordinate even when
 the direct checker control port is unavailable. Test traffic still goes between the endpoints. Every carrier uses the same encrypted agent handshake. Update the dashboard and agents
-to 0.18.1 for the complete search. A join tries the list once. A registered agent repeats
+to 0.18.2 for the complete search. A join tries the list once. A registered agent repeats
 the search with a delay between rounds.
 
 `sudo eztunnel agent status` on the other server shows whether it is connected, over which way, and

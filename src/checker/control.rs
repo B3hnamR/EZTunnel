@@ -517,7 +517,7 @@ async fn pair_as(
     let mut alternates = control_routes::Listeners::start(
         address, TunnelKey::parse(&code.key)?, &ROUTES, Duration::from_millis(3300),
     );
-    let mut incoming = std::mem::replace(&mut alternates.incoming, mpsc::channel(1).1);
+    let mut incoming = alternates.take_incoming();
     {
         let found = found.clone();
         let mine = mine.clone();

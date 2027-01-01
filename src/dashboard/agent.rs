@@ -1308,15 +1308,18 @@ mod tests {
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = tcp.local_addr()?;
         let _udp = tokio::net::UdpSocket::bind(addr).await?;
-        let mut listeners = crate::control_routes::Listeners::start(addr, fleet.enable_carriers()?,
-            &[transport], Duration::ZERO);
-        let hub = fleet.clone();
-        let server = tokio::spawn(async move {
-            while let Some((stream, _, _)) = listeners.incoming.recv().await {
-                let hub = hub.clone();
-                tokio::spawn(async move { let _ = hub.serve(stream, |_,_| {}).await; });
-            }
-        });
+        // Match dashboard startup. The setup scope ends before pairing begins.
+        let server = {
+            let mut listeners = crate::control_routes::Listeners::start(addr, fleet.enable_carriers()?,
+                &[transport], Duration::ZERO);
+            let hub = fleet.clone();
+            tokio::spawn(async move {
+                while let Some((stream, _, _)) = listeners.accept().await {
+                    let hub = hub.clone();
+                    tokio::spawn(async move { let _ = hub.serve(stream, |_,_| {}).await; });
+                }
+            })
+        };
         let text = fleet.join_code("127.0.0.1", addr.port())?.0;
         let mut code = JoinCode::decode(&text)?;
         if legacy { code.carrier = None; }

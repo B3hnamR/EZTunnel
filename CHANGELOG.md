@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.2 (2027-01-01)
+
+### Dashboard pairing and reconnection
+
+- Fixed a startup bug that closed the dashboard's 12 alternate listeners.
+  Agents can now use these paths to pair and reconnect when the primary
+  port is unreachable. Restart the dashboard after updating.
+
 ## 0.18.1 (2027-01-01)
 
 ### Dashboard pairing and reconnection
