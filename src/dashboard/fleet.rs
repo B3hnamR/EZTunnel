@@ -54,7 +54,7 @@ pub struct Registered {
 struct Connected {
     hello: Value,
     snapshot: Option<Value>,
-    seen: u64,
+    seen: Option<u64>,
     requests: mpsc::Sender<Request>,
     /// Tells the link to close (the server was removed).
     close: Option<oneshot::Sender<()>>,
@@ -108,6 +108,7 @@ pub struct Fleet {
     private: [u8; 32],
     public: [u8; 32],
     registry: Mutex<Vec<Registered>>,
+    carrier: Mutex<Option<String>>,
     tokens: Mutex<HashMap<[u8; 16], u64>>,
     live: Mutex<HashMap<String, Connected>>,
     next_request: AtomicU64,
@@ -144,11 +145,30 @@ impl Fleet {
             private: decode(&key.private)?,
             public: decode(&key.public)?,
             registry: Mutex::new(registry),
+            carrier: Mutex::new(None),
             tokens: Mutex::default(),
             live: Mutex::default(),
             next_request: AtomicU64::new(1),
             histories: Mutex::default(),
         }))
+    }
+
+    // Separate from the dashboard identity and the one-time registration token.
+    // This key only configures the outer carriers. It never authorizes an agent.
+    pub(super) fn enable_carriers(&self) -> Result<crate::tunnel_key::TunnelKey> {
+        use crate::tunnel_key::TunnelKey;
+        let path = self.dir.join("agent-carriers.key");
+        let key = match std::fs::read_to_string(&path) {
+            Ok(text) => TunnelKey::parse(&text)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let key = TunnelKey::generate()?;
+                super::write_private(&path, key.display().as_bytes())?;
+                key
+            }
+            Err(error) => return Err(error.into()),
+        };
+        *self.carrier.lock().unwrap() = Some(key.display());
+        Ok(key)
     }
 
     fn history_dir(&self, id: &str) -> Option<PathBuf> {
@@ -186,7 +206,7 @@ impl Fleet {
         super::random_bytes(&mut token)?;
         let expires = now + JOIN_VALID.as_secs();
         tokens.insert(token, expires);
-        let code = JoinCode { host: host.to_string(), port, hub_key: self.public, token };
+        let code = JoinCode { host: host.to_string(), port, hub_key: self.public, token, carrier: self.carrier.lock().unwrap().clone() };
         Ok((code.encode(), expires))
     }
 
@@ -212,7 +232,7 @@ impl Fleet {
             .iter()
             .map(|r| {
                 let connected = live.get(&r.id);
-                let seen = connected.map(|c| c.seen);
+                let seen = connected.and_then(|c| c.seen);
                 json!({
                     "id": r.id,
                     "name": r.label.as_ref().unwrap_or(&r.name),
@@ -367,7 +387,8 @@ impl Fleet {
         }
         // `heartbeat` promises a message at least this often, so an agent on a route that went
         // silent notices and looks for another way; an agent from before it ignores the field.
-        writer.send(&json!({"type": "welcome", "id": id, "heartbeat": HEARTBEAT.as_secs()})).await?;
+        let carrier = self.carrier.lock().unwrap().clone();
+        writer.send(&json!({"type": "welcome", "id": id, "heartbeat": HEARTBEAT.as_secs(), "carrier": carrier})).await?;
         let history = self.history(&id).context("open the server's history")?;
 
         // Complete frames outside select: losing a select branch must not discard bytes.
@@ -387,9 +408,12 @@ impl Fleet {
         let hello = if first["type"] == "hello" { first.clone() } else { first.get("hello").cloned().unwrap_or(Value::Null) };
         let link = self.next_request.fetch_add(1, Ordering::Relaxed);
         let streams: Streams = Arc::default();
+        // The registration socket normally closes after welcome. Only advertise
+        // a usable agent after its hello or a subsequent message on this link.
+        let seen = (first["type"] == "hello").then(super::now);
         let replaced = self.live.lock().unwrap().insert(
             id.clone(),
-            Connected { hello, snapshot: None, seen: super::now(), requests: requests_tx, close: Some(close_tx), link, streams: streams.clone() },
+            Connected { hello, snapshot: None, seen, requests: requests_tx, close: Some(close_tx), link, streams: streams.clone() },
         );
         // An older link of the same agent (it reconnected) is told to end.
         if let Some(mut old) = replaced
@@ -412,7 +436,7 @@ impl Fleet {
                     let mut live = self.live.lock().unwrap();
                     let Some(connected) = live.get_mut(&id) else { break "removed".to_string() };
                     if connected.link != link { break "replaced".to_string(); }
-                    connected.seen = super::now();
+                    connected.seen = Some(super::now());
                     match message["type"].as_str() {
                         Some("hello") => connected.hello = message,
                         Some("snapshot") => {
@@ -570,7 +594,7 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         requests.send((json!({"id": 99}), reply, None)).await.unwrap();
         fleet.live.lock().unwrap().insert("test".into(), Connected {
-            hello: Value::Null, snapshot: None, seen: super::super::now(),
+            hello: Value::Null, snapshot: None, seen: Some(super::super::now()),
             requests, close: None, link: 1, streams: Arc::default(),
         });
         let result = tokio::time::timeout(Duration::from_secs(1),
@@ -623,6 +647,7 @@ mod tests {
         let serving = tokio::spawn(async move { hub.serve(b, |_, _| {}).await });
         let (_rx, mut tx, welcome) = agent_side(a, fleet.public, join.clone()).await;
         assert_eq!(welcome["type"], "welcome");
+        assert_eq!(fleet.servers()[0]["online"], false, "registration alone is not a running agent");
         tx.send(&json!({"type": "snapshot", "snapshot": {"tunnels": []}})).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let servers = fleet.servers();

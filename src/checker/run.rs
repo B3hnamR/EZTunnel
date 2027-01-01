@@ -67,6 +67,10 @@ pub struct Handle {
 
 /// Starts this server's part of the check described by `code`.
 pub fn spawn(code: CheckCode, me: Side) -> Handle {
+    spawn_with_relay(code, me, None)
+}
+
+pub(crate) fn spawn_with_relay(code: CheckCode, me: Side, relay: Option<tokio::io::DuplexStream>) -> Handle {
     logbuf::capture();
     let (view_tx, view) = watch::channel(View {
         iran_ip: code.iran_ip.to_string(),
@@ -109,8 +113,8 @@ pub fn spawn(code: CheckCode, me: Side) -> Handle {
     let done_view = view_tx.clone();
     let task = tokio::spawn(async move {
         let result = match me {
-            Side::Iran => coordinate(code, view_tx, commands_rx).await,
-            Side::Foreign => follow(code, view_tx, commands_rx).await,
+            Side::Iran => coordinate(code, view_tx, commands_rx, relay).await,
+            Side::Foreign => follow(code, view_tx, commands_rx, relay).await,
         };
         // However it ended (also stopped or failed before the other server joined), it is over:
         // the path hints above stop with it.
@@ -299,9 +303,10 @@ async fn connect_peer(
     board: &Board,
     gate: &Gate,
     limit: Duration,
+    relay: Option<tokio::io::DuplexStream>,
 ) -> Result<Peer> {
     board.update(|view| view.connected = false);
-    let link = control::pair(code, Side::Iran, limit, |status| board.step(status)).await?;
+    let link = control::pair_with_relay(code, Side::Iran, limit, |status| board.step(status), relay).await?;
     let (sender, mut inbox) = Inbox::new(link, gate.clone());
     let service_port = loop {
         match inbox.next(Duration::from_secs(30)).await? {
@@ -309,7 +314,10 @@ async fn connect_peer(
             _ => continue,
         }
     };
-    board.update(|view| view.connected = true);
+    board.update(|view| {
+        view.connected = true;
+        view.path_hint = None;
+    });
     // The live view goes to the other server whenever it changed, at most four times a second.
     let mut watcher = board.view.subscribe();
     let link_sender = sender.clone();
@@ -341,6 +349,7 @@ async fn coordinate(
     code: CheckCode,
     view: watch::Sender<View>,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    relay: Option<tokio::io::DuplexStream>,
 ) -> Result<Report> {
     let options = code.options.clone();
     let board = Board {
@@ -371,7 +380,7 @@ async fn coordinate(
     let started_at = now_unix();
     // Stop works while waiting for the other server too.
     let mut peer = tokio::select! {
-        peer = connect_peer(&code, &board, &gate, PAIR_LIMIT) => peer?,
+        peer = connect_peer(&code, &board, &gate, PAIR_LIMIT, relay) => peer?,
         () = gate.stopped() => bail!("stopped before the other server joined"),
     };
     let mut baseline = None;
@@ -406,7 +415,7 @@ async fn coordinate(
                 logbuf::push(format!("control connection lost: {error:#}"));
                 board.row(spec.id, |row| *row = CaseResult::new(spec));
                 board.step("lost the connection to the other server; reconnecting");
-                match connect_peer(&code, &board, &gate, REPAIR_LIMIT).await {
+                match connect_peer(&code, &board, &gate, REPAIR_LIMIT, None).await {
                     Ok(again) => peer = again,
                     Err(error) => {
                         stopped = Some(format!("lost the other server: {error:#}"));
@@ -1057,16 +1066,17 @@ async fn follow(
     code: CheckCode,
     view: watch::Sender<View>,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    mut relay: Option<tokio::io::DuplexStream>,
 ) -> Result<Report> {
     let service = Service::start().await?;
     let mut limit = PAIR_LIMIT;
     loop {
-        let pairing = control::pair(&code, Side::Foreign, limit, |status| {
+        let pairing = control::pair_with_relay(&code, Side::Foreign, limit, |status| {
             view.send_modify(|v| {
                 v.step = status.to_string();
                 v.connected = false;
             })
-        });
+        }, relay.take());
         // Stop works while waiting for the other server too.
         let link = tokio::select! {
             link = pairing => link?,

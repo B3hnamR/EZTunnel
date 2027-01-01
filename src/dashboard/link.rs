@@ -166,6 +166,7 @@ pub struct JoinCode {
     pub port: u16,
     pub hub_key: [u8; 32],
     pub token: [u8; 16],
+    pub(crate) carrier: Option<String>,
 }
 
 const CODE_PREFIX: &str = "ezj1-";
@@ -178,13 +179,25 @@ impl JoinCode {
         bytes.extend_from_slice(&self.token);
         bytes.extend_from_slice(&self.port.to_be_bytes());
         bytes.extend_from_slice(self.host.as_bytes());
-        format!("{CODE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+        let mut code = format!("{CODE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes));
+        if let Some(key) = &self.carrier {
+            code.push('.');
+            code.push_str(key);
+        }
+        code
     }
 
     pub fn decode(text: &str) -> Result<Self> {
         use base64::Engine;
         let Some(body) = text.trim().strip_prefix(CODE_PREFIX) else {
             bail!("this is not a join code (it starts with {CODE_PREFIX})");
+        };
+        let (body, carrier) = match body.split_once('.') {
+            Some((body, key)) => {
+                ensure!(key.len() == 29, "invalid carrier settings");
+                (body, Some(crate::tunnel_key::TunnelKey::parse(key)?.display()))
+            }
+            None => (body, None),
         };
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(body)
@@ -198,6 +211,7 @@ impl JoinCode {
         Ok(Self {
             hub_key: bytes[..32].try_into()?,
             token: bytes[32..48].try_into()?,
+            carrier,
             port: u16::from_be_bytes([bytes[48], bytes[49]]),
             host,
         })
@@ -266,7 +280,7 @@ mod tests {
 
     #[test]
     fn join_codes_round_trip_and_reject_damage() {
-        let code = JoinCode { host: "203.0.113.10".into(), port: 38_471, hub_key: [9; 32], token: [4; 16] };
+        let code = JoinCode { host: "203.0.113.10".into(), port: 38_471, hub_key: [9; 32], token: [4; 16], carrier: None };
         let text = code.encode();
         assert!(text.starts_with("ezj1-"));
         assert_eq!(JoinCode::decode(&text).unwrap(), code);

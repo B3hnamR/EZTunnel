@@ -28,6 +28,12 @@ code=${1:-}
 command -v curl >/dev/null 2>&1 || die 'curl is needed. Install it with your package manager and run the command again.'
 
 if can_join "$installed"; then
+  # Older agents understand the original join code without the carrier suffix.
+  if [[ $code == *.* && $("$installed" --version) =~ ^eztunnel\ 0\.([0-9]+)\.([0-9]+) ]]; then
+    if (( BASH_REMATCH[1] < 18 || (BASH_REMATCH[1] == 18 && BASH_REMATCH[2] == 0) )); then
+      code=${code%%.*}
+    fi
+  fi
   exec "$installed" agent join "$code"
 fi
 

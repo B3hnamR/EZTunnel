@@ -35,6 +35,8 @@ const MAX_FOLLOWS: usize = 8;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct AgentConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carrier: Option<String>,
     host: String,
     port: u16,
     hub_key: String,
@@ -59,6 +61,7 @@ pub enum Route {
     Tcp,
     /// The link over KCP, on the same port number for UDP.
     Kcp,
+    Alternate(crate::config::Transport),
 }
 
 impl Route {
@@ -69,6 +72,15 @@ impl Route {
             Route::Tls => "tls",
             Route::Tcp => "tcp",
             Route::Kcp => "kcp",
+            Route::Alternate(route) => {
+                use crate::config::Transport::*;
+                match route {
+                    Wss => "wss", Kcp => "kcp-alt", Https => "https", Xhttps => "xhttps",
+                    Grpc => "grpc", Http2 => "http2", FecUdp => "fec-udp", Parallax => "parallax",
+                    Ws => "ws", Http => "http", Xhttp => "xhttp", Tcp => "tcp-alt",
+                    _ => "unsupported",
+                }
+            }
         }
     }
 
@@ -77,6 +89,7 @@ impl Route {
             Route::Tls => "HTTPS (the normal way)",
             Route::Tcp => "plain TCP on the same port",
             Route::Kcp => "UDP (KCP) on the same port number",
+            Route::Alternate(_) => self.word(),
         }
     }
 }
@@ -108,13 +121,13 @@ impl Failure {
             ),
             (_, "connect") => format!("no connection to {address}"),
             (Route::Tls, "tls") => {
-                "the connection opened but was cut during the TLS handshake: something on the route blocks HTTPS to this address".to_string()
+                "TCP connected but TLS did not finish. Check the HTTPS listener, proxy and route".to_string()
             }
             (Route::Tls, "upgrade") => "the server at this address answered, but not as a dashboard that accepts servers".to_string(),
-            (Route::Tcp, _) => "the connection opened but the dashboard did not answer: the route drops the data, or the dashboard is an older version".to_string(),
+            (Route::Tcp, _) => "TCP connected but the agent handshake failed. Check the dashboard identity, version and route".to_string(),
             _ => "the connection opened but the dashboard did not complete the agent handshake".to_string(),
         };
-        format!("{}: {what} [{}]", self.route.describe(), self.error)
+        format!("{}: {what} (stage {}) [{}]", self.route.describe(), self.stage, self.error)
     }
 }
 
@@ -260,6 +273,7 @@ async fn open_tls(host: &str, port: u16) -> Result<Stream, Stopped> {
 /// Opens one way to the dashboard and runs the link's handshake over it.
 async fn open(route: Route, host: &str, port: u16, private: &[u8; 32], hub_key: &[u8; 32]) -> Result<Link, Stopped> {
     let stream: Stream = match route {
+        Route::Alternate(_) => return Err(stopped("route")(anyhow::anyhow!("missing carrier settings"))),
         Route::Tls => open_tls(host, port).await?,
         Route::Tcp => Box::new(tcp_to(host, port).await?),
         Route::Kcp => {
@@ -299,7 +313,7 @@ fn order(first: Option<Route>) -> Vec<Route> {
     order
 }
 
-/// Tries every way in turn. `failures` receives each way that did not work; `trying` hears about
+/// Start the next route after a short head start, or immediately on failure. `failures` receives each way that did not work; `trying` hears about
 /// each attempt before it starts.
 async fn open_any(
     host: &str,
@@ -307,21 +321,70 @@ async fn open_any(
     private: &[u8; 32],
     hub_key: &[u8; 32],
     first: Option<Route>,
+    carrier: Option<&str>,
     failures: &mut Vec<Failure>,
     mut trying: impl FnMut(Route, Option<&Failure>),
 ) -> Option<(Link, Route)> {
-    for route in order(first) {
-        trying(route, None);
-        match open(route, host, port, private, hub_key).await {
-            Ok(link) => return Some((link, route)),
-            Err(stop) => {
-                let failure = Failure { route, stage: stop.stage.to_string(), error: format!("{:#}", stop.error), at: super::now() };
-                trying(route, Some(&failure));
-                failures.push(failure);
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let key = carrier.and_then(|s| crate::tunnel_key::TunnelKey::parse(s).ok());
+    // Pre-upgrade registrations have no outer carrier key yet. They can still
+    // use every carrier that needs only the existing authenticated agent link.
+    let available = |t: crate::config::Transport| {
+        use crate::config::Transport::*;
+        crate::control_routes::ROUTES.contains(&t)
+            && (key.is_some() || matches!(t, Tcp | Ws | Http | Kcp | FecUdp))
+    };
+    let first = first.filter(|route| match route {
+        Route::Alternate(t) => available(*t),
+        _ => true,
+    });
+    let mut choices = order(first);
+    choices.extend(crate::control_routes::ROUTES.into_iter()
+        .filter(|t| available(*t)).map(Route::Alternate).filter(|r| Some(*r) != first));
+    let key = key.as_ref();
+    let mut routes = choices.into_iter().peekable();
+    let mut attempts = FuturesUnordered::new();
+    let mut next = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            Some((route, result)) = attempts.next(), if !attempts.is_empty() => match result {
+                // Cancel the other futures before any join token is sent.
+                Ok(link) => return Some((link, route)),
+                Err(stop) => {
+                    let stop: Stopped = stop;
+                    let failure = Failure { route, stage: stop.stage.to_string(), error: format!("{:#}", stop.error), at: super::now() };
+                    trying(route, Some(&failure));
+                    failures.push(failure);
+                    next = tokio::time::Instant::now();
+                }
+            },
+            _ = tokio::time::sleep_until(next), if routes.peek().is_some() && attempts.len() < 5 => {
+                let route = routes.next().unwrap();
+                trying(route, None);
+                attempts.push(async move {
+                    let attempt = async {
+                        if let Route::Alternate(t) = route {
+                            let port_number = crate::control_routes::port(port, t);
+                            let stream = crate::control_routes::connect(host, port, t, key).await
+                                .with_context(|| format!("alternate port {port_number}")).map_err(stopped("connect"))?;
+                            let io: Stream = Box::new(stream);
+                            link::connect(io, private, hub_key).await
+                                .with_context(|| format!("alternate port {port_number}")).map_err(stopped("handshake"))
+                        } else {
+                            open(route, host, port, private, hub_key).await
+                        }
+                    };
+                    let limit = if matches!(route, Route::Alternate(_)) { 8 } else { 18 };
+                    let result = tokio::time::timeout(Duration::from_secs(limit), attempt).await
+                        .unwrap_or_else(|_| Err(stopped("route")(anyhow::anyhow!("route timed out"))));
+                    (route, result)
+                });
+                next = tokio::time::Instant::now() + Duration::from_millis(900);
             }
+            else => return None,
         }
     }
-    None
 }
 
 fn shown(host: &str, port: u16) -> String {
@@ -646,16 +709,22 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
     let address = code.address();
     say(format!("Connecting to the dashboard at {address} …"));
     let mut failures = Vec::new();
-    let opened = open_any(&code.host, code.port, &private, &code.hub_key, None, &mut failures, |route, failed| match failed {
+    let opened = open_any(&code.host, code.port, &private, &code.hub_key, None, code.carrier.as_deref(), &mut failures, |route, failed| match failed {
+        None if matches!(route, Route::Alternate(_)) => {
+            if let Route::Alternate(t) = route {
+                say(format!("Trying {} on port {} …", route.word(), crate::control_routes::port(code.port, t)));
+            }
+        }
         None if route != Route::Tls => say(format!("Trying {} …", route.describe())),
         Some(failure) => say(format!("  {}", failure.explain(&address))),
         None => {}
     })
     .await;
     let Some(((mut reader, mut writer), route)) = opened else {
+        let stages = failures.iter().map(|f| format!("{} ({})", f.route.word(), f.stage)).collect::<Vec<_>>().join(", ");
         bail!(
-            "no way to the dashboard at {address} worked. On the dashboard's server, allow its port for TCP and for UDP in the firewall; \
-             if every way stays blocked, the route between these two servers does not carry this traffic"
+            "no authenticated route to {address} worked. Failed stages: {stages}. Check the dashboard and alternate TCP/UDP ports, then \
+             verify the dashboard address and use a current join code"
         );
     };
     if route != Route::Tls {
@@ -663,10 +732,10 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
     }
     let others = existing.len() - usize::from(replaced.is_some());
     let name = super::host::hostname();
-    writer
-        .send(&json!({"type": "join", "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address, others + 1)}))
-        .await?;
-    let answer = reader.recv().await.context("the dashboard closed the connection")?;
+    let answer = tokio::time::timeout(Duration::from_secs(15), async {
+        writer.send(&json!({"type": "join", "token": hex::encode(code.token), "name": name, "hello": hello(route, &failures, &address, others + 1)})).await?;
+        reader.recv().await.context("the dashboard closed the connection")
+    }).await.context("dashboard authenticated but its join response timed out; check the dashboard's server list before using another code")??;
     match answer["type"].as_str() {
         Some("welcome") => {}
         Some("refused") => bail!("the dashboard refused this server: {}", answer["reason"].as_str().unwrap_or("no reason")),
@@ -674,6 +743,7 @@ async fn add(code: &JoinCode, dir: &Path, say: impl Fn(String)) -> Result<Added>
     }
     super::create_private_dir(dir)?;
     let config = AgentConfig {
+        carrier: answer["carrier"].as_str().map(str::to_owned).or_else(|| code.carrier.clone()),
         host: code.host.clone(),
         port: code.port,
         hub_key: hex::encode(code.hub_key),
@@ -952,12 +1022,17 @@ async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Fi
         eprintln!("agent: the keys in {} are unreadable; that dashboard is left out", path.display());
         return;
     };
+    // A linked agent learns new outer carrier settings over its authenticated
+    // connection. Do not overwrite the owner's settings on a reconnect.
+    let cache = path.with_file_name(format!("{id}.carrier"));
+    let mut carrier = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<String>(&b).ok())
+        .filter(|s| crate::tunnel_key::TunnelKey::parse(s).is_ok()).or(config.carrier.clone());
     let address = shown(&config.host, config.port);
     let mut wait = Duration::from_secs(1);
     loop {
         let started = std::time::Instant::now();
         let mut failures = Vec::new();
-        let opened = open_any(&config.host, config.port, &private, &hub_key, way, &mut failures, |_, failed| {
+        let opened = open_any(&config.host, config.port, &private, &hub_key, way, carrier.as_deref(), &mut failures, |_, failed| {
             if let Some(failure) = failed {
                 eprintln!("agent: {}", failure.explain(&address));
             }
@@ -965,12 +1040,17 @@ async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Fi
         .await;
         match opened {
             Some(((reader, writer), route)) => {
-                eprintln!("agent: connected to {address} over {}", route.describe());
                 way = Some(route);
-                removed = false;
-                tell(LinkState { connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None, way, removed });
                 let dashboards = snapshots.dashboards.load(std::sync::atomic::Ordering::Relaxed).max(1);
-                let ended = serve(reader, writer, hello(route, &failures, &address, dashboards), snapshots.clone()).await;
+                let ended = serve(reader, writer, hello(route, &failures, &address, dashboards), snapshots.clone(), |settings| {
+                    if let Some(key) = settings && carrier.as_deref() != Some(key) && crate::tunnel_key::TunnelKey::parse(key).is_ok() {
+                        carrier = Some(key.to_owned());
+                        files.put(cache.clone(), &carrier);
+                    }
+                    removed = false;
+                    eprintln!("agent: connected to {address} over {}", route.describe());
+                    tell(LinkState { connected: true, route: Some(route), since: super::now(), failures: failures.clone(), ended: None, way, removed });
+                }).await;
                 let why = match ended {
                     Ok(()) => "closed".to_string(),
                     Err(error) if error.downcast_ref::<Removed>().is_some() => {
@@ -980,6 +1060,14 @@ async fn keep_linked(registration: Registration, place: StatePath, files: Arc<Fi
                     Err(error) => format!("{error:#}"),
                 };
                 eprintln!("agent link to {address} ended: {why}");
+                // A route that authenticates but then stalls must not win every reconnect.
+                if !removed && started.elapsed() < Duration::from_secs(60) {
+                    way = Some(match route {
+                        Route::Tls => Route::Kcp,
+                        Route::Kcp => Route::Tcp,
+                        Route::Tcp | Route::Alternate(_) => Route::Tls,
+                    });
+                }
                 tell(LinkState { connected: false, route: Some(route), since: super::now(), failures, ended: Some(why), way, removed });
             }
             None => tell(LinkState { connected: false, route: None, since: super::now(), failures, ended: None, way, removed }),
@@ -1019,7 +1107,7 @@ impl std::fmt::Display for Removed {
 }
 impl std::error::Error for Removed {}
 
-async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, hello: Value, snapshots: Snapshots) -> Result<()> {
+async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, hello: Value, snapshots: Snapshots, connected: impl FnOnce(Option<&str>)) -> Result<()> {
     let welcome = tokio::time::timeout(Duration::from_secs(15), async {
         writer.send(&hello).await?;
         reader.recv().await
@@ -1028,6 +1116,7 @@ async fn serve(mut reader: LinkReader<Stream>, mut writer: LinkWriter<Stream>, h
         return Err(Removed.into());
     }
     ensure!(welcome["type"] == "welcome", "the dashboard did not accept this server: {}", welcome["reason"]);
+    connected(welcome["carrier"].as_str());
     // A dashboard that promises a heartbeat is silent only when the route stopped carrying the
     // link: end it after three missed ones so the next search can find another way.
     let quiet = welcome["heartbeat"].as_u64().map(|every| Duration::from_secs(every.clamp(5, 300) * 3 + 5));
@@ -1176,8 +1265,8 @@ mod tests {
         let fail = |route, stage: &str, error: &str| Failure { route, stage: stage.into(), error: error.into(), at: 1 }.explain("203.0.113.10:38471");
         assert!(fail(Route::Tls, "connect", "timed out").contains("firewall"));
         assert!(fail(Route::Tls, "connect", "Connection refused (os error 111)").contains("nothing listens"));
-        assert!(fail(Route::Tls, "tls", "Connection reset by peer").contains("blocks HTTPS"));
-        assert!(fail(Route::Tcp, "handshake", "timed out").contains("older version"));
+        assert!(fail(Route::Tls, "tls", "Connection reset by peer").contains("TLS did not finish"));
+        assert!(fail(Route::Tcp, "handshake", "timed out").contains("agent handshake failed"));
         assert!(fail(Route::Kcp, "connect", "timed out").starts_with("UDP (KCP)"));
         // The raw error stays visible for support.
         assert!(fail(Route::Tls, "tls", "Connection reset by peer").ends_with("[Connection reset by peer]"));
@@ -1204,6 +1293,67 @@ mod tests {
         writer.send(&hello(Route::Tcp, &[], "127.0.0.1", 1)).await.unwrap();
         let (message, key) = hub.await.unwrap();
         assert_eq!((message["route"].as_str(), key), (Some("tcp"), agent_public));
+    }
+
+    #[tokio::test]
+    async fn alternate_join_and_reconnect_with_primary_sockets_unavailable() -> Result<()> {
+        alternate_registration(crate::config::Transport::Wss, false).await?;
+        alternate_registration(crate::config::Transport::Ws, true).await
+    }
+
+    async fn alternate_registration(transport: crate::config::Transport, legacy: bool) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let fleet = super::super::fleet::Fleet::open(home.path())?;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = tcp.local_addr()?;
+        let _udp = tokio::net::UdpSocket::bind(addr).await?;
+        let mut listeners = crate::control_routes::Listeners::start(addr, fleet.enable_carriers()?,
+            &[transport], Duration::ZERO);
+        let hub = fleet.clone();
+        let server = tokio::spawn(async move {
+            while let Some((stream, _, _)) = listeners.incoming.recv().await {
+                let hub = hub.clone();
+                tokio::spawn(async move { let _ = hub.serve(stream, |_,_| {}).await; });
+            }
+        });
+        let text = fleet.join_code("127.0.0.1", addr.port())?.0;
+        let mut code = JoinCode::decode(&text)?;
+        if legacy { code.carrier = None; }
+        add(&code, dir.path(), |_| {}).await?;
+        assert!(registrations(dir.path())[0].config.carrier.is_some());
+        assert!(fleet.code_used(&text));
+        let path = dir.path().to_path_buf();
+        let running = tokio::spawn(async move { run_with(&path, || Ok(super::super::data::DemoSource::new())).await });
+        until("alternate agent", || online(&fleet)).await;
+        assert_eq!(fleet.servers()[0]["hello"]["route"], Route::Alternate(transport).word());
+        fleet.request(fleet.servers()[0]["id"].as_str().unwrap(), json!({"op":"names"}), Duration::from_secs(5)).await?;
+        running.abort();
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_does_not_hold_up_agent_pairing() {
+        let (hub_private, hub_public) = link::generate_keypair().unwrap();
+        let (private, _) = link::generate_keypair().unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        // Keep both TCP connections open in the accept queue, without answering.
+        let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+        let mut listener = tokio_kcp::KcpListener::from_socket(crate::kcp_carrier::configuration(&link_kcp()), udp).await.unwrap();
+        let hub = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, _writer, _) = link::accept(stream, &hub_private).await.unwrap();
+            reader.recv().await.unwrap()
+        });
+        let mut failures = Vec::new();
+        let ((_, mut writer), route) = tokio::time::timeout(Duration::from_secs(6),
+            open_any("127.0.0.1", address.port(), &private, &hub_public, None, None, &mut failures, |_,_| {})
+        ).await.unwrap().unwrap();
+        assert_eq!(route, Route::Kcp);
+        writer.send(&json!({"test":true})).await.unwrap();
+        assert_eq!(hub.await.unwrap()["test"], true);
     }
 
     #[tokio::test]
@@ -1280,6 +1430,7 @@ mod tests {
 
     fn joined_config(dir: &Path, hub: u8, first: bool) -> String {
         let config = AgentConfig {
+            carrier: None,
             host: format!("198.51.100.{hub}"),
             port: 40_000,
             hub_key: hex::encode([hub; 32]),

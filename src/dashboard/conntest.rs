@@ -25,6 +25,95 @@ struct Job {
     end: Arc<Mutex<Option<Result<Report, String>>>>,
     /// Which check this is (`job_id` of its code): a stop for another check leaves it running.
     id: String,
+    relay: Option<Relay>,
+}
+
+// Short, bounded exchanges on the existing authenticated agent RPC channel. Only
+// checker records cross it. There is no host, port or arbitrary forwarding operation.
+const CHUNK: usize = 32 * 1024;
+struct Relay {
+    stream: tokio::io::DuplexStream,
+    next: u64,
+    last: Value,
+}
+
+impl Relay {
+    fn new() -> (Self, tokio::io::DuplexStream) {
+        let (stream, peer) = tokio::io::duplex(4 * CHUNK);
+        (Self { stream, next: 0, last: Value::Null }, peer)
+    }
+
+    fn exchange(&mut self, request: &Value) -> Result<Value> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::{pin::Pin, task::{Context as TaskContext, Poll, Waker}};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+        let seq = request["seq"].as_u64().context("missing checker sequence")?;
+        // A lost RPC response can be requested again without writing the same bytes twice.
+        if self.next > 0 && seq == self.next - 1 {
+            return Ok(self.last.clone());
+        }
+        ensure!(seq == self.next, "unexpected checker sequence");
+        let text = request["data"].as_str().context("missing checker data")?;
+        ensure!(text.len() <= CHUNK.div_ceil(3) * 4, "oversized checker block");
+        let bytes = STANDARD.decode(text)?;
+        ensure!(bytes.len() <= CHUNK, "oversized checker block");
+        // This runs under JOB's lock. Never block a status or stop request.
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut stream = Pin::new(&mut self.stream);
+        let written = if bytes.is_empty() { 0 } else {
+            match stream.as_mut().poll_write(&mut cx, &bytes) {
+                // The checker may have finished while a final ping was in flight.
+                // Drain its queued report even when it no longer reads input.
+                Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => bytes.len(),
+                Poll::Ready(n) => n?,
+                Poll::Pending => 0,
+            }
+        };
+        let mut buf = vec![0; CHUNK];
+        let mut out = ReadBuf::new(&mut buf);
+        let closed = match stream.poll_read(&mut cx, &mut out) {
+            Poll::Ready(result) => { result?; out.filled().is_empty() }
+            Poll::Pending => false,
+        };
+        self.last = json!({"written":written, "data":STANDARD.encode(out.filled()), "closed":closed});
+        self.next += 1;
+        Ok(self.last.clone())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pump {
+    pending: [Vec<u8>; 2],
+    seq: u64,
+}
+
+impl Pump {
+    pub(super) fn request(&self, side: usize, id: &str) -> Value {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let data = &self.pending[side];
+        json!({"action":"exchange", "id":id, "seq":self.seq,
+            "data":STANDARD.encode(&data[..data.len().min(CHUNK)])})
+    }
+
+    /// The two answers correspond to the same round. Keep any unwritten tail.
+    pub(super) fn advance(&mut self, answers: [Value; 2]) -> Option<bool> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut closed = false;
+        for (i, response) in answers.into_iter().enumerate() {
+            closed |= response["closed"] == true;
+            let n = response["written"].as_u64()?;
+            if n > self.pending[i].len().min(CHUNK) as u64 { return None; }
+            self.pending[i].drain(..n as usize);
+            let text = response["data"].as_str()?;
+            if text.len() > CHUNK.div_ceil(3) * 4 { return None; }
+            let bytes = STANDARD.decode(text).ok()?;
+            if bytes.len() > CHUNK || self.pending[1-i].len() + bytes.len() > 8 * CHUNK { return None; }
+            self.pending[1-i].extend(bytes);
+        }
+        self.seq += 1;
+        let idle = self.pending.iter().all(Vec::is_empty);
+        if closed && idle { None } else { Some(idle) }
+    }
 }
 
 /// A check's id: from its code, so the hub that made the code can name the check it means.
@@ -137,8 +226,15 @@ pub fn answer(request: &Value) -> Result<Value> {
             let text = request["code"].as_str().unwrap_or("");
             let code = code::decode(text).context("a bad check code")?;
             let me = if request["action"] == "start" { code.starter } else { code.starter.other() };
-            start(code, me, job_id(text))?;
-            Ok(json!({"started": true}))
+            let relay = request["relay"] == true;
+            start(code, me, job_id(text), relay)?;
+            Ok(json!({"started": true, "relay": relay}))
+        }
+        Some("exchange") => {
+            let mut slot = JOB.lock().unwrap();
+            let job = slot.as_mut().context("no check running")?;
+            ensure!(request["id"].as_str() == Some(job.id.as_str()), "different check");
+            job.relay.as_mut().context("no dashboard channel")?.exchange(request)
         }
         Some("status") => Ok(status()),
         Some("stop") => {
@@ -155,7 +251,7 @@ pub fn answer(request: &Value) -> Result<Value> {
     }
 }
 
-fn start(code: CheckCode, me: Side, id: String) -> Result<()> {
+fn start(code: CheckCode, me: Side, id: String, via_dashboard: bool) -> Result<()> {
     let mut slot = JOB.lock().unwrap();
     if let Some(job) = slot.as_ref() {
         ensure!(job.end.lock().unwrap().is_some(), "a transport check is already running on this server");
@@ -164,7 +260,11 @@ fn start(code: CheckCode, me: Side, id: String) -> Result<()> {
     let mode = code.options.mode;
     let runtime = tokio::runtime::Handle::try_current().context("no runtime for the check")?;
     let _entered = runtime.enter();
-    let handle = run::spawn(code, me);
+    let (relay, stream) = if via_dashboard {
+        let (relay, stream) = Relay::new();
+        (Some(relay), Some(stream))
+    } else { (None, None) };
+    let handle = run::spawn_with_relay(code, me, stream);
     let end = Arc::new(Mutex::new(None));
     let done = end.clone();
     runtime.spawn(async move {
@@ -175,7 +275,7 @@ fn start(code: CheckCode, me: Side, id: String) -> Result<()> {
         };
         *done.lock().unwrap() = Some(result);
     });
-    *slot = Some(Job { view: handle.view, commands: handle.commands, priority, mode, end, id });
+    *slot = Some(Job { view: handle.view, commands: handle.commands, priority, mode, end, id, relay });
     Ok(())
 }
 
@@ -296,6 +396,68 @@ pub fn demo_status(chosen: Option<&Options>, started: u64, now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_relay_runs_a_real_check_with_both_control_ports_busy() -> Result<()> {
+        use crate::config::Transport;
+        use std::time::Duration;
+        let tcp = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = tcp.local_addr()?.port();
+        let _udp = std::net::UdpSocket::bind(("0.0.0.0", port))?;
+        let options = Options {
+            control_port: port, transports: vec![Transport::Tcp], dialers: vec![Side::Foreign],
+            pings: 3, upload: false, download: false, parallel: false, mtu: false,
+            hold_sec: 0, repeat_failed: false, ..Default::default()
+        };
+        let code = CheckCode::new(Side::Iran, "127.0.0.2".parse()?, "127.0.0.1".parse()?, options)?;
+        let (mut a, left) = Relay::new();
+        let (mut b, right) = Relay::new();
+        let iran = run::spawn_with_relay(code.clone(), Side::Iran, Some(left));
+        let foreign = run::spawn_with_relay(code, Side::Foreign, Some(right));
+        let task = tokio::spawn(async move {
+            let mut pump = Pump::default();
+            loop {
+                let request = pump.request(0, "test");
+                let response = a.exchange(&request)?;
+                assert_eq!(a.exchange(&request)?, response);
+                let other = b.exchange(&pump.request(1, "test"))?;
+                if pump.advance([response, other]).is_none() { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(iran.task, foreign.task)
+        }).await?;
+        task.abort();
+        let (first, second) = (first??, second??);
+        assert!(!first.cases.is_empty());
+        assert_eq!(first.cases.len(), second.cases.len());
+        assert!(first.cases[0].handshake_ms.is_some());
+        assert_eq!(first.cases[0].verdict, second.cases[0].verdict);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_checker_still_delivers_the_final_report() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (mut relay, mut peer) = Relay::new();
+        peer.write_all(b"end").await?;
+        drop(peer);
+        let reply = relay.exchange(&json!({"seq":0,"data":"cGluZw=="}))?;
+        assert_eq!(reply["data"], "ZW5k");
+        assert_eq!(reply["written"], 4);
+        assert_eq!(relay.exchange(&json!({"seq":1,"data":""}))?["closed"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_rejects_out_of_order_or_oversized_input() {
+        let (mut relay, _peer) = Relay::new();
+        assert!(relay.exchange(&json!({"seq":1,"data":""})).is_err());
+        assert!(relay.exchange(&json!({"seq":0,"data":"a".repeat(2*CHUNK)})).is_err());
+        assert!(relay.exchange(&json!({"seq":0,"data":"!"})).is_err());
+    }
 
     /// With the IPv6 addresses of both servers, every case (raw ones aside) also runs over IPv6,
     /// and the summary says which family and direction works.

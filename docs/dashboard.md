@@ -58,18 +58,26 @@ does the same with a join code, and **Leave the dashboard** ends it. Leaving nev
 ### When the route blocks the connection
 
 Some routes let a connection to the dashboard open and then cut HTTPS on it. The agent therefore
-has three ways to reach the dashboard and tries them in this order, when it joins and every time
-it reconnects:
+starts with these methods when joining or reconnecting:
 
 1. HTTPS on the dashboard's port (the normal way).
 2. The agent link alone over plain TCP, on the same port. Nothing extra has to be opened.
 3. The agent link over UDP (KCP), on the same port number. Allow the dashboard's port for UDP in
    the firewall of the dashboard's server for this one.
 
-The way that worked is remembered and tried first the next time; if it stops working the agent
-searches again by itself. Every way is equally safe: the link has its own encryption and proves
-both ends with the keys from the join code, whatever carries it. Both servers need a version that
-knows these ways; with an older dashboard only the first one answers.
+4. If the primary port is unavailable, the agent continues through the alternate ports below.
+
+The agent gives each route a 900 ms head start. If one fails, the next starts immediately.
+The first authenticated route wins. Only that route receives the join request. An accepted TCP
+connection can stall before TLS, the HTTP upgrade or the agent handshake completes. The join
+output reports the stage of each failure. If the join response times out, check the server list
+before generating another code.
+
+The agent remembers the working route and tries another first if the link repeatedly closes
+within a minute. Dashboard transport checks can use these connections to coordinate even when
+the direct checker control port is unavailable. Test traffic still goes between the endpoints. Every carrier uses the same encrypted agent handshake. Update the dashboard and agents
+to 0.18.1 for the complete search. A join tries the list once. A registered agent repeats
+the search with a delay between rounds.
 
 `sudo eztunnel agent status` on the other server shows whether it is connected, over which way, and
 for each way that failed where it stopped and what that usually means (the port is closed, the
@@ -77,6 +85,40 @@ route blocks HTTPS, the dashboard is an older version). The join command prints 
 while it tries, and the dashboard's **Servers** page says when a server is connected over a way
 other than HTTPS. If the join command itself cannot download the script, run the second command
 the page shows (`sudo eztunnel agent join CODE`) on a server that already has EZTunnel.
+
+### Alternate ports
+
+The dashboard starts dedicated agent listeners on its bind address. Only agent traffic
+is served on these ports. The terminal checker uses the same rule with its own control
+port and temporary listeners. Each row has one assigned port. For row number `i` starting
+at 1, use `20000 + ((primary_port + 997 * i) % 12000)`. If that equals the primary port,
+add one. A busy listener is skipped. Firewalls and port forwarding are never changed.
+Allow only the paths you want to use, with the same alternate port numbers at both ends.
+
+| Row | Carrier | Socket | Example with control port 47100 |
+|---|---|---|---:|
+| 1 | WSS | TCP | 20097 |
+| 2 | KCP | UDP | 21094 |
+| 3 | HTTPS | TCP | 22091 |
+| 4 | XHTTPS | TCP | 23088 |
+| 5 | gRPC | TCP | 24085 |
+| 6 | HTTP/2 | TCP | 25082 |
+| 7 | FEC-UDP | UDP | 26079 |
+| 8 | Parallax | TCP | 27076 |
+| 9 | WS | TCP | 28073 |
+| 10 | HTTP | TCP | 29070 |
+| 11 | XHTTP | TCP | 30067 |
+| 12 | TCP | TCP | 31064 |
+
+New join codes include the settings for the outer carriers. Keep them private. Only the
+agent handshake and a valid one-time token can register a server. An upgraded agent with
+older settings can also try alternate KCP, FEC-UDP, WS, HTTP and TCP ports. It learns the
+remaining carrier settings on an authenticated connection. If those paths are all blocked,
+use a new code for initial setup. The generated command uses a matching installed binary
+directly. A first installation still requires a way to obtain the software.
+
+Raw packet transports, TUN and modes that need a separate site or dedicated network
+settings are not automatic control paths. They may still be selected for measurement.
 
 ### One server, several dashboards
 

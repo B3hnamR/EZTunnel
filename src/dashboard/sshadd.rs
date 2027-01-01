@@ -49,6 +49,11 @@ pub fn user_ok(user: &str) -> bool {
     !user.is_empty() && user.len() <= 32 && !user.starts_with('-') && user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+pub(super) const INSTALLED_JOIN: &str = concat!(
+    r#"if [ "$(/usr/local/bin/eztunnel --version 2>/dev/null)" = "eztunnel "#,
+    env!("CARGO_PKG_VERSION"), r#"" ]; then"#,
+);
+
 /// Logs in and runs the join command (with sudo when the user is not root). Returns the last
 /// lines the server printed.
 pub fn run_join(state_dir: &Path, host: &str, port: u16, user: &str, command: &str) -> Result<String> {
@@ -56,7 +61,7 @@ pub fn run_join(state_dir: &Path, host: &str, port: u16, user: &str, command: &s
     ensure!(user_ok(user), "the user name may hold lowercase letters, digits, _ and -");
     ensure!(port > 0, "the port must be 1 to 65535");
     // The join command is ours (a fixed form with the code); it is passed as one argument to bash.
-    ensure!(command.starts_with("s=$(curl ") && !command.contains(['\n', '\r']), "unexpected join command");
+    ensure!((command.starts_with("s=$(curl ") || command.starts_with(INSTALLED_JOIN)) && !command.contains(['\n', '\r']), "unexpected join command");
     let key = key_path(state_dir);
     ensure!(key.exists(), "the dashboard has no SSH key yet; open Add over SSH first");
     let known = state_dir.join("ssh").join("known_hosts");

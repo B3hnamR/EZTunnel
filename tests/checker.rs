@@ -53,13 +53,16 @@ async fn both_sides_check_every_case_and_agree_on_the_report() -> Result<()> {
         control_port: free_port()?,
         ..Options::default()
     };
+    // Include both directions and the default carrier variants in the deadline.
+    // The full matrix now takes longer than four minutes even on loopback.
+    let limit = Duration::from_secs(options.estimate_seconds() + 60);
     let code = code(options)?;
     let iran = run::spawn(code.clone(), Side::Iran);
     let foreign = run::spawn(code, Side::Foreign);
     let mut view = foreign.view.clone();
     let (iran, foreign) = tokio::join!(
-        finish(iran, Duration::from_secs(240)),
-        finish(foreign, Duration::from_secs(240))
+        finish(iran, limit),
+        finish(foreign, limit)
     );
     let (iran, foreign) = (iran?, foreign?);
     // The foreign server saw the same live view and got the same report.

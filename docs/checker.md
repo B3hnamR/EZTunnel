@@ -21,8 +21,22 @@ say which version each one runs (the command line exits with code 1). Servers be
 note the difference in their log and stop when the newer side leaves.
 
 The code holds a key made for this check only; it is not a tunnel key and is thrown away at the end.
-The servers find each other on the **control port** (TCP 47100 by default): both listen on it and
-both try to reach the other, so it is enough that one direction is open.
+The terminal checker tries TCP first. If the handshake stalls, it also tries TLS over TCP
+with a certificate pinned to this check, then KCP over UDP on the same **control port** (47100 by default). Both servers listen and dial, so a connection
+in either direction is sufficient. An open TCP port alone does not prove that the encrypted
+handshake can finish.
+
+If those methods stall or the primary port is busy, the checker starts temporary
+listeners on the [alternate ports](dashboard.md#alternate-ports) and tries each carrier
+in both directions. Each attempt still has to authenticate. The initial search lasts up to
+ten minutes. A lost connection gets up to one minute to reconnect. The selected test
+transports, directions and measurement ports are independent of this search.
+
+Dashboard checks first coordinate over the existing agent connections. This works even if neither
+server can reach the other's control port. The check key and version are still verified between
+the two endpoints. Only control messages and results travel through the dashboard. Measurements
+always use a direct test tunnel. If the dashboard channel fails, the checker tries the direct
+control methods. Update the dashboard and both agents to use this feature.
 
 ### Find and tune
 

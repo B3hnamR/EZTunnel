@@ -476,25 +476,30 @@ pub(crate) async fn connect_control(addr:&str,private:&[u8;32],public:&[u8;32],t
     tokio::time::timeout(timeout, async {
         let socket = TcpStream::connect(addr).await?;
         socket.set_nodelay(true)?;
-        let mut stream: BoxIo = Box::new(socket);
-        let mut handshake = Builder::new(NOISE_PATTERN.parse()?)
-            .local_private_key(private)?
-            .remote_public_key(public)?
-            .prologue(prologue)?
-            .build_initiator()?;
-        let mut output = vec![0; MAX_RECORD];
-        let n = handshake.write_message(&[], &mut output)?;
-        write_record(&mut stream, &output[..n]).await?;
-        let response = read_record(&mut stream).await?;
-        ensure!(
-            handshake.read_message(&response, &mut output)? == 0
-                && handshake.is_handshake_finished(),
-            "invalid checker handshake"
-        );
-        checker_connection(stream, handshake)
-    })
-    .await
-    .context("checker handshake timed out")?
+        initiate_control(Box::new(socket), private, public, prologue).await
+    }).await.context("checker handshake timed out")?
+}
+
+pub(crate) async fn initiate_checker(stream: BoxIo, private: &[u8;32], public: &[u8;32]) -> Result<SecureConnection> {
+    initiate_control(stream, private, public, CHECKER_PROLOGUE).await
+}
+
+async fn initiate_control(mut stream: BoxIo, private: &[u8;32], public: &[u8;32], prologue: &[u8]) -> Result<SecureConnection> {
+    let mut handshake = Builder::new(NOISE_PATTERN.parse()?)
+        .local_private_key(private)?
+        .remote_public_key(public)?
+        .prologue(prologue)?
+        .build_initiator()?;
+    let mut output = vec![0; MAX_RECORD];
+    let n = handshake.write_message(&[], &mut output)?;
+    write_record(&mut stream, &output[..n]).await?;
+    let response = read_record(&mut stream).await?;
+    ensure!(
+        handshake.read_message(&response, &mut output)? == 0
+            && handshake.is_handshake_finished(),
+        "invalid checker handshake"
+    );
+    checker_connection(stream, handshake)
 }
 
 pub(crate) async fn accept_checker(
@@ -509,34 +514,39 @@ pub(crate) async fn accept_checker(
 pub(crate) async fn accept_control(socket:TcpStream,private:&[u8;32],allowed:&[[u8;32]],timeout:Duration,prologue:&[u8])->Result<SecureConnection> {
     tokio::time::timeout(timeout, async {
         socket.set_nodelay(true)?;
-        let mut stream: BoxIo = Box::new(socket);
-        let mut handshake = Builder::new(NOISE_PATTERN.parse()?)
-            .local_private_key(private)?
-            .prologue(prologue)?
-            .build_responder()?;
-        let request = read_record(&mut stream).await?;
-        let mut output = vec![0; MAX_RECORD];
-        ensure!(
-            handshake.read_message(&request, &mut output)? == 0,
-            "invalid checker handshake"
-        );
-        let peer = handshake
-            .get_remote_static()
-            .context("missing checker identity")?;
-        ensure!(
-            allowed.iter().any(|key| key.as_slice() == peer),
-            "unknown checker identity"
-        );
-        let n = handshake.write_message(&[], &mut output)?;
-        write_record(&mut stream, &output[..n]).await?;
-        ensure!(
-            handshake.is_handshake_finished(),
-            "incomplete checker handshake"
-        );
-        checker_connection(stream, handshake)
-    })
-    .await
-    .context("checker handshake timed out")?
+        respond_control(Box::new(socket), private, allowed, prologue).await
+    }).await.context("checker handshake timed out")?
+}
+
+pub(crate) async fn respond_checker(stream: BoxIo, private: &[u8;32], allowed: &[[u8;32]]) -> Result<SecureConnection> {
+    respond_control(stream, private, allowed, CHECKER_PROLOGUE).await
+}
+
+async fn respond_control(mut stream: BoxIo, private: &[u8;32], allowed: &[[u8;32]], prologue: &[u8]) -> Result<SecureConnection> {
+    let mut handshake = Builder::new(NOISE_PATTERN.parse()?)
+        .local_private_key(private)?
+        .prologue(prologue)?
+        .build_responder()?;
+    let request = read_record(&mut stream).await?;
+    let mut output = vec![0; MAX_RECORD];
+    ensure!(
+        handshake.read_message(&request, &mut output)? == 0,
+        "invalid checker handshake"
+    );
+    let peer = handshake
+        .get_remote_static()
+        .context("missing checker identity")?;
+    ensure!(
+        allowed.iter().any(|key| key.as_slice() == peer),
+        "unknown checker identity"
+    );
+    let n = handshake.write_message(&[], &mut output)?;
+    write_record(&mut stream, &output[..n]).await?;
+    ensure!(
+        handshake.is_handshake_finished(),
+        "incomplete checker handshake"
+    );
+    checker_connection(stream, handshake)
 }
 
 pub async fn connect(

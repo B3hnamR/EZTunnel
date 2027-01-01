@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.18.1 (2027-01-01)
+
+### Dashboard pairing and reconnection
+
+- The agent can now reach a dashboard when the usual port opens but stops passing
+  data during the handshake. It starts with HTTPS, TCP and KCP on the dashboard
+  port, then tries 12 alternate paths. Each attempt gets a 900 ms head start.
+  A failed attempt lets the next one start immediately.
+- The first path to authenticate wins. The agent cancels competing attempts before
+  sending the one-time join token. All paths use the encrypted agent link.
+- The dashboard waits for the running agent before showing a newly registered
+  server as online. The agent waits for the dashboard's welcome before reporting
+  a connection. A link that drops within a minute gives another path priority
+  on the next attempt.
+- The join command and agent status report which step failed, including the
+  connection, TLS handshake, HTTP upgrade and agent authentication. If the
+  dashboard takes too long to confirm a join, the agent tells you to check the
+  server list before generating another code.
+- The dashboard's generated join command uses an installed copy of the same
+  version directly. This also works for **Add over SSH** when the other server
+  cannot download the join script from the dashboard port.
+
+### Web and terminal transport checks
+
+- The web checker first uses the existing dashboard agent connections to
+  coordinate a check. It can start even when neither server can reach the
+  other's control port. Only coordination messages and results travel through
+  the dashboard. Ping, upload, download and stability tests still run directly
+  between the servers.
+- The terminal checker tries TCP, TLS with a certificate pinned to the check,
+  and KCP over UDP on the control port (default `47100`). If these paths stall
+  or the port is busy, the checker tries alternate ports in both directions.
+  The web checker uses the same direct search if the dashboard link fails.
+- The initial search allows up to ten minutes. If a running check loses its
+  control connection, it allows up to one minute to reconnect. The selected
+  measurement transports, ports and directions stay independent of this search.
+- Both endpoints verify the check key, roles and version. Dashboard requests
+  identify the check and carry sequence numbers so a retried request cannot
+  deliver the same data twice. A late ping no longer interrupts delivery of
+  the final report.
+- The waiting screen distinguishes a refused TCP connection, a timeout and an
+  open port with an incomplete handshake. A successful TCP connection alone
+  no longer triggers the message that the other server has yet to join.
+  The checker clears the warning when the connection succeeds.
+
+### Alternate ports and upgrading
+
+- Dashboard agents and direct checks can use **WSS, KCP, HTTPS, XHTTPS, gRPC,
+  HTTP/2, FEC-UDP, Parallax, WS, HTTP, XHTTP and TCP** on assigned alternate
+  ports. The dashboard adds ten TCP and two UDP listeners on its bind address.
+  The checker opens temporary listeners as needed. Busy ports are skipped.
+- The [alternate port table](docs/dashboard.md#alternate-ports) explains how
+  each port is calculated. At least one path must be reachable. EZTunnel
+  leaves firewall and port forwarding rules unchanged.
+- Update the dashboard and both endpoints to **0.18.1** for the full search.
+  New join codes include the alternate carrier settings. Agents with older
+  settings can also try alternate KCP, FEC-UDP, WS, HTTP and TCP ports and
+  learn the remaining settings over an authenticated connection.
+- Raw packet modes, TUN and transports that require a separate website or
+  special network settings remain available for measurement where supported.
+  The automatic control search skips them.
+
 ## 0.18.0 (2026-12-27)
 
 ### New transport: TCP-PLAIN

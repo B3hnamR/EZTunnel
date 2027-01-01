@@ -93,7 +93,7 @@ impl Path {
         let ports: Vec<String> = self.tcp.iter().map(|(p, _)| p.to_string()).collect();
         if !self.reachable() {
             return format!(
-                "no path to {}: ping and TCP on {} get no answer at all. The networks between the two servers block each other (one of them is filtered), so no transport can connect directly. Use a relay server both can reach, or try again once the block lifts.",
+                "no path to {} confirmed by ping or TCP on {}. UDP and other transports may still work.",
                 self.peer,
                 ports.join(", ")
             );
@@ -101,10 +101,12 @@ impl Path {
         let control = self.tcp.iter().find(|(p, _)| *p == control_port).map(|(_, r)| *r);
         match control {
             Some(Tcp::Timeout) => format!(
-                "{} answers, but the check's control port {control_port} gets no answer: a firewall on the way or on that server drops it; allow TCP {control_port} there",
+                "{} answers, but the check's control port {control_port} gets no answer: check TCP and UDP {control_port} on both servers",
                 self.peer
             ),
-            _ => format!("{} is reachable; it has not joined this check yet (start or join it there with this code)", self.peer),
+            Some(Tcp::Open) => format!("{} is reachable on TCP {control_port}, but the checker handshake is incomplete. Data may be dropped after TCP connects. Check both versions and the check code.", self.peer),
+            Some(Tcp::Refused) => format!("{} is reachable but refused TCP {control_port}. Check that the other checker is listening.", self.peer),
+            _ => format!("{} is reachable. The control handshake on port {control_port} has not completed.", self.peer),
         }
     }
 }
@@ -127,6 +129,8 @@ mod tests {
         assert!(path.tcp.contains(&(open, Tcp::Open)));
         assert!(path.tcp.contains(&(closed, Tcp::Refused)));
         assert!(path.hint(closed).contains("reachable"));
+        assert!(path.hint(open).contains("handshake is incomplete"));
+        assert!(!path.hint(open).contains("has not joined"));
         let silent = Path { peer: "192.0.2.1".parse().unwrap(), ping: Some(false), tcp: vec![(22, Tcp::Timeout), (443, Tcp::Timeout)] };
         assert!(!silent.reachable());
         assert!(silent.hint(47100).starts_with("no path to 192.0.2.1"));

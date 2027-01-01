@@ -681,9 +681,16 @@ fn join_command(public: &(String, u16), cert: Option<&super::tls::Swap>, code: &
         .and_then(|leaf| super::tls::public_key_pin(&leaf).ok());
     // The script runs only when it arrived whole: a failed download stops the command with
     // curl's error instead of running nothing and reporting success.
-    match pin {
+    let download = match pin {
         Some(pin) => format!("s=$(curl -fsSLk --pinnedpubkey 'sha256//{pin}' https://{host}:{port}/join.sh) && bash -c \"$s\" join.sh {code}"),
         None => format!("s=$(curl -fsSL http://{host}:{port}/join.sh) && bash -c \"$s\" join.sh {code}"),
+    };
+    // A server already on this build needs no script from a potentially
+    // unreachable dashboard port. Never retry a consumed join token.
+    if code.contains('.') {
+        format!("{} /usr/local/bin/eztunnel agent join {code}; else {download}; fi", super::sshadd::INSTALLED_JOIN)
+    } else {
+        download
     }
 }
 
@@ -844,7 +851,7 @@ async fn join_code(State(state): State<Arc<AppState>>, request: Request) -> Resp
         },
         // The demo shows the shape of a code; it admits nothing.
         None => (
-            super::link::JoinCode { host: state.reach().0, port: state.reach().1, hub_key: [7; 32], token: [3; 16] }.encode(),
+            super::link::JoinCode { host: state.reach().0, port: state.reach().1, hub_key: [7; 32], token: [3; 16], carrier: None }.encode(),
             super::now() + super::fleet::JOIN_VALID.as_secs(),
         ),
     };
@@ -1803,6 +1810,30 @@ async fn check_on(state: &Arc<AppState>, server: &str, check: Value) -> Result<V
     run_on(state, server, json!({"op": "server", "tool": "check", "check": check}), Duration::from_secs(20)).await
 }
 
+// A local dashboard and two remote agents use the same job-scoped operation.
+// Keep one request in flight per server and retry the same sequence on a lost reply.
+async fn relay_check(state: Arc<AppState>, iran: String, foreign: String, id: String) {
+    let mut pump = super::conntest::Pump::default();
+    let mut errors = 0;
+    loop {
+        if !CHECK.lock().unwrap().as_ref().is_some_and(|job| job.id == id) { return; }
+        let request = |i| pump.request(i, &id);
+        let (left, right) = tokio::join!(
+            check_on(&state, &iran, request(0)),
+            check_on(&state, &foreign, request(1)),
+        );
+        let (Ok(left), Ok(right)) = (left, right) else {
+            errors += 1;
+            if errors >= 3 { return; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        errors = 0;
+        let Some(idle) = pump.advance([left, right]) else { return };
+        tokio::time::sleep(Duration::from_millis(if idle { 160 } else { 10 })).await;
+    }
+}
+
 /// Starts a transport check: the Iran server starts it, the foreign server joins.
 async fn conntest_start(State(state): State<Arc<AppState>>, request: Request) -> Response {
     tokio::spawn(conntest_start_owned(State(state), request)).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "failed"))
@@ -1851,14 +1882,19 @@ async fn conntest_start_owned(State(state): State<Arc<AppState>>, request: Reque
     *CHECK.lock().unwrap() = Some(CheckRun { iran: iran.clone(), foreign: foreign.clone(), started: super::now(), pretend, id: id.clone() });
     // Stops name this check: one already running there (from before a restart) is left alone.
     let stop = json!({"action": "stop", "id": id});
-    if let Err(problem) = check_on(&state, &iran, json!({"action": "start", "code": code})).await {
+    let started = check_on(&state, &iran, json!({"action": "start", "code": code, "relay": !pretend})).await;
+    let relay = !pretend && started.as_ref().is_ok_and(|r| r["relay"] == true);
+    if let Err(problem) = started {
         let stopped = check_on(&state, &iran, stop.clone()).await.is_ok();
         return failed(StatusCode::BAD_GATEWAY, format!("Iran server: {problem:#}{}", stop_note(stopped)));
     }
-    if !pretend && let Err(problem) = check_on(&state, &foreign, json!({"action": "join", "code": code})).await {
+    if !pretend && let Err(problem) = check_on(&state, &foreign, json!({"action": "join", "code": code, "relay": relay})).await {
         let foreign_stopped = check_on(&state, &foreign, stop.clone()).await.is_ok();
         let iran_stopped = check_on(&state, &iran, stop.clone()).await.is_ok();
         return failed(StatusCode::BAD_GATEWAY, format!("foreign server: {problem:#}{}", stop_note(foreign_stopped && iran_stopped)));
+    }
+    if relay {
+        tokio::spawn(relay_check(state, iran, foreign, id));
     }
     Json(json!({"ok": true})).into_response()
 }
@@ -2686,8 +2722,31 @@ pub async fn serve(
     let app = router(state.clone());
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    if acceptor.is_some() && state.fleet.is_some() {
-        tokio::spawn(agent_udp(state.clone(), address));
+    let mut extra = tokio::task::JoinSet::new();
+    if acceptor.is_some() && let Some(fleet) = state.fleet.as_ref() {
+        let bound = listener.local_addr()?;
+        extra.spawn(agent_udp(state.clone(), bound));
+        match fleet.enable_carriers() {
+            Ok(key) => {
+                let mut listeners = crate::control_routes::Listeners::start(
+                    bound, key, &crate::control_routes::ROUTES, Duration::ZERO,
+                );
+                let state = state.clone();
+                extra.spawn(async move {
+                    while let Some((stream, ip, _)) = listeners.incoming.recv().await {
+                        let Ok(slot) = state.agent_slots.clone().try_acquire_owned() else {continue};
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            if let Some(fleet) = &state.fleet {
+                                link_ended(ip, fleet.serve(stream, |event, detail| state.audit.record(ip,event,&detail)).await);
+                            }
+                        });
+                    }
+                });
+            }
+            Err(error) => eprintln!("alternate agent listeners unavailable: {error:#}"),
+        }
     }
     loop {
         let permit = slots.clone().acquire_owned().await?;
@@ -3307,6 +3366,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let swap = super::super::tls::Swap::self_signed(dir.path(), "203.0.113.10").unwrap();
         let command = join_command(&("2001:db8::1".into(), 443), Some(&swap), "ezj1-x");
+        let direct = join_command(&state.reach(), Some(&swap), "ezj1-x.test");
+        assert!(direct.starts_with(super::super::sshadd::INSTALLED_JOIN));
+        assert!(direct.contains("agent join ezj1-x.test; else s=$(curl"));
+        assert!(direct.ends_with("join.sh ezj1-x.test; fi"));
         assert!(command.contains("--pinnedpubkey 'sha256//"), "{command}");
         assert!(command.contains("https://[2001:db8::1]:443/join.sh) && bash -c \"$s\" join.sh ezj1-x"), "{command}");
     }
